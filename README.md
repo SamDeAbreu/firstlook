@@ -12,19 +12,19 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
 
 - **Files**: NetCDF-3 (classic, 64-bit offset, CDF5), NetCDF-4, and plain HDF5. Open them from the command line, with **Open** (Ctrl+O), by dragging them onto the window, by pasting a path into the top bar, or from **Recent**. You can have several files open at once.
 - **Data tree** (left panel): groups, data variables and coordinates, with a search box that also matches attributes. The details pane lists dimensions, shape, dtype, chunk shape, compression filters, uncompressed size, and every variable and global attribute.
-- **CF conventions**: `scale_factor`/`add_offset`, `_FillValue`, `missing_value`, `valid_min`/`valid_max`/`valid_range`, `_Unsigned`, and netCDF's default fill. Time decoding supports every CF calendar (`standard`/`gregorian` with the 1582 switch, `proleptic_gregorian`, `julian`, `noleap`/`365_day`, `all_leap`/`366_day`, `360_day`, `none`), plus time zones and calendar months. Coordinates are found through dimension scoping in groups. Axes are detected from `axis`, `units`, `standard_name` and `positive`, with name heuristics as a fallback. FirstLook also recognizes `coordinates`, `bounds` and `grid_mapping` (curvilinear rendering arrives in milestone 6).
+- **CF conventions**: `scale_factor`/`add_offset`, `_FillValue`, `missing_value`, `valid_min`/`valid_max`/`valid_range`, `_Unsigned`, and netCDF's default fill. Time decoding supports every CF calendar (`standard`/`gregorian` with the 1582 switch, `proleptic_gregorian`, `julian`, `noleap`/`365_day`, `all_leap`/`366_day`, `360_day`, `none`), plus time zones and calendar months. Coordinates are found through dimension scoping in groups. Axes are detected from `axis`, `units`, `standard_name` and `positive`, with name heuristics as a fallback. FirstLook also recognizes `coordinates`, `bounds` and `grid_mapping` (curvilinear rendering arrives in milestone 7).
 - **Heatmap**: values are uploaded once as a float texture. Normalization and colormap lookup run on the GPU, so changing limits, colormaps or scales costs nothing. Linear, log and symmetric-log scales; discrete levels; bilinear smoothing that never blends missing cells; opacity; min–max, 2–98 % robust, or manual limits; centering on zero.
 - **Sensible defaults**: the most interesting variable is plotted on open. Longitude/latitude become X/Y, geographic grids keep their aspect ratio, latitude points north whatever its storage order, and time is the dimension you step through.
 - **Navigation**: scroll or pinch to zoom at the pointer, drag to pan, double-click or **R** for an animated reset. **Left/Right** step time and **Up/Down** step the next dimension (such as level).
 - **Hover card**: the value with units and a color swatch, plus every coordinate (decoded dates, °N/°S, °E/°W, pressure levels with units).
-- **Colorbar**: a floating colorbar with editable limits. Click the bar for the colormap picker (16 colormaps from matplotlib, cmocean and ColorBrewer for now; more than 200 arrive in milestone 4).
+- **Colorbar**: a floating colorbar with editable limits. Click the bar for the colormap picker (16 colormaps from matplotlib, cmocean and ColorBrewer for now; more than 200 arrive in milestone 5).
 - **Line plot** for 1-D variables, or along any dimension (milestone 2 adds point picking and multiple series).
 - **Non-blocking**: all I/O runs on background threads. Large reads are split into blocks that can be cancelled, stale reads are cancelled when you move on, and a slice larger than the GPU's texture limit is read with a stride (lazy multi-resolution arrives in milestone 2).
 - Dark (default) and light themes, an About dialog with licenses and shortcuts, and `firstlook info FILE` for an `ncdump -h`-style listing.
 
 ## Install
 
-Prebuilt binaries will be attached to GitHub releases (tags `v*`). Milestone 7 adds a Windows installer and a Linux build that runs on Bouchet without root.
+Prebuilt binaries will be attached to GitHub releases (tags `v*`). Milestone 8 adds a Windows installer and a Linux build that runs on Bouchet without root.
 
 ### Build from source
 
