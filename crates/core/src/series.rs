@@ -37,8 +37,15 @@ pub fn point_series(
 ) -> Result<Vec<f32>> {
     let shape = checked(var, along, fixed)?;
     let n = shape[along];
-    // Split into ~50 pieces for progress, at least one element each.
-    let piece = n.div_ceil(50).max(1);
+    // Split into ~50 pieces for progress, but give each read several chunks
+    // along `along` so that chunked files decode them in parallel.
+    let chunk_along = var
+        .storage
+        .chunks
+        .as_ref()
+        .and_then(|c| c.get(along).copied())
+        .unwrap_or(1);
+    let piece = n.div_ceil(50).max(chunk_along * 8).max(1);
     let decoder = Decoder::for_variable(var);
     let mut out = Vec::with_capacity(n);
     let mut i = 0;

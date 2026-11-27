@@ -5,6 +5,7 @@
 //! (re-entrant) lock. Large reads are split into blocks so that cancellation
 //! is checked between them and other files get a turn at the lock.
 
+use super::h5chunks::{H5File, OutElem};
 use crate::error::{Error, Result};
 use crate::model::{
     AttrValue, Attribute, DType, DatasetMeta, Dimension, Group, Storage, Variable, join_path,
@@ -73,6 +74,10 @@ pub struct NetcdfSource {
     meta: Arc<DatasetMeta>,
     handles: HashMap<String, VarHandle>,
     shapes: HashMap<String, Vec<usize>>,
+    /// HDF5 handle for parallel chunk decoding (NetCDF-4/HDF5 files only).
+    h5: Option<H5File>,
+    /// Reads served by parallel chunk decoding.
+    fast_reads: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for NetcdfSource {
@@ -115,9 +120,14 @@ impl NetcdfSource {
             }),
             handles: HashMap::new(),
             shapes: HashMap::new(),
+            h5: None,
+            fast_reads: Default::default(),
         };
         let _g = nc_lock!();
         let format = src.format_name();
+        if src.is_hdf5_based() && std::env::var_os("FIRSTLOOK_NO_FAST_CHUNKS").is_none() {
+            src.h5 = H5File::open(path, &cpath);
+        }
         let root = src.read_group(ncid, "/", "/")?;
         let title = src.location.file_name();
         src.meta = Arc::new(DatasetMeta {
@@ -126,6 +136,60 @@ impl NetcdfSource {
             root,
         });
         Ok(src)
+    }
+
+    /// Whether reads may use parallel chunk decoding.
+    pub fn fast_chunks(&self) -> bool {
+        self.h5.is_some()
+    }
+
+    /// How many reads parallel chunk decoding has served.
+    pub fn fast_reads(&self) -> u64 {
+        self.fast_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Read everything through netCDF-C (for tests and comparisons).
+    #[doc(hidden)]
+    pub fn disable_fast_chunks(&mut self) {
+        self.h5 = None;
+    }
+
+    fn is_hdf5_based(&self) -> bool {
+        let (mut fmt, mut mode) = (0, 0);
+        // SAFETY: out-pointers are valid.
+        let code = unsafe { nc::nc_inq_format_extended(self.ncid, &mut fmt, &mut mode) };
+        code == nc::NC_NOERR && (fmt == nc::NC_FORMATX_NC4 || fmt == nc::NC_FORMATX_NC_HDF5)
+    }
+
+    /// Read through [`super::h5chunks`] when the variable allows it. `None` means
+    /// use netCDF-C.
+    fn read_fast<T: OutElem + Default>(
+        &self,
+        var: &str,
+        slab: &Hyperslab,
+        cancel: &CancelToken,
+    ) -> Option<Result<NdArray<T>>> {
+        let h5 = self.h5.as_ref()?;
+        let (h, shape) = self.handle(var).ok()?;
+        if !map_type(h.xtype).is_numeric() || slab.validate(shape).is_err() {
+            return None;
+        }
+        let ds = h5.dataset(var, shape)?;
+        let total = slab.num_elements()?;
+        let mut out = vec![T::default(); total];
+        match h5.read(&ds, slab, cancel, &mut out) {
+            Ok(true) => {
+                self.fast_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(Ok(NdArray::new(slab.shape(), out)))
+            }
+            Ok(false) => None,
+            Err(e) if e.is_cancelled() => Some(Err(e)),
+            Err(e) => {
+                log::warn!("fast chunk read of {var} failed, using netCDF-C: {e}");
+                None
+            }
+        }
     }
 
     fn format_name(&self) -> String {
@@ -367,6 +431,9 @@ impl DataSource for NetcdfSource {
     }
 
     fn read_f32(&self, var: &str, slab: &Hyperslab, cancel: &CancelToken) -> Result<NdArray<f32>> {
+        if let Some(r) = self.read_fast(var, slab, cancel) {
+            return r;
+        }
         self.read_blocked(
             var,
             slab,
@@ -388,6 +455,9 @@ impl DataSource for NetcdfSource {
     }
 
     fn read_f64(&self, var: &str, slab: &Hyperslab, cancel: &CancelToken) -> Result<NdArray<f64>> {
+        if let Some(r) = self.read_fast(var, slab, cancel) {
+            return r;
+        }
         self.read_blocked(
             var,
             slab,

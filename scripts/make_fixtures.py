@@ -103,9 +103,64 @@ def plain_hdf5(path):
         grp.create_dataset("frame", data=np.arange(12, dtype="u2").reshape(4, 3))
 
 
+def chunks(path):
+    """Chunk layouts and filters for the parallel chunk decoder (h5chunks.rs):
+    edge chunks, unwritten chunks, shuffle/deflate/fletcher32, big-endian,
+    every integer width, and a variable whose name clashes with a dimension."""
+    rng = np.random.default_rng(7)
+    ds = netCDF4.Dataset(path, "w", format="NETCDF4")
+    ds.createDimension("t", 4)
+    ds.createDimension("y", 21)
+    ds.createDimension("x", 35)
+    shape = (4, 21, 35)
+    base = rng.standard_normal(shape)
+    specs = [
+        ("f4_zlib", "f4", dict(zlib=True, shuffle=True, complevel=3), {}),
+        ("f8_plain", "f8", dict(), {}),
+        ("f4_fletcher", "f4", dict(zlib=True, shuffle=True, fletcher32=True), {}),
+        ("f4_big", "f4", dict(zlib=True, endian="big"), {}),
+        ("i1", "i1", dict(zlib=True), {}),
+        ("u1", "u1", dict(zlib=True), {}),
+        ("i2", "i2", dict(zlib=True, shuffle=True), {}),
+        ("u2", "u2", dict(zlib=True, shuffle=True), {}),
+        ("i4", "i4", dict(zlib=True, shuffle=True, endian="big"), {}),
+        ("u4", "u4", dict(zlib=True), {}),
+        ("i8", "i8", dict(zlib=True, shuffle=True), {}),
+        ("u8", "u8", dict(zlib=True), {}),
+    ]
+    for name, dt, kw, _ in specs:
+        v = ds.createVariable(name, dt, ("t", "y", "x"), chunksizes=(2, 8, 16), **kw)
+        info = np.iinfo(dt) if dt[0] in "iu" else None
+        if info is not None:
+            lo, hi = max(info.min, -(2**40)), min(info.max, 2**40)
+            data = rng.integers(lo, hi, size=shape, dtype=dt, endpoint=True)
+            data.flat[:4] = [info.min, info.max, 0, 1]
+        else:
+            data = base.astype(dt) * 100
+        v[:] = data
+    # Some chunks never written: reads must return the fill value.
+    part = ds.createVariable("partial", "f4", ("t", "y", "x"), chunksizes=(1, 8, 16),
+                             zlib=True, fill_value=np.float32(-999.0))
+    part[1, 0:8, 0:16] = np.ones((8, 16), dtype="f4")
+    part[3, 10:21, 20:35] = base[3, 10:21, 20:35].astype("f4")
+    # A variable named like a dimension but on other dimensions: netCDF-C
+    # stores it as "_nc4_non_coord_y".
+    ds.createDimension("n", 40)
+    ycl = ds.createVariable("y", "f4", ("n",), chunksizes=(7,), zlib=True)
+    ycl[:] = np.arange(40, dtype="f4") * 0.5
+    g = ds.createGroup("sub")
+    gv = g.createVariable("deep", "f4", ("y", "x"), chunksizes=(8, 8), zlib=True)
+    gv[:] = base[0].astype("f4")
+    ds.close()
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 2:
+        globals()[sys.argv[2]](os.path.join(OUT, sys.argv[2] + ".nc"))
+        sys.exit(0)
     cf_basic(os.path.join(OUT, "cf_basic.nc"))
     classic(os.path.join(OUT, "classic.nc"))
     plain_hdf5(os.path.join(OUT, "plain.h5"))
+    chunks(os.path.join(OUT, "chunks.nc"))
     for f in sorted(os.listdir(OUT)):
         print(f, os.path.getsize(os.path.join(OUT, f)))

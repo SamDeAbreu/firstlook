@@ -9,7 +9,7 @@ rust-version.workspace = true
 [features]
 default = ["netcdf"]
 # netCDF-C + HDF5, statically built with CMake. Native targets only.
-netcdf = ["dep:netcdf-sys"]
+netcdf = ["dep:netcdf-sys", "dep:hdf5-metno-sys", "dep:flate2"]
 
 [dependencies]
 serde.workspace = true
@@ -19,6 +19,9 @@ parking_lot.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 netcdf-sys = { workspace = true, optional = true }
+# The HDF5 that netcdf-sys builds; used for parallel chunk decoding.
+hdf5-metno-sys = { version = "0.12", optional = true }
+flate2 = { version = "1.1", optional = true, default-features = false, features = ["zlib-rs"] }
 
 [dev-dependencies]
 serde_json.workspace = true

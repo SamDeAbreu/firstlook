@@ -1716,6 +1716,8 @@ dependencies = [
 name = "firstlook-core"
 version = "0.1.0"
 dependencies = [
+ "flate2",
+ "hdf5-metno-sys",
  "log",
  "netcdf-sys",
  "parking_lot",
