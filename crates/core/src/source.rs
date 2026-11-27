@@ -123,6 +123,49 @@ pub trait DataSource: Send + Sync {
     fn read_strings(&self, var: &str) -> Result<Vec<String>> {
         Err(Error::NotNumeric(var.to_string()))
     }
+
+    /// Sources that compute tiles and series next to the data (the remote
+    /// agent) return them here; local sources build them from blocks.
+    fn server_ops(&self) -> Option<&dyn ServerOps> {
+        None
+    }
+
+    /// Whether the data lives on another machine (for UI badges).
+    fn is_remote(&self) -> bool {
+        matches!(self.location(), Location::Remote { .. })
+    }
+}
+
+/// Operations a data server performs itself, so only results cross the wire.
+pub trait ServerOps: Send + Sync {
+    fn tile(
+        &self,
+        var: &crate::model::Variable,
+        key: &crate::tiles::TileKey,
+        cancel: &CancelToken,
+    ) -> Result<crate::tiles::Tile>;
+
+    fn point_series(
+        &self,
+        var: &crate::model::Variable,
+        along: usize,
+        fixed: &[usize],
+        cancel: &CancelToken,
+        progress: &dyn Fn(f32),
+    ) -> Result<Vec<f32>>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn area_series(
+        &self,
+        var: &crate::model::Variable,
+        along: usize,
+        x: (usize, usize, usize),
+        y: (usize, usize, usize),
+        fixed: &[usize],
+        weights: Option<&[f64]>,
+        cancel: &CancelToken,
+        progress: &dyn Fn(f32),
+    ) -> Result<Vec<f32>>;
 }
 
 pub type SharedSource = Arc<dyn DataSource>;
@@ -186,5 +229,8 @@ impl DataSource for LatencySource {
     fn read_strings(&self, var: &str) -> Result<Vec<String>> {
         self.wait(0, &CancelToken::new())?;
         self.inner.read_strings(var)
+    }
+    fn server_ops(&self) -> Option<&dyn ServerOps> {
+        self.inner.server_ops()
     }
 }

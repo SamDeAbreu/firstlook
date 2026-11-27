@@ -18,6 +18,8 @@ pub enum Error {
     TooLarge(String),
     #[error("cancelled")]
     Cancelled,
+    #[error("connection lost: {0}")]
+    Disconnected(String),
     #[error("{backend} error: {message}")]
     Backend {
         backend: &'static str,

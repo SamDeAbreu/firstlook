@@ -22,7 +22,7 @@ pub mod tiles;
 pub use error::{Error, Result};
 pub use model::{AttrValue, Attribute, DType, DatasetMeta, Dimension, Group, Storage, Variable};
 pub use selection::{DimSlice, Hyperslab};
-pub use source::{CancelToken, DataSource, Location, NdArray, SharedSource};
+pub use source::{CancelToken, DataSource, Location, NdArray, ServerOps, SharedSource};
 pub use stats::Stats;
 
 /// Version string shared by client and agent (checked on connect).

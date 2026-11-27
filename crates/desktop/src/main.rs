@@ -24,8 +24,12 @@ struct Cli {
 enum Command {
     /// Serve the data protocol on stdin/stdout (run on the remote machine).
     Agent {
+        /// Speak the protocol on stdin/stdout (the only mode for now).
         #[arg(long)]
         stdio: bool,
+        /// Memory for decoded data, in MiB (default 2048).
+        #[arg(long)]
+        cache_mb: Option<usize>,
     },
     /// Print a file's structure, like `ncdump -h`, and exit.
     Info { path: PathBuf },
@@ -38,8 +42,8 @@ fn main() {
     .init();
     let cli = Cli::parse();
     match cli.command {
-        Some(Command::Agent { .. }) => {
-            if let Err(e) = firstlook_agent::run_stdio() {
+        Some(Command::Agent { cache_mb, .. }) => {
+            if let Err(e) = firstlook_agent::run_stdio(cache_mb.map(|m| m << 20)) {
                 eprintln!("{e}");
                 std::process::exit(2);
             }

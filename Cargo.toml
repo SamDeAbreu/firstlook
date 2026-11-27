@@ -8,6 +8,7 @@ members = [
     "crates/app",
     "crates/desktop",
     "crates/bench",
+    "crates/remote",
 ]
 default-members = ["crates/desktop"]
 
@@ -25,6 +26,7 @@ firstlook-protocol = { path = "crates/protocol" }
 firstlook-render = { path = "crates/render" }
 firstlook-app = { path = "crates/app" }
 firstlook-agent = { path = "crates/agent" }
+firstlook-remote = { path = "crates/remote" }
 
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"

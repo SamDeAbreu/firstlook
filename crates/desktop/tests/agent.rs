@@ -1,0 +1,295 @@
+//! End-to-end tests of the real `firstlook agent --stdio` binary through the
+//! remote client, over a simulated slow link (25 ms each way).
+
+use firstlook_core::coords::read_decoded_f32;
+use firstlook_core::open::open_path;
+use firstlook_core::series::{area_mean_series, point_series};
+use firstlook_core::tiles::{PlaneKey, TileKey, get_tile, new_block_cache};
+use firstlook_core::{CancelToken, DataSource, DimSlice, Error, Hyperslab};
+use firstlook_remote::transport::{ChildTransport, Delay, delayed_reader, delayed_writer};
+use firstlook_remote::{RemoteHost, Session};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const ONE_WAY: Duration = Duration::from_millis(25);
+
+fn data_dir() -> String {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/data")
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn connect(delay: bool) -> (Arc<Session>, Agent) {
+    let t = ChildTransport::spawn(
+        env!("CARGO_BIN_EXE_firstlook"),
+        &["agent".into(), "--stdio".into()],
+    )
+    .expect("spawn agent");
+    let (child, stdout, stdin, stderr) = (t.child, t.stdout, t.stdin, t.stderr);
+    let (r, w): (
+        Box<dyn std::io::Read + Send>,
+        Box<dyn std::io::Write + Send>,
+    ) = if delay {
+        let d = Delay {
+            one_way: ONE_WAY,
+            bytes_per_sec: 0.0,
+        };
+        (delayed_reader(stdout, d), delayed_writer(stdin, d))
+    } else {
+        (Box::new(stdout), Box::new(stdin))
+    };
+    let s = Session::start(r, w, Duration::from_secs(10)).expect("handshake");
+    (
+        s,
+        Agent {
+            child,
+            _stderr: stderr,
+        },
+    )
+}
+
+struct Agent {
+    child: std::process::Child,
+    _stderr: firstlook_remote::transport::StderrLog,
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn handshake_list_and_ping() {
+    let (s, _t) = connect(true);
+    assert_eq!(s.info.version, firstlook_core::VERSION);
+    assert!(s.info.cpus >= 1);
+    let host = RemoteHost::new("test");
+    host.set_session(s.clone());
+    let (path, entries) = host.list_dir(&data_dir()).unwrap();
+    assert!(path.ends_with("tests/data"));
+    let nc = entries
+        .iter()
+        .find(|e| e.name == "cf_basic.nc")
+        .expect("listed");
+    assert!(nc.data_file && !nc.is_dir && nc.size > 0);
+    let rtt = s.ping().unwrap();
+    assert!(rtt >= 2 * ONE_WAY, "{rtt:?}");
+    assert!(rtt < 2 * ONE_WAY + Duration::from_millis(200), "{rtt:?}");
+    assert!(host.list_dir("/definitely/not/here").is_err());
+}
+
+#[test]
+fn remote_reads_match_local() {
+    let (s, _t) = connect(true);
+    let host = RemoteHost::new("test");
+    host.set_session(s);
+    let path = format!("{}/cf_basic.nc", data_dir());
+    let remote = host.open(&path).unwrap();
+    let local = open_path(std::path::Path::new(&path)).unwrap();
+    assert_eq!(remote.metadata().root, local.metadata().root);
+    assert!(remote.is_remote() && !local.is_remote());
+
+    let var = local.metadata().variable("/sst").unwrap().clone();
+    let slab = Hyperslab(vec![
+        DimSlice::index(1),
+        DimSlice::full(18),
+        DimSlice::strided(0, 36, 2),
+    ]);
+    let a = read_decoded_f32(remote.as_ref(), &var, &slab, &CancelToken::new()).unwrap();
+    let b = read_decoded_f32(local.as_ref(), &var, &slab, &CancelToken::new()).unwrap();
+    assert_eq!(a.shape, b.shape);
+    assert!(
+        a.data
+            .iter()
+            .zip(b.data.iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits())
+    );
+
+    // Tiles computed on the agent equal local ones.
+    let ops = remote.server_ops().expect("remote computes tiles");
+    let key = TileKey {
+        plane: PlaneKey {
+            source: remote.uid(),
+            var: "/sst".into(),
+            x_dim: 2,
+            y_dim: 1,
+            fixed: vec![0, 0, 0],
+        },
+        level: 1,
+        tx: 0,
+        ty: 0,
+    };
+    let rt = ops.tile(&var, &key, &CancelToken::new()).unwrap();
+    let lt = get_tile(
+        local.as_ref(),
+        &new_block_cache(1 << 26),
+        &var,
+        &TileKey {
+            plane: PlaneKey {
+                source: local.uid(),
+                ..key.plane.clone()
+            },
+            ..key.clone()
+        },
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!((rt.w, rt.h, rt.factor), (lt.w, lt.h, lt.factor));
+    assert!(
+        rt.data
+            .iter()
+            .zip(lt.data.iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits())
+    );
+    assert_eq!(rt.stats, lt.stats);
+
+    // Series.
+    let rs = ops
+        .point_series(&var, 0, &[0, 3, 4], &CancelToken::new(), &|_| {})
+        .unwrap();
+    let ls = point_series(
+        local.as_ref(),
+        &var,
+        0,
+        &[0, 3, 4],
+        &CancelToken::new(),
+        &|_| {},
+    )
+    .unwrap();
+    assert_eq!(rs, ls);
+    let ra = ops
+        .area_series(
+            &var,
+            0,
+            (2, 10, 14),
+            (1, 2, 4),
+            &[0, 0, 0],
+            Some(&[1.0, 2.0]),
+            &CancelToken::new(),
+            &|_| {},
+        )
+        .unwrap();
+    let la = area_mean_series(
+        local.as_ref(),
+        &var,
+        0,
+        (2, 10, 14),
+        (1, 2, 4),
+        &[0, 0, 0],
+        Some(&[1.0, 2.0]),
+        &CancelToken::new(),
+        &|_| {},
+    )
+    .unwrap();
+    assert_eq!(ra, la);
+
+    // Strings and errors.
+    let classic = host.open(&format!("{}/classic.nc", data_dir())).unwrap();
+    assert_eq!(classic.read_strings("/station_name").unwrap()[2], "CHARLIE");
+    assert!(
+        remote
+            .read_f32("/nope", &Hyperslab(vec![]), &CancelToken::new())
+            .is_err()
+    );
+    assert!(host.open("/no/such/file.nc").is_err());
+}
+
+#[test]
+fn requests_overlap_on_a_slow_link() {
+    let (s, _t) = connect(true);
+    let host = RemoteHost::new("test");
+    host.set_session(s);
+    let src = host.open(&format!("{}/cf_basic.nc", data_dir())).unwrap();
+    let var = src.metadata().variable("/sst").unwrap().clone();
+    let t0 = Instant::now();
+    std::thread::scope(|sc| {
+        for t in 0..8 {
+            let src = src.clone();
+            let var = var.clone();
+            sc.spawn(move || {
+                let key = TileKey {
+                    plane: PlaneKey {
+                        source: 0,
+                        var: "/sst".into(),
+                        x_dim: 2,
+                        y_dim: 1,
+                        fixed: vec![t % 4, 0, 0],
+                    },
+                    level: 0,
+                    tx: 0,
+                    ty: 0,
+                };
+                src.server_ops()
+                    .unwrap()
+                    .tile(&var, &key, &CancelToken::new())
+                    .unwrap();
+            });
+        }
+    });
+    // Eight sequential round trips would take ≥ 400 ms.
+    assert!(
+        t0.elapsed() < Duration::from_millis(300),
+        "{:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
+fn cancel_returns_at_once() {
+    let (s, _t) = connect(true);
+    let host = RemoteHost::new("test");
+    host.set_session(s.clone());
+    let src = host.open(&format!("{}/cf_basic.nc", data_dir())).unwrap();
+    let cancel = CancelToken::new();
+    let c2 = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(10));
+        c2.cancel();
+    });
+    let t0 = Instant::now();
+    let r = src.read_f32("/sst", &Hyperslab::full(&[4, 18, 36]), &cancel);
+    assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
+    assert!(
+        t0.elapsed() < Duration::from_millis(45),
+        "{:?}",
+        t0.elapsed()
+    );
+    // The session is still usable.
+    assert!(s.ping().is_ok());
+}
+
+#[test]
+fn reconnect_reopens_files() {
+    let (s, mut t) = connect(false);
+    let host = RemoteHost::new("test");
+    host.set_session(s);
+    let src = host.open(&format!("{}/cf_basic.nc", data_dir())).unwrap();
+    assert!(
+        src.read_f32("/lat", &Hyperslab::full(&[18]), &CancelToken::new())
+            .is_ok()
+    );
+    // The agent dies (job ended, network dropped).
+    t.child.kill().unwrap();
+    let _ = t.child.wait();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let err = loop {
+        match src.read_f32("/lat", &Hyperslab::full(&[18]), &CancelToken::new()) {
+            Err(e) => break e,
+            Ok(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(_) => panic!("still reading after the agent died"),
+        }
+    };
+    assert!(matches!(err, Error::Disconnected(_)), "{err:?}");
+    // A new agent: the same source works again.
+    let (s2, _t2) = connect(false);
+    host.set_session(s2);
+    let a = src
+        .read_f32("/lat", &Hyperslab::full(&[18]), &CancelToken::new())
+        .unwrap();
+    assert_eq!(a.data.len(), 18);
+}

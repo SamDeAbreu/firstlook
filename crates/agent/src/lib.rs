@@ -1,11 +1,458 @@
-//! `firstlook agent --stdio` (milestone 3): serves the FirstLook protocol on
-//! stdin/stdout, reading files where it runs. CPU-only: rendering happens
-//! on the client.
+//! `firstlook agent --stdio`: serves the FirstLook protocol on stdin/stdout,
+//! reading files where it runs (e.g. a compute node). It is CPU-only:
+//! tiles and series are computed here, and rendering happens on the client.
+//!
+//! Requests run concurrently on a worker pool; each can be cancelled by id.
+//! Nothing but protocol frames is ever written to stdout (logs go to stderr).
 
-/// Entry point for the `agent` subcommand.
-pub fn run_stdio() -> Result<(), String> {
-    Err(format!(
-        "firstlook {} agent: remote mode arrives in milestone 3",
-        firstlook_core::VERSION
-    ))
+use firstlook_core::coords::read_decoded_f32;
+use firstlook_core::open::open_path;
+use firstlook_core::series::{area_mean_series, point_series};
+use firstlook_core::tiles::{BlockCache, get_tile, new_block_cache};
+use firstlook_core::{CancelToken, Error, SharedSource, Stats};
+use firstlook_protocol::{
+    Body, DirEntry, Envelope, ErrorKind, FIRSTLOOK_VERSION, Floats, FrameError, Handle,
+    PROTOCOL_VERSION, Request, Response, WireTile,
+};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+pub struct Config {
+    pub cache_bytes: usize,
+    pub workers: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let cpus = cpus();
+        Config {
+            cache_bytes: 2 << 30,
+            workers: cpus.clamp(2, 16),
+        }
+    }
+}
+
+/// CPUs this process may use (Slurm's allocation when inside a job).
+pub fn cpus() -> usize {
+    if let Some(n) = std::env::var("SLURM_CPUS_PER_TASK")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return n;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+}
+
+fn hostname() -> String {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: buffer is valid and NUL-terminated on success.
+        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            return String::from_utf8_lossy(&buf[..end]).into_owned();
+        }
+    }
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "unknown".into())
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+fn expand(path: &str) -> PathBuf {
+    if path.is_empty() || path == "~" {
+        home()
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        home().join(rest)
+    } else {
+        PathBuf::from(path)
+    }
+}
+
+struct State {
+    sources: Mutex<HashMap<Handle, SharedSource>>,
+    next: Mutex<Handle>,
+    cache: Arc<BlockCache>,
+    running: Mutex<HashMap<u64, CancelToken>>,
+}
+
+fn err(kind: ErrorKind, message: impl Into<String>) -> Response {
+    Response::Error {
+        kind,
+        message: message.into(),
+    }
+}
+
+/// A failed request (sent back as `Response::Error`).
+struct Fail(ErrorKind, String);
+
+impl From<Fail> for Response {
+    fn from(f: Fail) -> Response {
+        Response::Error {
+            kind: f.0,
+            message: f.1,
+        }
+    }
+}
+
+fn fail(kind: ErrorKind, message: impl Into<String>) -> Fail {
+    Fail(kind, message.into())
+}
+
+fn from_core(e: Error) -> Fail {
+    match e {
+        Error::Cancelled => fail(ErrorKind::Cancelled, "cancelled"),
+        Error::NoSuchVariable(v) => fail(ErrorKind::NotFound, format!("no variable {v}")),
+        Error::Open { .. } => fail(ErrorKind::NotFound, e.to_string()),
+        Error::InvalidSelection(m) => fail(ErrorKind::BadRequest, m),
+        other => fail(ErrorKind::Other, other.to_string()),
+    }
+}
+
+impl State {
+    fn source(&self, h: Handle) -> Result<SharedSource, Fail> {
+        self.sources
+            .lock()
+            .get(&h)
+            .cloned()
+            .ok_or_else(|| fail(ErrorKind::NotFound, format!("no open dataset {h}")))
+    }
+
+    fn var(&self, src: &SharedSource, path: &str) -> Result<firstlook_core::Variable, Fail> {
+        src.metadata()
+            .variable(path)
+            .cloned()
+            .ok_or_else(|| fail(ErrorKind::NotFound, format!("no variable {path}")))
+    }
+
+    fn handle(&self, req: Request, cancel: &CancelToken) -> Response {
+        match self.handle_inner(req, cancel) {
+            Ok(r) => r,
+            Err(f) => f.into(),
+        }
+    }
+
+    fn handle_inner(&self, req: Request, cancel: &CancelToken) -> Result<Response, Fail> {
+        Ok(match req {
+            Request::ListDir { path } => list_dir(&expand(&path))?,
+            Request::Open { path } => {
+                let p = expand(&path);
+                let src = open_path(&p).map_err(from_core)?;
+                let meta = (*src.metadata()).clone();
+                let mut next = self.next.lock();
+                *next += 1;
+                let h = *next;
+                self.sources.lock().insert(h, src);
+                Response::Opened { handle: h, meta }
+            }
+            Request::Close { handle } => {
+                if let Some(src) = self.sources.lock().remove(&handle) {
+                    let uid = src.uid();
+                    self.cache.retain(|k| k.source != uid);
+                }
+                Response::Closed
+            }
+            Request::ReadF32 { handle, var, slab } => {
+                let src = self.source(handle)?;
+                let a = src.read_f32(&var, &slab, cancel).map_err(from_core)?;
+                Response::F32 {
+                    shape: a.shape,
+                    data: Floats(a.data),
+                }
+            }
+            Request::ReadF64 { handle, var, slab } => {
+                let src = self.source(handle)?;
+                let a = src.read_f64(&var, &slab, cancel).map_err(from_core)?;
+                Response::F64 {
+                    shape: a.shape,
+                    data: a.data.to_vec(),
+                }
+            }
+            Request::ReadStrings { handle, var } => {
+                let src = self.source(handle)?;
+                Response::Strings(src.read_strings(&var).map_err(from_core)?)
+            }
+            Request::Tile {
+                handle,
+                var,
+                mut key,
+            } => {
+                let src = self.source(handle)?;
+                let v = self.var(&src, &var)?;
+                key.plane.source = src.uid();
+                let t = get_tile(src.as_ref(), &self.cache, &v, &key, cancel).map_err(from_core)?;
+                Response::Tile(WireTile {
+                    x0: t.x0,
+                    y0: t.y0,
+                    w: t.w,
+                    h: t.h,
+                    factor: t.factor,
+                    data: Floats(t.data),
+                    stats: t.stats,
+                })
+            }
+            Request::PointSeries {
+                handle,
+                var,
+                along,
+                fixed,
+            } => {
+                let src = self.source(handle)?;
+                let v = self.var(&src, &var)?;
+                Response::Series(
+                    point_series(src.as_ref(), &v, along, &fixed, cancel, &|_| {})
+                        .map_err(from_core)?
+                        .into(),
+                )
+            }
+            Request::AreaSeries {
+                handle,
+                var,
+                along,
+                x,
+                y,
+                fixed,
+                weights,
+            } => {
+                let src = self.source(handle)?;
+                let v = self.var(&src, &var)?;
+                let s = area_mean_series(
+                    src.as_ref(),
+                    &v,
+                    along,
+                    x,
+                    y,
+                    &fixed,
+                    weights.as_deref(),
+                    cancel,
+                    &|_| {},
+                )
+                .map_err(from_core)?;
+                Response::Series(s.into())
+            }
+            Request::Stats { handle, var, slab } => {
+                let src = self.source(handle)?;
+                let v = self.var(&src, &var)?;
+                let a = read_decoded_f32(src.as_ref(), &v, &slab, cancel).map_err(from_core)?;
+                Response::Stats(Stats::of(&a.data))
+            }
+            Request::SetCache { bytes } => {
+                self.cache.set_budget(bytes as usize);
+                Response::Ok
+            }
+            Request::Hello { .. } | Request::Ping { .. } | Request::Cancel { .. } => {
+                return Err(fail(ErrorKind::BadRequest, "unexpected request"));
+            }
+        })
+    }
+}
+
+fn list_dir(path: &Path) -> Result<Response, Fail> {
+    let rd = std::fs::read_dir(path)
+        .map_err(|e| fail(ErrorKind::NotFound, format!("{}: {e}", path.display())))?;
+    let mut entries: Vec<DirEntry> = rd
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                return None;
+            }
+            // Follow symlinks so linked project directories browse normally.
+            let md = std::fs::metadata(e.path()).ok()?;
+            let ext = Path::new(&name)
+                .extension()
+                .map(|x| x.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            Some(DirEntry {
+                is_dir: md.is_dir(),
+                size: md.len(),
+                modified: md
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64),
+                data_file: !md.is_dir() && firstlook_core::open::EXTENSIONS.contains(&ext.as_str()),
+                name,
+            })
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Ok(Response::Dir {
+        path: canonical.to_string_lossy().into_owned(),
+        entries,
+    })
+}
+
+/// Serve the protocol on a byte stream until the client disconnects.
+pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(
+    mut reader: R,
+    writer: W,
+    cfg: Config,
+) -> Result<(), String> {
+    let state = Arc::new(State {
+        sources: Mutex::new(HashMap::new()),
+        next: Mutex::new(0),
+        cache: new_block_cache(cfg.cache_bytes),
+        running: Mutex::new(HashMap::new()),
+    });
+
+    // One writer: responses from every worker funnel through it.
+    let (out_tx, out_rx): (Sender<Envelope>, Receiver<Envelope>) = channel();
+    let writer_thread = std::thread::Builder::new()
+        .name("agent-writer".into())
+        .spawn(move || {
+            let mut w = writer;
+            for env in out_rx {
+                if let Err(e) = env.send(&mut w) {
+                    log::error!("agent: write failed: {e}");
+                    break;
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+
+    // Worker pool.
+    let (job_tx, job_rx) = channel::<(u64, Request, CancelToken)>();
+    let job_rx = Arc::new(Mutex::new(job_rx));
+    for i in 0..cfg.workers.max(1) {
+        let job_rx = job_rx.clone();
+        let out_tx = out_tx.clone();
+        let state = state.clone();
+        std::thread::Builder::new()
+            .name(format!("agent-worker-{i}"))
+            .spawn(move || {
+                loop {
+                    let job = job_rx.lock().recv();
+                    let Ok((id, req, cancel)) = job else { break };
+                    let resp = if cancel.is_cancelled() {
+                        err(ErrorKind::Cancelled, "cancelled")
+                    } else {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            state.handle(req, &cancel)
+                        }))
+                        .unwrap_or_else(|_| err(ErrorKind::Other, "internal error"))
+                    };
+                    state.running.lock().remove(&id);
+                    if out_tx
+                        .send(Envelope {
+                            id,
+                            body: Body::Response(resp),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
+
+    // Handshake first.
+    let mut greeted = false;
+    loop {
+        let env = match Envelope::recv(&mut reader) {
+            Ok((env, _)) => env,
+            Err(FrameError::Closed) => break,
+            Err(e) => {
+                log::error!("agent: {e}");
+                break;
+            }
+        };
+        let Body::Request(req) = env.body else {
+            continue;
+        };
+        let reply = |body: Response| {
+            out_tx
+                .send(Envelope {
+                    id: env.id,
+                    body: Body::Response(body),
+                })
+                .is_ok()
+        };
+        match req {
+            Request::Hello {
+                protocol,
+                client_version,
+            } => {
+                if protocol != PROTOCOL_VERSION {
+                    let _ = reply(err(
+                        ErrorKind::Version,
+                        format!("agent speaks protocol {PROTOCOL_VERSION}, client {protocol}"),
+                    ));
+                    break;
+                }
+                if client_version != FIRSTLOOK_VERSION {
+                    log::warn!("client {client_version} talks to agent {FIRSTLOOK_VERSION}");
+                }
+                greeted = true;
+                let _ = reply(Response::Hello {
+                    protocol: PROTOCOL_VERSION,
+                    agent_version: FIRSTLOOK_VERSION.to_string(),
+                    hostname: hostname(),
+                    cpus: cpus(),
+                    home: home().to_string_lossy().into_owned(),
+                    cache_bytes: cfg.cache_bytes as u64,
+                    slurm_job: std::env::var("SLURM_JOB_ID").ok(),
+                });
+            }
+            _ if !greeted => {
+                let _ = reply(err(ErrorKind::BadRequest, "send Hello first"));
+            }
+            // Pings are answered at once, so they measure the link, not the queue.
+            Request::Ping { t } => {
+                let _ = reply(Response::Pong { t });
+            }
+            Request::Cancel { id } => {
+                if let Some(c) = state.running.lock().get(&id) {
+                    c.cancel();
+                }
+            }
+            other => {
+                let cancel = CancelToken::new();
+                state.running.lock().insert(env.id, cancel.clone());
+                if job_tx.send((env.id, other, cancel)).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    // Stop work in progress and let the writer drain.
+    for c in state.running.lock().values() {
+        c.cancel();
+    }
+    drop(job_tx);
+    drop(out_tx);
+    let _ = writer_thread.join();
+    Ok(())
+}
+
+/// Entry point for `firstlook agent --stdio`.
+pub fn run_stdio(cache_bytes: Option<usize>) -> Result<(), String> {
+    let mut cfg = Config::default();
+    if let Some(b) = cache_bytes {
+        cfg.cache_bytes = b;
+    }
+    log::info!(
+        "firstlook {FIRSTLOOK_VERSION} agent on {} ({} workers)",
+        hostname(),
+        cfg.workers
+    );
+    serve(std::io::stdin(), std::io::stdout(), cfg)
 }
