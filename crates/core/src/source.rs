@@ -130,6 +130,20 @@ pub trait DataSource: Send + Sync {
         None
     }
 
+    /// Add a derived variable (see [`crate::analysis`]) and return its
+    /// metadata; afterwards `metadata()` lists it.
+    fn define(&self, spec: &crate::analysis::DerivedSpec) -> Result<crate::model::Variable> {
+        let _ = spec;
+        Err(Error::Other(
+            "this source cannot compute derived variables".into(),
+        ))
+    }
+
+    /// Remove a derived variable added with [`DataSource::define`].
+    fn remove_derived(&self, path: &str) -> Result<()> {
+        Err(Error::NoSuchVariable(path.to_string()))
+    }
+
     /// Whether the data lives on another machine (for UI badges).
     fn is_remote(&self) -> bool {
         matches!(self.location(), Location::Remote { .. })
@@ -232,5 +246,140 @@ impl DataSource for LatencySource {
     }
     fn server_ops(&self) -> Option<&dyn ServerOps> {
         self.inner.server_ops()
+    }
+}
+
+/// An in-memory dataset: for tests, examples and generated fields.
+pub struct MemSource {
+    location: Location,
+    uid: u64,
+    meta: Arc<DatasetMeta>,
+    data: std::collections::HashMap<String, Arc<[f64]>>,
+}
+
+impl MemSource {
+    /// A dataset with root-group variables (`name`, dims as `(dim, len)`,
+    /// attributes, row-major values).
+    #[allow(clippy::type_complexity)]
+    pub fn new(
+        title: &str,
+        vars: Vec<(
+            &str,
+            Vec<(&str, usize)>,
+            Vec<(&str, crate::model::AttrValue)>,
+            Vec<f64>,
+        )>,
+    ) -> MemSource {
+        use crate::model::{Attribute, Dimension, Group, Variable};
+        let mut root = Group {
+            name: "/".into(),
+            path: "/".into(),
+            ..Default::default()
+        };
+        let mut data = std::collections::HashMap::new();
+        for (name, dims, attrs, values) in vars {
+            let dims: Vec<Dimension> = dims
+                .into_iter()
+                .map(|(n, len)| Dimension {
+                    name: n.into(),
+                    len,
+                    unlimited: false,
+                })
+                .collect();
+            for d in &dims {
+                if !root.dims.iter().any(|x| x.name == d.name) {
+                    root.dims.push(d.clone());
+                }
+            }
+            let n: usize = dims.iter().map(|d| d.len).product();
+            assert_eq!(
+                values.len(),
+                n,
+                "{name}: {} values for {n} elements",
+                values.len()
+            );
+            let path = format!("/{name}");
+            root.variables.push(Variable {
+                name: name.into(),
+                path: path.clone(),
+                dims,
+                dtype: crate::model::DType::F64,
+                attrs: attrs
+                    .into_iter()
+                    .map(|(n, v)| Attribute {
+                        name: n.into(),
+                        value: v,
+                    })
+                    .collect(),
+                storage: Default::default(),
+            });
+            data.insert(path, Arc::from(values));
+        }
+        MemSource {
+            location: Location::Local(std::path::PathBuf::from(title)),
+            uid: next_uid(),
+            meta: Arc::new(DatasetMeta {
+                title: title.into(),
+                format: "memory".into(),
+                root,
+            }),
+            data,
+        }
+    }
+
+    fn read(&self, var: &str, slab: &Hyperslab) -> Result<(Vec<usize>, Vec<f64>)> {
+        let v = self
+            .meta
+            .variable(var)
+            .ok_or_else(|| Error::NoSuchVariable(var.to_string()))?;
+        let shape = v.shape();
+        slab.validate(&shape)?;
+        let data = &self.data[var];
+        let rank = shape.len();
+        let mut strides = vec![1usize; rank];
+        for d in (0..rank.saturating_sub(1)).rev() {
+            strides[d] = strides[d + 1] * shape[d + 1];
+        }
+        let out_shape = slab.shape();
+        let total: usize = out_shape.iter().product();
+        let mut out = Vec::with_capacity(total);
+        let mut k = vec![0usize; rank];
+        for _ in 0..total {
+            let off: usize = (0..rank)
+                .map(|d| slab.0[d].source_index(k[d]) * strides[d])
+                .sum();
+            out.push(data[off]);
+            for d in (0..rank).rev() {
+                k[d] += 1;
+                if k[d] < out_shape[d] {
+                    break;
+                }
+                k[d] = 0;
+            }
+        }
+        Ok((out_shape, out))
+    }
+}
+
+impl DataSource for MemSource {
+    fn location(&self) -> &Location {
+        &self.location
+    }
+    fn uid(&self) -> u64 {
+        self.uid
+    }
+    fn metadata(&self) -> Arc<DatasetMeta> {
+        self.meta.clone()
+    }
+    fn read_f32(&self, var: &str, slab: &Hyperslab, _: &CancelToken) -> Result<NdArray<f32>> {
+        let (s, v) = self.read(var, slab)?;
+        Ok(NdArray::new(
+            s,
+            v.into_iter().map(|x| x as f32).collect::<Vec<_>>(),
+        ))
+    }
+    fn read_f64(&self, var: &str, slab: &Hyperslab, _: &CancelToken) -> Result<NdArray<f64>> {
+        let (s, v) = self.read(var, slab)?;
+        Ok(NdArray::new(s, v))
     }
 }

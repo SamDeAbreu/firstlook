@@ -16,6 +16,7 @@ serde.workspace = true
 thiserror.workspace = true
 log.workspace = true
 parking_lot.workspace = true
+rustfft = { version = "6.2", default-features = false }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 netcdf-sys = { workspace = true, optional = true }

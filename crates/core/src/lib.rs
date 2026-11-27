@@ -6,6 +6,7 @@
 //!   remote client implement.
 //! - [`backends`]: format readers (netCDF-C/HDF5 on native targets).
 
+pub mod analysis;
 pub mod backends;
 pub mod cache;
 pub mod cf;

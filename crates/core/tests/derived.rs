@@ -1,0 +1,698 @@
+//! Derived variables against analytic fields.
+
+use firstlook_core::analysis::{
+    Axes, Component, DerivedSource, DerivedSpec, EARTH_RADIUS_M as A, Field, Method, Op, Step,
+};
+use firstlook_core::model::AttrValue;
+use firstlook_core::source::MemSource;
+use firstlook_core::tiles::new_block_cache;
+use firstlook_core::{CancelToken, DataSource, DimSlice, Hyperslab};
+use std::f64::consts::PI;
+use std::sync::Arc;
+
+fn s(v: &str) -> AttrValue {
+    AttrValue::Str(v.into())
+}
+
+/// A global 2° grid (periodic longitude, latitudes ±80°), 4 daily steps.
+struct Grid {
+    nt: usize,
+    ny: usize,
+    nx: usize,
+    lon: Vec<f64>,
+    lat: Vec<f64>,
+}
+
+impl Grid {
+    fn new(step: f64) -> Grid {
+        let nx = (360.0 / step) as usize;
+        let ny = (160.0 / step) as usize + 1;
+        Grid {
+            nt: 4,
+            ny,
+            nx,
+            lon: (0..nx).map(|i| i as f64 * step).collect(),
+            lat: (0..ny).map(|j| -80.0 + j as f64 * step).collect(),
+        }
+    }
+
+    fn field(&self, f: impl Fn(f64, f64, f64) -> f64) -> Vec<f64> {
+        let mut v = Vec::with_capacity(self.nt * self.ny * self.nx);
+        for t in 0..self.nt {
+            for &la in &self.lat {
+                for &lo in &self.lon {
+                    v.push(f(t as f64, lo.to_radians(), la.to_radians()));
+                }
+            }
+        }
+        v
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn source(&self, fields: Vec<(&str, &str, Vec<f64>)>) -> DerivedSource {
+        let dims = vec![("time", self.nt), ("lat", self.ny), ("lon", self.nx)];
+        let mut vars = vec![
+            (
+                "time",
+                vec![("time", self.nt)],
+                vec![("units", s("days since 2000-01-01"))],
+                (0..self.nt).map(|t| t as f64).collect(),
+            ),
+            (
+                "lat",
+                vec![("lat", self.ny)],
+                vec![("units", s("degrees_north"))],
+                self.lat.clone(),
+            ),
+            (
+                "lon",
+                vec![("lon", self.nx)],
+                vec![("units", s("degrees_east"))],
+                self.lon.clone(),
+            ),
+        ];
+        for (name, units, data) in fields {
+            vars.push((name, dims.clone(), vec![("units", s(units))], data));
+        }
+        let mem = MemSource::new("sphere", vars);
+        DerivedSource::new(Arc::new(mem), new_block_cache(64 << 20), None)
+    }
+}
+
+fn read_all(src: &dyn DataSource, path: &str) -> Vec<f64> {
+    let var = src.metadata().variable(path).unwrap().clone();
+    src.read_f64(path, &Hyperslab::full(&var.shape()), &CancelToken::new())
+        .unwrap()
+        .data
+        .to_vec()
+}
+
+/// Max |got − want| / max |want| over points where `want` is finite.
+fn rel_err(got: &[f64], want: &[f64]) -> f64 {
+    let scale = want
+        .iter()
+        .filter(|x| x.is_finite())
+        .fold(0.0f64, |m, x| m.max(x.abs()));
+    got.iter()
+        .zip(want)
+        .filter(|(_, w)| w.is_finite())
+        .map(|(g, w)| (g - w).abs())
+        .fold(0.0, f64::max)
+        / scale
+}
+
+fn deriv(var: &str, steps: &[(&str, u8)], method: Method, accuracy: u8) -> DerivedSpec {
+    DerivedSpec {
+        name: String::new(),
+        op: Op::Derivative {
+            var: var.into(),
+            steps: steps
+                .iter()
+                .map(|(d, o)| Step {
+                    dim: d.to_string(),
+                    order: *o,
+                })
+                .collect(),
+            method,
+            accuracy,
+        },
+    }
+}
+
+fn lonlat() -> Axes {
+    Axes {
+        x: "lon".into(),
+        y: "lat".into(),
+        z: None,
+    }
+}
+
+#[test]
+fn derivatives_on_the_sphere() {
+    let g = Grid::new(2.0);
+    // f = sin λ cos φ: ∂f/∂x = cos λ / a, ∂f/∂y = −sin λ sin φ / a.
+    let src = g.source(vec![("f", "K", g.field(|_, l, p| l.sin() * p.cos()))]);
+    let dx = src
+        .define(&deriv("/f", &[("lon", 1)], Method::FiniteDifference, 2))
+        .unwrap();
+    assert_eq!(dx.name, "df_dx");
+    assert_eq!(dx.units(), Some("K m-1"));
+    assert_eq!(dx.attr_str("long_name"), Some("∂f/∂x"));
+    let want_x = g.field(|_, l, _| l.cos() / A);
+    let e2 = rel_err(&read_all(&src, &dx.path), &want_x);
+    let dx4 = src
+        .define(&deriv("/f", &[("lon", 1)], Method::FiniteDifference, 4))
+        .unwrap();
+    let e4 = rel_err(&read_all(&src, &dx4.path), &want_x);
+    let dxs = src
+        .define(&deriv(
+            "/f",
+            &[("lon", 1)],
+            Method::Spectral { filter: false },
+            2,
+        ))
+        .unwrap();
+    let es = rel_err(&read_all(&src, &dxs.path), &want_x);
+    // 2° spacing: h² ≈ 1.2e-3, h⁴ ≈ 1.5e-6 (relative, times small constants);
+    // spectral is limited by f32 storage of the input.
+    assert!(e2 < 1e-3, "2nd order {e2}");
+    assert!(e4 < 1e-5 && e4 < e2 / 50.0, "4th order {e4}");
+    assert!(es < 1e-5, "spectral {es}");
+
+    let dy = src
+        .define(&deriv("/f", &[("lat", 1)], Method::FiniteDifference, 4))
+        .unwrap();
+    let want_y = g.field(|_, l, p| -l.sin() * p.sin() / A);
+    assert!(rel_err(&read_all(&src, &dy.path), &want_y) < 1e-4);
+
+    // Second derivative along x: −sin λ / (a² cos φ).
+    let dxx = src
+        .define(&deriv("/f", &[("lon", 2)], Method::FiniteDifference, 4))
+        .unwrap();
+    assert_eq!(dxx.name, "d2f_dx2");
+    assert_eq!(dxx.units(), Some("K m-2"));
+    let want = g.field(|_, l, p| -l.sin() / (A * A * p.cos()));
+    let e = rel_err(&read_all(&src, &dxx.path), &want);
+    // Inputs pass through the f32 block cache: rounding (≈6e-8) grows by
+    // 1/h² ≈ 800 for a second derivative on a 2° grid, and by 1/cos φ near
+    // 80°. The scheme's own order is checked in fd.rs on f64 data.
+    assert!(e < 3e-4, "d2/dx2 {e}");
+}
+
+#[test]
+fn periodic_longitude_has_no_seam() {
+    let g = Grid::new(2.0);
+    let src = g.source(vec![(
+        "f",
+        "K",
+        g.field(|_, l, p| (3.0 * l).cos() * p.cos()),
+    )]);
+    let d = src
+        .define(&deriv("/f", &[("lon", 1)], Method::FiniteDifference, 2))
+        .unwrap();
+    let all = read_all(&src, &d.path);
+    let want = g.field(|_, l, _| -3.0 * (3.0 * l).sin() / A);
+    // Errors at the first and last longitudes match the interior.
+    let col_err = |i: usize| -> f64 {
+        (0..g.nt * g.ny)
+            .map(|r| (all[r * g.nx + i] - want[r * g.nx + i]).abs())
+            .fold(0.0, f64::max)
+    };
+    let interior = col_err(g.nx / 3 + 1);
+    assert!(
+        col_err(0) < 2.0 * interior + 1e-12,
+        "{} vs {interior}",
+        col_err(0)
+    );
+    assert!(col_err(g.nx - 1) < 2.0 * interior + 1e-12);
+    // A window at the seam read on its own equals the same window of the whole.
+    let slab = Hyperslab(vec![
+        DimSlice::index(1),
+        DimSlice::range(10, 20),
+        DimSlice::range(g.nx - 3, g.nx),
+    ]);
+    let part = src.read_f64(&d.path, &slab, &CancelToken::new()).unwrap();
+    for j in 0..10 {
+        for i in 0..3 {
+            let whole = all[(g.ny + 10 + j) * g.nx + g.nx - 3 + i];
+            assert!((part.data[j * 3 + i] - whole).abs() < 1e-18);
+        }
+    }
+}
+
+#[test]
+fn vorticity_and_divergence_of_rotations() {
+    let g = Grid::new(2.0);
+    let u0 = 20.0;
+    // Solid-body rotation: u = U cos φ, v = 0 → ζ = 2U sin φ / a, div = 0.
+    let src = g.source(vec![
+        ("u", "m s-1", g.field(|_, _, p| u0 * p.cos())),
+        ("v", "m s-1", g.field(|_, _, _| 0.0)),
+        // A divergent wind: u = 0, v = V cos λ cos φ → div = −2V cos λ sin φ / a.
+        ("u2", "m s-1", g.field(|_, _, _| 0.0)),
+        ("v2", "m s-1", g.field(|_, l, p| 5.0 * l.cos() * p.cos())),
+    ]);
+    let vort = src
+        .define(&DerivedSpec {
+            name: String::new(),
+            op: Op::Vorticity {
+                u: "/u".into(),
+                v: "/v".into(),
+                axes: lonlat(),
+                accuracy: 4,
+            },
+        })
+        .unwrap();
+    assert_eq!(vort.units(), Some("s-1"));
+    let want = g.field(|_, _, p| 2.0 * u0 * p.sin() / A);
+    assert!(rel_err(&read_all(&src, &vort.path), &want) < 1e-5);
+    let div = src
+        .define(&DerivedSpec {
+            name: String::new(),
+            op: Op::Divergence {
+                u: "/u".into(),
+                v: "/v".into(),
+                axes: lonlat(),
+                accuracy: 4,
+            },
+        })
+        .unwrap();
+    assert!(read_all(&src, &div.path).iter().all(|x| x.abs() < 1e-11));
+    let div2 = src
+        .define(&DerivedSpec {
+            name: String::new(),
+            op: Op::Divergence {
+                u: "/u2".into(),
+                v: "/v2".into(),
+                axes: lonlat(),
+                accuracy: 4,
+            },
+        })
+        .unwrap();
+    let want = g.field(|_, l, p| -2.0 * 5.0 * l.cos() * p.sin() / A);
+    assert!(rel_err(&read_all(&src, &div2.path), &want) < 1e-4);
+    // Curl z is the vorticity.
+    let cz = src
+        .define(&DerivedSpec {
+            name: String::new(),
+            op: Op::Curl {
+                u: "/u".into(),
+                v: "/v".into(),
+                w: "/v".into(),
+                axes: Axes {
+                    z: Some("time".into()),
+                    ..lonlat()
+                },
+                component: Component::Z,
+                accuracy: 4,
+            },
+        })
+        .unwrap();
+    assert_eq!(read_all(&src, &cz.path), read_all(&src, &vort.path));
+}
+
+#[test]
+fn time_derivatives_and_mixed_partials() {
+    let g = Grid::new(10.0);
+    // f = 3 t (t in days) + t sin λ cos φ.
+    let src = g.source(vec![(
+        "f",
+        "K",
+        g.field(|t, l, p| 3.0 * t + t * l.sin() * p.cos()),
+    )]);
+    let dt = src
+        .define(&deriv("/f", &[("time", 1)], Method::FiniteDifference, 2))
+        .unwrap();
+    assert_eq!(dt.units(), Some("K day-1"));
+    let want = g.field(|_, l, p| 3.0 + l.sin() * p.cos());
+    assert!(rel_err(&read_all(&src, &dt.path), &want) < 1e-6);
+    let dxt = src
+        .define(&deriv(
+            "/f",
+            &[("lon", 1), ("time", 1)],
+            Method::FiniteDifference,
+            4,
+        ))
+        .unwrap();
+    assert_eq!(dxt.name, "d2f_dxt");
+    assert_eq!(dxt.attr_str("long_name"), Some("∂²f/∂x∂t"));
+    assert_eq!(dxt.units(), Some("K m-1 day-1"));
+    let want = g.field(|_, l, _| l.cos() / A);
+    assert!(rel_err(&read_all(&src, &dxt.path), &want) < 1e-3);
+}
+
+#[test]
+fn noleap_months_use_calendar_days() {
+    // Monthly means in a 365-day calendar, as "days since" mid-month values.
+    let days = [15.5, 45.0, 74.5, 105.0, 135.5, 166.0];
+    let n = days.len();
+    let mem = MemSource::new(
+        "monthly",
+        vec![
+            (
+                "time",
+                vec![("time", n)],
+                vec![
+                    ("units", s("days since 2001-01-01")),
+                    ("calendar", s("noleap")),
+                ],
+                days.to_vec(),
+            ),
+            (
+                "f",
+                vec![("time", n)],
+                vec![("units", s("mm"))],
+                days.iter().map(|d| 2.0 * d).collect(),
+            ),
+        ],
+    );
+    let src = DerivedSource::new(Arc::new(mem), new_block_cache(1 << 20), None);
+    let d = src
+        .define(&deriv("/f", &[("time", 1)], Method::FiniteDifference, 2))
+        .unwrap();
+    assert_eq!(d.units(), Some("mm day-1"));
+    // Linear in calendar days: exact on the uneven spacing.
+    for v in read_all(&src, &d.path) {
+        assert!((v - 2.0).abs() < 1e-5, "{v}");
+    }
+}
+
+#[test]
+fn missing_values_stay_local() {
+    let g = Grid::new(4.0);
+    let mut f = g.field(|_, l, p| l.sin() * p.cos());
+    // A "continent": NaN over a block of the first step.
+    for j in 10..15 {
+        for i in 20..30 {
+            f[j * g.nx + i] = f64::NAN;
+        }
+    }
+    let src = g.source(vec![("f", "K", f)]);
+    let d = src
+        .define(&deriv("/f", &[("lon", 1)], Method::FiniteDifference, 2))
+        .unwrap();
+    let all = read_all(&src, &d.path);
+    let want = g.field(|_, l, _| l.cos() / A);
+    for j in 0..g.ny {
+        for i in 0..g.nx {
+            let k = j * g.nx + i;
+            let masked = (10..15).contains(&j) && (20..30).contains(&i);
+            assert_eq!(all[k].is_nan(), masked, "({j}, {i})");
+            if !masked {
+                // One-sided next to the coast: first order, still close.
+                assert!(
+                    (all[k] - want[k]).abs() < 0.02 / A,
+                    "({j}, {i}) {} vs {}",
+                    all[k],
+                    want[k]
+                );
+            }
+        }
+    }
+    // Spectral refuses non-periodic axes and leaves gappy lines missing.
+    assert!(
+        src.define(&deriv(
+            "/f",
+            &[("lat", 1)],
+            Method::Spectral { filter: false },
+            2
+        ))
+        .is_err()
+    );
+    let sp = src
+        .define(&deriv(
+            "/f",
+            &[("lon", 1)],
+            Method::Spectral { filter: true },
+            2,
+        ))
+        .unwrap();
+    let sv = read_all(&src, &sp.path);
+    assert!(sv[12 * g.nx].is_nan() && !sv[2 * g.nx].is_nan());
+}
+
+#[test]
+fn gradient_mean_anomaly_difference_convert() {
+    let g = Grid::new(10.0);
+    let src = g.source(vec![
+        (
+            "t",
+            "K",
+            g.field(|t, l, p| 280.0 + t + 10.0 * l.sin() * p.cos()),
+        ),
+        ("t2", "K", g.field(|t, _, _| 270.0 + t)),
+    ]);
+    let grad = src
+        .define(&DerivedSpec {
+            name: "grad".into(),
+            op: Op::GradientMagnitude {
+                var: "/t".into(),
+                axes: lonlat(),
+                accuracy: 4,
+            },
+        })
+        .unwrap();
+    assert_eq!(grad.units(), Some("K m-1"));
+    let want = g.field(|_, l, p| 10.0 * (l.cos().powi(2) + (l.sin() * p.sin()).powi(2)).sqrt() / A);
+    assert!(rel_err(&read_all(&src, &grad.path), &want) < 5e-3);
+
+    let mean = src
+        .define(&DerivedSpec {
+            name: String::new(),
+            op: Op::Mean {
+                var: "/t".into(),
+                dim: "time".into(),
+            },
+        })
+        .unwrap();
+    assert_eq!(mean.shape(), vec![1, g.ny, g.nx]);
+    let m = read_all(&src, &mean.path);
+    let want: Vec<f64> =
+        g.field(|_, l, p| 281.5 + 10.0 * l.sin() * p.cos())[..g.ny * g.nx].to_vec();
+    assert!(rel_err(&m, &want) < 1e-6);
+
+    let anom = src
+        .define(&DerivedSpec {
+            name: String::new(),
+            op: Op::Anomaly {
+                var: "/t".into(),
+                dim: "time".into(),
+            },
+        })
+        .unwrap();
+    assert_eq!(anom.name, "t_anom_time");
+    let a = read_all(&src, &anom.path);
+    for (k, v) in a.iter().enumerate() {
+        let t = (k / (g.ny * g.nx)) as f64;
+        assert!((v - (t - 1.5)).abs() < 1e-4, "{v}");
+    }
+    // The helper mean is not listed.
+    assert!(
+        src.metadata()
+            .all_variables()
+            .all(|v| !v.name.starts_with("__"))
+    );
+
+    let diff = src
+        .define(&DerivedSpec {
+            name: String::new(),
+            op: Op::Difference {
+                a: Field::here("/t"),
+                b: Field::here("/t2"),
+            },
+        })
+        .unwrap();
+    let d = read_all(&src, &diff.path);
+    let want = g.field(|_, l, p| 10.0 + 10.0 * l.sin() * p.cos());
+    assert!(rel_err(&d, &want) < 1e-6);
+
+    let c = src
+        .define(&DerivedSpec {
+            name: String::new(),
+            op: Op::Convert {
+                var: anom.path.clone(),
+                scale: 1.0,
+                offset: -273.15,
+                units: "degC".into(),
+            },
+        })
+        .unwrap();
+    assert_eq!(c.units(), Some("degC"));
+    assert!((read_all(&src, &c.path)[0] - (-1.5 - 273.15)).abs() < 1e-4);
+
+    // Removing: refused while used, then allowed.
+    assert!(src.remove(&anom.path).is_err());
+    src.remove(&c.path).unwrap();
+    src.remove(&anom.path).unwrap();
+    assert!(src.metadata().variable(&anom.path).is_none());
+}
+
+#[test]
+fn cartesian_curl_components() {
+    // A box with z (m), y (m), x (m): u = z·y, v = x·z, w = x·y.
+    // curl = (∂w/∂y − ∂v/∂z, ∂u/∂z − ∂w/∂x, ∂v/∂x − ∂u/∂y) = (x − x, y − y, z − z) = 0;
+    // and for u = −y, v = x, w = 0: curl = (0, 0, 2).
+    let (nz, ny, nx) = (5, 6, 7);
+    let grid = |f: &dyn Fn(f64, f64, f64) -> f64| -> Vec<f64> {
+        let mut v = vec![];
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    v.push(f(k as f64 * 10.0, j as f64 * 1000.0, i as f64 * 1000.0));
+                }
+            }
+        }
+        v
+    };
+    let dims = vec![("z", nz), ("y", ny), ("x", nx)];
+    let m = |n: usize, step: f64| (0..n).map(|i| i as f64 * step).collect::<Vec<_>>();
+    let mem = MemSource::new(
+        "box",
+        vec![
+            (
+                "z",
+                vec![("z", nz)],
+                vec![("units", s("m")), ("axis", s("Z"))],
+                m(nz, 10.0),
+            ),
+            (
+                "y",
+                vec![("y", ny)],
+                vec![("units", s("km")), ("axis", s("Y"))],
+                m(ny, 1.0),
+            ),
+            (
+                "x",
+                vec![("x", nx)],
+                vec![("units", s("km")), ("axis", s("X"))],
+                m(nx, 1.0),
+            ),
+            (
+                "u",
+                dims.clone(),
+                vec![("units", s("m s-1"))],
+                grid(&|_, y, _| -y),
+            ),
+            (
+                "v",
+                dims.clone(),
+                vec![("units", s("m s-1"))],
+                grid(&|_, _, x| x),
+            ),
+            (
+                "w",
+                dims.clone(),
+                vec![("units", s("m s-1"))],
+                grid(&|_, _, _| 0.0),
+            ),
+        ],
+    );
+    let src = DerivedSource::new(Arc::new(mem), new_block_cache(1 << 20), None);
+    let axes = Axes {
+        x: "x".into(),
+        y: "y".into(),
+        z: Some("z".into()),
+    };
+    for (c, want) in [
+        (Component::X, 0.0),
+        (Component::Y, 0.0),
+        (Component::Z, 2.0),
+    ] {
+        let v = src
+            .define(&DerivedSpec {
+                name: String::new(),
+                op: Op::Curl {
+                    u: "/u".into(),
+                    v: "/v".into(),
+                    w: "/w".into(),
+                    axes: axes.clone(),
+                    component: c,
+                    accuracy: 2,
+                },
+            })
+            .unwrap();
+        assert_eq!(v.units(), Some("s-1"));
+        for x in read_all(&src, &v.path) {
+            assert!((x - want).abs() < 1e-9, "{c:?}: {x}");
+        }
+    }
+}
+
+#[test]
+fn blocks_and_sub_windows_agree_with_whole_reads() {
+    let g = Grid::new(2.0);
+    let src = g.source(vec![(
+        "f",
+        "K",
+        g.field(|t, l, p| (2.0 * l).sin() * p.cos().powi(2) + t),
+    )]);
+    let d = src
+        .define(&deriv(
+            "/f",
+            &[("lat", 2), ("lon", 1)],
+            Method::FiniteDifference,
+            4,
+        ))
+        .unwrap();
+    let all = read_all(&src, &d.path);
+    let cancel = CancelToken::new();
+    for (j0, j1, i0, i1) in [
+        (0, 9, 0, 7),
+        (30, 50, 100, 140),
+        (g.ny - 5, g.ny, g.nx - 9, g.nx),
+    ] {
+        let slab = Hyperslab(vec![
+            DimSlice::index(2),
+            DimSlice::range(j0, j1),
+            DimSlice::range(i0, i1),
+        ]);
+        let part = src.read_f64(&d.path, &slab, &cancel).unwrap();
+        for j in j0..j1 {
+            for i in i0..i1 {
+                let a = part.data[(j - j0) * (i1 - i0) + (i - i0)];
+                let b = all[(2 * g.ny + j) * g.nx + i];
+                // Equal up to rounding (wrapped longitudes are re-derived).
+                assert!(
+                    (a - b).abs() <= 1e-9 * b.abs() || (a.is_nan() && b.is_nan()),
+                    "({j},{i}): {a} vs {b}"
+                );
+            }
+        }
+    }
+    // Strided reads pick the same values.
+    let slab = Hyperslab(vec![
+        DimSlice::index(0),
+        DimSlice {
+            start: 1,
+            count: 20,
+            stride: 4,
+        },
+        DimSlice {
+            start: 3,
+            count: 30,
+            stride: 6,
+        },
+    ]);
+    let part = src.read_f64(&d.path, &slab, &cancel).unwrap();
+    for a in 0..20 {
+        for b in 0..30 {
+            let (x, y) = (part.data[a * 30 + b], all[(1 + 4 * a) * g.nx + 3 + 6 * b]);
+            assert!((x - y).abs() <= 1e-9 * y.abs(), "{x} vs {y}");
+        }
+    }
+    let _ = PI;
+}
+
+#[test]
+fn rossby_haurwitz_vorticity() {
+    // Williamson et al. (1992), test case 6: wavenumber R = 4.
+    let (w, k, r) = (7.848e-6, 7.848e-6, 4.0f64);
+    let g = Grid::new(1.0);
+    let u = g.field(|_, l, p| {
+        A * w * p.cos()
+            + A * k
+                * p.cos().powf(r - 1.0)
+                * (r * p.sin().powi(2) - p.cos().powi(2))
+                * (r * l).cos()
+    });
+    let v = g.field(|_, l, p| -A * k * r * p.cos().powf(r - 1.0) * p.sin() * (r * l).sin());
+    let src = g.source(vec![("u", "m s-1", u), ("v", "m s-1", v)]);
+    let want = g.field(|_, l, p| {
+        2.0 * w * p.sin() - k * p.sin() * p.cos().powf(r) * (r * r + 3.0 * r + 2.0) * (r * l).cos()
+    });
+    for (acc, tol) in [(2u8, 2e-3), (4, 2e-5)] {
+        let z = src
+            .define(&DerivedSpec {
+                name: String::new(),
+                op: Op::Vorticity {
+                    u: "/u".into(),
+                    v: "/v".into(),
+                    axes: lonlat(),
+                    accuracy: acc,
+                },
+            })
+            .unwrap();
+        let e = rel_err(&read_all(&src, &z.path), &want);
+        assert!(e < tol, "accuracy {acc}: {e}");
+    }
+}

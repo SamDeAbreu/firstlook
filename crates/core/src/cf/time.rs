@@ -391,6 +391,18 @@ impl CfTime {
         })
     }
 
+    /// Seconds from the epoch to `value`, counted in this calendar (so a
+    /// `noleap` year is 365 days and calendar months have their real
+    /// lengths). `None` where `decode` fails.
+    pub fn seconds_since_epoch(&self, value: f64) -> Option<f64> {
+        let dt = self.decode(value)?;
+        let cal = self.calendar;
+        let e = &self.epoch;
+        let days =
+            cal.day_number(dt.year, dt.month, dt.day) - cal.day_number(e.year, e.month, e.day);
+        Some(days as f64 * 86400.0 + dt.seconds_of_day() - e.seconds_of_day())
+    }
+
     /// Encode a date back to a numeric value in these units (inverse of decode
     /// for second-based units).
     pub fn encode(&self, dt: &CalDateTime) -> f64 {

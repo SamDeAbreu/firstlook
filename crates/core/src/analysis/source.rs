@@ -1,0 +1,1235 @@
+//! [`DerivedSource`]: a data source with computed variables.
+//!
+//! Derived variables are evaluated for whatever region is asked for. Each
+//! operator asks its inputs for the region it needs (the request plus a halo
+//! along differentiated axes, wrapped around on periodic longitude), and
+//! inputs are read through the shared block cache, so neighbouring tiles
+//! reuse decoded chunks. Inputs may themselves be derived, so operators
+//! compose: the anomaly of a vorticity, a unit conversion of a gradient.
+//!
+//! Derived variables return decoded values (NaN for missing), carry no
+//! packing attributes, and keep the chunk shape of their input so blocks
+//! line up.
+
+use super::fd;
+use super::geometry::{AxisGeom, AxisPhys, EARTH_RADIUS_M, axes_for};
+use super::spectral;
+use super::units::{self, Units};
+use super::{Component, DERIVED_ATTR, DerivedSpec, Field, Method, Op, Step};
+use crate::error::{Error, Result};
+use crate::model::{
+    AttrValue, Attribute, DType, DatasetMeta, Dimension, Group, Storage, Variable, join_path,
+    parent_path,
+};
+use crate::selection::Hyperslab;
+use crate::source::{CancelToken, DataSource, Location, NdArray, SharedSource};
+use crate::tiles::{BlockCache, block_shape, get_block};
+use parking_lot::{Mutex, RwLock};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+/// Opens another file (by its path on the machine holding the data) for
+/// differences between files.
+pub type Resolver = Arc<dyn Fn(&str) -> Result<SharedSource> + Send + Sync>;
+
+/// Indices to evaluate, per dimension. Indices along a periodic axis may lie
+/// outside `0..len` (they wrap).
+type Region = Vec<Vec<isize>>;
+
+struct Derived {
+    spec: DerivedSpec,
+    var: Variable,
+    /// Internal helper (the mean behind an anomaly): not listed in metadata.
+    hidden: bool,
+    /// Hidden helper variables this one reads.
+    helpers: Vec<String>,
+}
+
+struct State {
+    derived: HashMap<String, Arc<Derived>>,
+    meta: Arc<DatasetMeta>,
+}
+
+/// Wraps a source and adds derived variables to it.
+pub struct DerivedSource {
+    base: SharedSource,
+    cache: Arc<BlockCache>,
+    resolver: Option<Resolver>,
+    radius: f64,
+    state: RwLock<State>,
+    others: Mutex<HashMap<String, SharedSource>>,
+    geoms: Mutex<HashMap<String, Arc<Vec<AxisGeom>>>>,
+}
+
+impl std::fmt::Debug for DerivedSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DerivedSource")
+            .field("location", self.base.location())
+            .finish()
+    }
+}
+
+impl DerivedSource {
+    pub fn new(base: SharedSource, cache: Arc<BlockCache>, resolver: Option<Resolver>) -> Self {
+        let meta = base.metadata();
+        DerivedSource {
+            base,
+            cache,
+            resolver,
+            radius: EARTH_RADIUS_M,
+            state: RwLock::new(State {
+                derived: HashMap::new(),
+                meta,
+            }),
+            others: Mutex::new(HashMap::new()),
+            geoms: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn base(&self) -> &SharedSource {
+        &self.base
+    }
+
+    /// Specs of the visible derived variables, in definition order of names.
+    pub fn specs(&self) -> Vec<DerivedSpec> {
+        let st = self.state.read();
+        let mut v: Vec<_> = st
+            .derived
+            .values()
+            .filter(|d| !d.hidden)
+            .map(|d| d.spec.clone())
+            .collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v
+    }
+
+    pub fn is_derived(&self, path: &str) -> bool {
+        self.state.read().derived.contains_key(path)
+    }
+
+    fn derived(&self, path: &str) -> Option<Arc<Derived>> {
+        self.state.read().derived.get(path).cloned()
+    }
+
+    fn meta(&self) -> Arc<DatasetMeta> {
+        self.state.read().meta.clone()
+    }
+
+    fn variable(&self, path: &str) -> Result<Variable> {
+        if let Some(d) = self.derived(path) {
+            return Ok(d.var.clone());
+        }
+        self.meta()
+            .variable(path)
+            .cloned()
+            .ok_or_else(|| Error::NoSuchVariable(path.to_string()))
+    }
+
+    fn geom(&self, path: &str) -> Result<Arc<Vec<AxisGeom>>> {
+        if let Some(g) = self.geoms.lock().get(path) {
+            return Ok(g.clone());
+        }
+        let var = self.variable(path)?;
+        let meta = self.meta_with_hidden();
+        let g = Arc::new(axes_for(self, &meta, &var)?);
+        self.geoms.lock().insert(path.to_string(), g.clone());
+        Ok(g)
+    }
+
+    /// Metadata including hidden helpers (for coordinate lookups).
+    fn meta_with_hidden(&self) -> DatasetMeta {
+        let st = self.state.read();
+        let mut meta = (*st.meta).clone();
+        for d in st.derived.values().filter(|d| d.hidden) {
+            insert_var(&mut meta, d.var.clone());
+        }
+        meta
+    }
+
+    fn other(&self, file: &str) -> Result<SharedSource> {
+        if let Some(s) = self.others.lock().get(file) {
+            return Ok(s.clone());
+        }
+        let r = self.resolver.as_ref().ok_or_else(|| {
+            Error::Other("differences between files are not available here".into())
+        })?;
+        let s = r(file)?;
+        self.others.lock().insert(file.to_string(), s.clone());
+        Ok(s)
+    }
+
+    // ---- defining ----
+
+    /// Add a derived variable; returns its metadata.
+    pub fn define(&self, spec: &DerivedSpec) -> Result<Variable> {
+        let meta = self.meta();
+        let mut spec = spec.clone();
+        let inputs: Vec<Variable> = spec
+            .op
+            .inputs()
+            .iter()
+            .map(|p| self.variable(p))
+            .collect::<Result<_>>()?;
+        for v in &inputs {
+            if !v.dtype.is_numeric() {
+                return Err(Error::NotNumeric(v.path.clone()));
+            }
+        }
+        let primary = match &spec.op {
+            Op::Difference { a, .. } if a.file.is_some() => {
+                return Err(Error::Other(
+                    "the first operand of a difference must be in this file".into(),
+                ));
+            }
+            _ => inputs
+                .first()
+                .cloned()
+                .ok_or_else(|| Error::Other("no input variable".into()))?,
+        };
+        let g = self.geom(&primary.path)?;
+        let dim_index = |name: &str| -> Result<usize> {
+            primary
+                .dims
+                .iter()
+                .position(|d| d.name == name)
+                .ok_or_else(|| Error::Other(format!("{} has no dimension {name}", primary.name)))
+        };
+        // Inputs of vector operators and differences must line up.
+        for v in &inputs[1..] {
+            if v.shape() != primary.shape() {
+                return Err(Error::Other(format!(
+                    "{} and {} have different shapes",
+                    primary.name, v.name
+                )));
+            }
+        }
+        let check_acc = |a: u8| -> Result<()> {
+            if matches!(a, 2 | 4 | 6) {
+                Ok(())
+            } else {
+                Err(Error::Other("accuracy must be 2, 4 or 6".into()))
+            }
+        };
+
+        let in_units = primary.units().map(str::to_string);
+        let short = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+        let mut dims = primary.dims.clone();
+        let mut chunks = primary.storage.chunks.clone();
+        let mut helpers = Vec::new();
+        let (auto_name, long_name, units): (String, String, String) = match &spec.op {
+            Op::Derivative {
+                var,
+                steps,
+                method,
+                accuracy,
+            } => {
+                check_acc(*accuracy)?;
+                if steps.is_empty() {
+                    return Err(Error::Other("no derivative steps".into()));
+                }
+                let mut per = Units::one();
+                let mut letters = Vec::new();
+                for s in steps {
+                    let d = dim_index(&s.dim)?;
+                    if !(1..=8).contains(&s.order) {
+                        return Err(Error::Other("derivative order must be 1 to 8".into()));
+                    }
+                    if g[d].len() < s.order as usize + 1 {
+                        return Err(Error::Other(format!("{} is too short", s.dim)));
+                    }
+                    if let Method::Spectral { .. } = method
+                        && !(g[d].period.is_some() && g[d].uniform)
+                    {
+                        return Err(Error::Other(format!(
+                            "spectral derivatives need a periodic, uniformly spaced axis; {} is not",
+                            s.dim
+                        )));
+                    }
+                    per = per.combine(&g[d].unit.clone().pow(-(s.order as i32)));
+                    letters.push((g[d].letter(), s.order));
+                }
+                let total: u8 = steps.iter().map(|s| s.order).sum();
+                let n = short(var);
+                let lname = format!(
+                    "∂{}{n}/{}",
+                    sup(total),
+                    letters
+                        .iter()
+                        .map(|(l, o)| format!("∂{l}{}", sup(*o)))
+                        .collect::<String>()
+                );
+                let name = format!(
+                    "d{}{n}_d{}",
+                    if total > 1 {
+                        total.to_string()
+                    } else {
+                        String::new()
+                    },
+                    letters
+                        .iter()
+                        .map(|(l, o)| if *o > 1 { format!("{l}{o}") } else { l.clone() })
+                        .collect::<String>()
+                );
+                let mut lname = lname;
+                if let Method::Spectral { .. } = method {
+                    lname.push_str(" (spectral)");
+                }
+                (name, lname, units::times(in_units.as_deref(), &per))
+            }
+            Op::GradientMagnitude {
+                var,
+                axes,
+                accuracy,
+            }
+            | Op::Gradient {
+                var,
+                axes,
+                accuracy,
+                ..
+            } => {
+                check_acc(*accuracy)?;
+                let (x, y) = (dim_index(&axes.x)?, dim_index(&axes.y)?);
+                let per = g[x].unit.clone().inverse();
+                let _ = y;
+                let n = short(var);
+                let (name, lname) = match &spec.op {
+                    Op::Gradient { y: true, .. } => (
+                        format!("d{n}_d{}", g[y].letter()),
+                        format!("∂{n}/∂{}", g[y].letter()),
+                    ),
+                    Op::Gradient { .. } => (
+                        format!("d{n}_d{}", g[x].letter()),
+                        format!("∂{n}/∂{}", g[x].letter()),
+                    ),
+                    _ => (format!("grad_{n}"), format!("|∇{n}|")),
+                };
+                (name, lname, units::times(in_units.as_deref(), &per))
+            }
+            Op::Divergence {
+                u,
+                v,
+                axes,
+                accuracy,
+            } => {
+                check_acc(*accuracy)?;
+                let x = dim_index(&axes.x)?;
+                dim_index(&axes.y)?;
+                (
+                    format!("div_{}_{}", short(u), short(v)),
+                    format!("∇·({}, {})", short(u), short(v)),
+                    units::times(in_units.as_deref(), &g[x].unit.clone().inverse()),
+                )
+            }
+            Op::Vorticity {
+                u,
+                v,
+                axes,
+                accuracy,
+            } => {
+                check_acc(*accuracy)?;
+                let x = dim_index(&axes.x)?;
+                dim_index(&axes.y)?;
+                (
+                    format!("vort_{}_{}", short(u), short(v)),
+                    format!("ζ = ∂{}/∂x − ∂{}/∂y", short(v), short(u)),
+                    units::times(in_units.as_deref(), &g[x].unit.clone().inverse()),
+                )
+            }
+            Op::Curl {
+                u,
+                v,
+                w,
+                axes,
+                component,
+                accuracy,
+            } => {
+                check_acc(*accuracy)?;
+                let x = dim_index(&axes.x)?;
+                dim_index(&axes.y)?;
+                let z = dim_index(axes.z.as_deref().ok_or_else(|| {
+                    Error::Other("the 3-D curl needs a vertical dimension".into())
+                })?)?;
+                let (u, v, w) = (short(u), short(v), short(w));
+                let (c, lname, base, per) = match component {
+                    Component::X => (
+                        "x",
+                        format!("(∇×V)ₓ = ∂{w}/∂y − ∂{v}/∂z"),
+                        inputs[2].units(),
+                        g[x].unit.clone().inverse(),
+                    ),
+                    Component::Y => (
+                        "y",
+                        format!("(∇×V)ᵧ = ∂{u}/∂z − ∂{w}/∂x"),
+                        inputs[0].units(),
+                        g[z].unit.clone().inverse(),
+                    ),
+                    Component::Z => (
+                        "z",
+                        format!("(∇×V)_z = ∂{v}/∂x − ∂{u}/∂y"),
+                        inputs[0].units(),
+                        g[x].unit.clone().inverse(),
+                    ),
+                };
+                (
+                    format!("curl{c}_{u}_{v}_{w}"),
+                    lname,
+                    units::times(base, &per),
+                )
+            }
+            Op::Mean { var, dim } => {
+                let d = dim_index(dim)?;
+                dims[d] = Dimension {
+                    name: format!("{dim}_mean"),
+                    len: 1,
+                    unlimited: false,
+                };
+                if let Some(c) = &mut chunks {
+                    c[d] = 1;
+                }
+                (
+                    format!("{}_mean_{dim}", short(var)),
+                    format!("{}, mean over {dim}", short(var)),
+                    in_units.clone().unwrap_or_default(),
+                )
+            }
+            Op::Anomaly { var, dim } => {
+                dim_index(dim)?;
+                (
+                    format!("{}_anom_{dim}", short(var)),
+                    format!("{} − mean over {dim}", short(var)),
+                    in_units.clone().unwrap_or_default(),
+                )
+            }
+            Op::Difference { a, b } => {
+                let bvar = match &b.file {
+                    None => self.variable(&b.var)?,
+                    Some(f) => {
+                        let src = self.other(f)?;
+                        src.metadata()
+                            .variable(&b.var)
+                            .cloned()
+                            .ok_or_else(|| Error::NoSuchVariable(format!("{f}:{}", b.var)))?
+                    }
+                };
+                if bvar.shape() != primary.shape() {
+                    return Err(Error::Other(format!(
+                        "{} and {} have different shapes",
+                        primary.name, bvar.name
+                    )));
+                }
+                let bname = match &b.file {
+                    Some(f) => format!("{} ({})", short(&b.var), short(f)),
+                    None => short(&b.var),
+                };
+                (
+                    format!("{}_minus_{}", short(&a.var), short(&b.var)),
+                    format!("{} − {bname}", short(&a.var)),
+                    in_units.clone().unwrap_or_default(),
+                )
+            }
+            Op::Convert { var, units, .. } => (
+                format!("{}_{}", short(var), sanitize(units)),
+                format!("{} in {units}", short(var)),
+                units.clone(),
+            ),
+        };
+
+        // Anomalies subtract a cached mean, defined as a hidden helper.
+        if let Op::Anomaly { var, dim } = &spec.op {
+            let helper = DerivedSpec {
+                name: format!("__firstlook_mean_{}_{dim}", short(var)),
+                op: Op::Mean {
+                    var: var.clone(),
+                    dim: dim.clone(),
+                },
+            };
+            let path = join_path(&parent_path(&primary.path), &helper.name);
+            if !self.is_derived(&path) {
+                self.define_inner(&helper, true)?;
+            }
+            helpers.push(path);
+        }
+
+        if spec.name.trim().is_empty() {
+            spec.name = auto_name;
+        }
+        let name = sanitize(&spec.name);
+        let group = parent_path(&primary.path);
+        let name = unique_name(&meta, &group, &name);
+        spec.name = name.clone();
+        let mut attrs = vec![
+            Attribute {
+                name: "long_name".into(),
+                value: AttrValue::Str(long_name.clone()),
+            },
+            Attribute {
+                name: DERIVED_ATTR.into(),
+                value: AttrValue::Str(long_name),
+            },
+        ];
+        if !units.is_empty() {
+            attrs.push(Attribute {
+                name: "units".into(),
+                value: AttrValue::Str(units),
+            });
+        }
+        for keep in ["coordinates", "grid_mapping", "standard_name_of_input"] {
+            if let Some(a) = primary.attr(keep) {
+                attrs.push(Attribute {
+                    name: keep.into(),
+                    value: a.clone(),
+                });
+            }
+        }
+        let var = Variable {
+            name: name.clone(),
+            path: join_path(&group, &name),
+            dims,
+            dtype: DType::F32,
+            attrs,
+            storage: Storage {
+                chunks,
+                filters: vec![],
+            },
+        };
+        self.insert(spec, var.clone(), false, helpers);
+        Ok(var)
+    }
+
+    fn define_inner(&self, spec: &DerivedSpec, hidden: bool) -> Result<Variable> {
+        let v = self.define(spec)?;
+        if hidden {
+            let mut st = self.state.write();
+            if let Some(d) = st.derived.get(&v.path).cloned() {
+                st.derived.insert(
+                    v.path.clone(),
+                    Arc::new(Derived {
+                        spec: d.spec.clone(),
+                        var: d.var.clone(),
+                        hidden: true,
+                        helpers: d.helpers.clone(),
+                    }),
+                );
+                let mut meta = (*st.meta).clone();
+                remove_var(&mut meta, &v.path);
+                st.meta = Arc::new(meta);
+            }
+        }
+        Ok(v)
+    }
+
+    fn insert(&self, spec: DerivedSpec, var: Variable, hidden: bool, helpers: Vec<String>) {
+        let mut st = self.state.write();
+        let mut meta = (*st.meta).clone();
+        if !hidden {
+            insert_var(&mut meta, var.clone());
+        }
+        st.meta = Arc::new(meta);
+        st.derived.insert(
+            var.path.clone(),
+            Arc::new(Derived {
+                spec,
+                var,
+                hidden,
+                helpers,
+            }),
+        );
+    }
+
+    /// Remove a derived variable (and helpers nothing else uses). Fails if
+    /// another derived variable reads it.
+    pub fn remove(&self, path: &str) -> Result<()> {
+        let mut st = self.state.write();
+        let Some(d) = st.derived.get(path).cloned() else {
+            return Err(Error::NoSuchVariable(path.to_string()));
+        };
+        let users: Vec<String> = st
+            .derived
+            .values()
+            .filter(|o| o.var.path != path && !o.hidden && o.spec.op.inputs().contains(&path))
+            .map(|o| o.var.name.clone())
+            .collect();
+        if !users.is_empty() {
+            return Err(Error::Other(format!(
+                "{} is used by {}",
+                d.var.name,
+                users.join(", ")
+            )));
+        }
+        st.derived.remove(path);
+        for h in &d.helpers {
+            let used = st.derived.values().any(|o| o.helpers.contains(h));
+            if !used {
+                st.derived.remove(h);
+            }
+        }
+        let mut meta = (*st.meta).clone();
+        remove_var(&mut meta, path);
+        st.meta = Arc::new(meta);
+        drop(st);
+        let uid = self.uid();
+        self.cache.retain(|k| {
+            !(k.source == uid && (&*k.var == path || d.helpers.iter().any(|h| **h == *k.var)))
+        });
+        self.geoms.lock().remove(path);
+        Ok(())
+    }
+
+    // ---- evaluating ----
+
+    /// Values of variable `path` (derived or stored, decoded) at `region`.
+    fn input(&self, path: &str, region: &Region, cancel: &CancelToken) -> Result<Vec<f64>> {
+        let var = self.variable(path)?;
+        let g = self.geom(path)?;
+        let idx = real_indices(&g, region)?;
+        gather(self, &self.cache, &var, &idx, cancel)
+    }
+
+    fn eval(&self, d: &Derived, region: &Region, cancel: &CancelToken) -> Result<Vec<f64>> {
+        cancel.check()?;
+        let g = self.geom(&d.var.path)?;
+        let shape = shape_of(region);
+        let dim = |name: &str| -> Result<usize> {
+            d.var
+                .dims
+                .iter()
+                .position(|x| x.name == name)
+                .ok_or_else(|| Error::Other(format!("no dimension {name}")))
+        };
+        match &d.spec.op {
+            Op::Derivative {
+                var,
+                steps,
+                method,
+                accuracy,
+            } => self.steps(var, steps, *method, *accuracy as usize, &g, region, cancel),
+            Op::Gradient {
+                var,
+                axes,
+                y,
+                accuracy,
+            } => {
+                let a = if *y { dim(&axes.y)? } else { dim(&axes.x)? };
+                let f = |r: &Region| self.input(var, r, cancel);
+                self.deriv_phys(
+                    &f,
+                    region,
+                    &g,
+                    a,
+                    1,
+                    Method::FiniteDifference,
+                    *accuracy as usize,
+                )
+            }
+            Op::GradientMagnitude {
+                var,
+                axes,
+                accuracy,
+            } => {
+                let (x, y) = (dim(&axes.x)?, dim(&axes.y)?);
+                let f = |r: &Region| self.input(var, r, cancel);
+                let acc = *accuracy as usize;
+                let gx = self.deriv_phys(&f, region, &g, x, 1, Method::FiniteDifference, acc)?;
+                let gy = self.deriv_phys(&f, region, &g, y, 1, Method::FiniteDifference, acc)?;
+                Ok(gx.iter().zip(&gy).map(|(a, b)| a.hypot(*b)).collect())
+            }
+            Op::Divergence {
+                u,
+                v,
+                axes,
+                accuracy,
+            } => {
+                let (x, y) = (dim(&axes.x)?, dim(&axes.y)?);
+                self.div_or_vort(u, v, x, y, false, &g, region, *accuracy as usize, cancel)
+            }
+            Op::Vorticity {
+                u,
+                v,
+                axes,
+                accuracy,
+            } => {
+                let (x, y) = (dim(&axes.x)?, dim(&axes.y)?);
+                self.div_or_vort(u, v, x, y, true, &g, region, *accuracy as usize, cancel)
+            }
+            Op::Curl {
+                u,
+                v,
+                w,
+                axes,
+                component,
+                accuracy,
+            } => {
+                let (x, y) = (dim(&axes.x)?, dim(&axes.y)?);
+                let z = dim(axes.z.as_deref().unwrap_or_default())?;
+                let acc = *accuracy as usize;
+                let fd = Method::FiniteDifference;
+                let fu = |r: &Region| self.input(u, r, cancel);
+                let fv = |r: &Region| self.input(v, r, cancel);
+                let fw = |r: &Region| self.input(w, r, cancel);
+                match component {
+                    Component::X => {
+                        let a = self.deriv_phys(&fw, region, &g, y, 1, fd, acc)?;
+                        let b = self.deriv_phys(&fv, region, &g, z, 1, fd, acc)?;
+                        Ok(a.iter().zip(&b).map(|(a, b)| a - b).collect())
+                    }
+                    Component::Y => {
+                        let a = self.deriv_phys(&fu, region, &g, z, 1, fd, acc)?;
+                        let b = self.deriv_phys(&fw, region, &g, x, 1, fd, acc)?;
+                        Ok(a.iter().zip(&b).map(|(a, b)| a - b).collect())
+                    }
+                    Component::Z => self.div_or_vort(u, v, x, y, true, &g, region, acc, cancel),
+                }
+            }
+            Op::Mean { var, dim: name } => {
+                let ig = self.geom(var)?;
+                let d = self
+                    .variable(var)?
+                    .dims
+                    .iter()
+                    .position(|x| x.name == *name)
+                    .ok_or_else(|| Error::Other(format!("no dimension {name}")))?;
+                let mut r = region.clone();
+                r[d] = (0..ig[d].len() as isize).collect();
+                let vals = self.input(var, &r, cancel)?;
+                Ok(mean_along(&vals, &shape_of(&r), d))
+            }
+            Op::Anomaly { var, dim: name } => {
+                let di = dim(name)?;
+                let vals = self.input(var, region, cancel)?;
+                let mean_path = self
+                    .derived(&d.var.path)
+                    .and_then(|x| x.helpers.first().cloned())
+                    .ok_or_else(|| Error::Other("anomaly without its mean".into()))?;
+                let mut mr = region.clone();
+                mr[di] = vec![0];
+                let mean = self.input(&mean_path, &mr, cancel)?;
+                Ok(broadcast_sub(&vals, &shape, di, &mean))
+            }
+            Op::Difference { a, b } => {
+                let va = self.input(&a.var, region, cancel)?;
+                let vb = self.field(b, &g, region, cancel)?;
+                Ok(va.iter().zip(&vb).map(|(a, b)| a - b).collect())
+            }
+            Op::Convert {
+                var, scale, offset, ..
+            } => Ok(self
+                .input(var, region, cancel)?
+                .into_iter()
+                .map(|x| x * scale + offset)
+                .collect()),
+        }
+    }
+
+    fn field(
+        &self,
+        f: &Field,
+        g: &[AxisGeom],
+        region: &Region,
+        cancel: &CancelToken,
+    ) -> Result<Vec<f64>> {
+        match &f.file {
+            None => self.input(&f.var, region, cancel),
+            Some(file) => {
+                let src = self.other(file)?;
+                let var = src
+                    .metadata()
+                    .variable(&f.var)
+                    .cloned()
+                    .ok_or_else(|| Error::NoSuchVariable(f.var.clone()))?;
+                let idx = real_indices(g, region)?;
+                gather(src.as_ref(), &self.cache, &var, &idx, cancel)
+            }
+        }
+    }
+
+    /// Apply derivative steps in order: the last step is outermost.
+    #[allow(clippy::too_many_arguments)]
+    fn steps(
+        &self,
+        var: &str,
+        steps: &[Step],
+        method: Method,
+        acc: usize,
+        g: &[AxisGeom],
+        region: &Region,
+        cancel: &CancelToken,
+    ) -> Result<Vec<f64>> {
+        let Some((last, rest)) = steps.split_last() else {
+            return self.input(var, region, cancel);
+        };
+        let vars = self.variable(var)?;
+        let d = vars
+            .dims
+            .iter()
+            .position(|x| x.name == last.dim)
+            .ok_or_else(|| Error::Other(format!("no dimension {}", last.dim)))?;
+        let inner = |r: &Region| self.steps(var, rest, method, acc, g, r, cancel);
+        self.deriv_phys(&inner, region, g, d, last.order as usize, method, acc)
+    }
+
+    /// Derivative along `dim` in physical units (metric terms applied).
+    #[allow(clippy::too_many_arguments)]
+    fn deriv_phys(
+        &self,
+        f: &dyn Fn(&Region) -> Result<Vec<f64>>,
+        region: &Region,
+        g: &[AxisGeom],
+        dim: usize,
+        order: usize,
+        method: Method,
+        acc: usize,
+    ) -> Result<Vec<f64>> {
+        let mut out = deriv_raw(f, region, g, dim, order, method, acc)?;
+        let shape = shape_of(region);
+        let a = self.radius;
+        match g[dim].phys {
+            AxisPhys::Longitude => match lat_dim(g) {
+                Some(y) => {
+                    let factors: Vec<f64> = region[y]
+                        .iter()
+                        .map(|&v| inv_or_nan(a * g[y].position(v).cos()).powi(order as i32))
+                        .collect();
+                    scale_along(&mut out, &shape, y, &factors);
+                }
+                None => out.iter_mut().for_each(|x| *x /= a.powi(order as i32)),
+            },
+            AxisPhys::Latitude => out.iter_mut().for_each(|x| *x /= a.powi(order as i32)),
+            _ => {}
+        }
+        Ok(out)
+    }
+
+    /// Divergence (`vort` false) or vertical vorticity of (u, v). On a
+    /// longitude/latitude grid:
+    /// div = (∂u/∂λ + ∂(v cos φ)/∂φ) / (a cos φ),
+    /// ζ = (∂v/∂λ − ∂(u cos φ)/∂φ) / (a cos φ).
+    #[allow(clippy::too_many_arguments)]
+    fn div_or_vort(
+        &self,
+        u: &str,
+        v: &str,
+        x: usize,
+        y: usize,
+        vort: bool,
+        g: &[AxisGeom],
+        region: &Region,
+        acc: usize,
+        cancel: &CancelToken,
+    ) -> Result<Vec<f64>> {
+        let fd = Method::FiniteDifference;
+        let (along_x, along_y) = if vort { (v, u) } else { (u, v) };
+        let sign = if vort { -1.0 } else { 1.0 };
+        let fx = |r: &Region| self.input(along_x, r, cancel);
+        let spherical = g[x].phys == AxisPhys::Longitude && g[y].phys == AxisPhys::Latitude;
+        if !spherical {
+            let fy = |r: &Region| self.input(along_y, r, cancel);
+            let a = self.deriv_phys(&fx, region, g, x, 1, fd, acc)?;
+            let b = self.deriv_phys(&fy, region, g, y, 1, fd, acc)?;
+            return Ok(a.iter().zip(&b).map(|(a, b)| a + sign * b).collect());
+        }
+        let fy_cos = |r: &Region| -> Result<Vec<f64>> {
+            let mut vals = self.input(along_y, r, cancel)?;
+            let cos: Vec<f64> = r[y].iter().map(|&k| g[y].position(k).cos()).collect();
+            scale_along(&mut vals, &shape_of(r), y, &cos);
+            Ok(vals)
+        };
+        let a = deriv_raw(&fx, region, g, x, 1, fd, acc)?;
+        let b = deriv_raw(&fy_cos, region, g, y, 1, fd, acc)?;
+        let mut out: Vec<f64> = a.iter().zip(&b).map(|(a, b)| a + sign * b).collect();
+        let factors: Vec<f64> = region[y]
+            .iter()
+            .map(|&k| inv_or_nan(self.radius * g[y].position(k).cos()))
+            .collect();
+        scale_along(&mut out, &shape_of(region), y, &factors);
+        Ok(out)
+    }
+
+    fn read_derived(
+        &self,
+        d: &Derived,
+        slab: &Hyperslab,
+        cancel: &CancelToken,
+    ) -> Result<(Vec<usize>, Vec<f64>)> {
+        let shape = d.var.shape();
+        slab.validate(&shape)?;
+        let region: Region = slab
+            .0
+            .iter()
+            .map(|s| (0..s.count).map(|i| s.source_index(i) as isize).collect())
+            .collect();
+        let vals = if region.iter().any(Vec::is_empty) {
+            vec![]
+        } else {
+            self.eval(d, &region, cancel)?
+        };
+        Ok((slab.shape(), vals))
+    }
+}
+
+impl DataSource for DerivedSource {
+    fn location(&self) -> &Location {
+        self.base.location()
+    }
+
+    fn uid(&self) -> u64 {
+        self.base.uid()
+    }
+
+    fn metadata(&self) -> Arc<DatasetMeta> {
+        self.meta()
+    }
+
+    fn read_f32(&self, var: &str, slab: &Hyperslab, cancel: &CancelToken) -> Result<NdArray<f32>> {
+        match self.derived(var) {
+            Some(d) => {
+                let (shape, v) = self.read_derived(&d, slab, cancel)?;
+                Ok(NdArray::new(
+                    shape,
+                    v.into_iter().map(|x| x as f32).collect::<Vec<_>>(),
+                ))
+            }
+            None => self.base.read_f32(var, slab, cancel),
+        }
+    }
+
+    fn read_f64(&self, var: &str, slab: &Hyperslab, cancel: &CancelToken) -> Result<NdArray<f64>> {
+        match self.derived(var) {
+            Some(d) => {
+                let (shape, v) = self.read_derived(&d, slab, cancel)?;
+                Ok(NdArray::new(shape, v))
+            }
+            None => self.base.read_f64(var, slab, cancel),
+        }
+    }
+
+    fn read_strings(&self, var: &str) -> Result<Vec<String>> {
+        self.base.read_strings(var)
+    }
+
+    fn define(&self, spec: &DerivedSpec) -> Result<Variable> {
+        DerivedSource::define(self, spec)
+    }
+
+    fn remove_derived(&self, path: &str) -> Result<()> {
+        self.remove(path)
+    }
+}
+
+// ---- helpers ----
+
+/// Derivative along `dim` in coordinate units (radians on lon/lat).
+fn deriv_raw(
+    f: &dyn Fn(&Region) -> Result<Vec<f64>>,
+    region: &Region,
+    g: &[AxisGeom],
+    dim: usize,
+    order: usize,
+    method: Method,
+    acc: usize,
+) -> Result<Vec<f64>> {
+    let ax = &g[dim];
+    let want = &region[dim];
+    let n = ax.len() as isize;
+    if let (Method::Spectral { filter }, Some(period)) = (method, ax.period)
+        && ax.uniform
+    {
+        let mut full = region.clone();
+        full[dim] = (0..n).collect();
+        let vals = f(&full)?;
+        let shape = shape_of(&full);
+        let d = spectral::derivative(&vals, &shape, dim, period.abs(), order, filter);
+        // Positions decrease along a descending axis: flip the sign of odd
+        // orders.
+        let d = if period < 0.0 && order % 2 == 1 {
+            d.into_iter().map(|x| -x).collect()
+        } else {
+            d
+        };
+        let picks: Vec<usize> = want.iter().map(|&v| ax.wrap(v)).collect();
+        return Ok(select_along(&d, &shape, dim, &picks));
+    }
+    let h = fd::halo(order, acc) as isize;
+    let lo = *want.iter().min().unwrap_or(&0);
+    let hi = *want.iter().max().unwrap_or(&0);
+    let (start, end) = if ax.period.is_some() {
+        (lo - h, hi + h)
+    } else {
+        ((lo - h).max(0), (hi + h).min(n - 1))
+    };
+    let mut ext = region.clone();
+    ext[dim] = (start..=end).collect();
+    let vals = f(&ext)?;
+    let shape = shape_of(&ext);
+    let pos: Vec<f64> = ext[dim].iter().map(|&v| ax.position(v)).collect();
+    let d = fd::derivative(&vals, &shape, dim, &pos, order, acc);
+    let picks: Vec<usize> = want.iter().map(|&v| (v - start) as usize).collect();
+    Ok(select_along(&d, &shape, dim, &picks))
+}
+
+fn lat_dim(g: &[AxisGeom]) -> Option<usize> {
+    g.iter().position(|a| a.phys == AxisPhys::Latitude)
+}
+
+fn inv_or_nan(x: f64) -> f64 {
+    if x.abs() < 1e-6 { f64::NAN } else { 1.0 / x }
+}
+
+fn shape_of(r: &Region) -> Vec<usize> {
+    r.iter().map(Vec::len).collect()
+}
+
+fn real_indices(g: &[AxisGeom], region: &Region) -> Result<Vec<Vec<usize>>> {
+    region
+        .iter()
+        .zip(g)
+        .map(|(idx, ax)| {
+            idx.iter()
+                .map(|&v| {
+                    if ax.period.is_some() {
+                        Ok(ax.wrap(v))
+                    } else if v >= 0 && (v as usize) < ax.len() {
+                        Ok(v as usize)
+                    } else {
+                        Err(Error::InvalidSelection(format!(
+                            "index {v} outside {}",
+                            ax.dim
+                        )))
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Multiply every element by `f[index along dim]`.
+fn scale_along(vals: &mut [f64], shape: &[usize], dim: usize, f: &[f64]) {
+    let inner: usize = shape[dim + 1..].iter().product();
+    let len = shape[dim];
+    for (k, x) in vals.iter_mut().enumerate() {
+        *x *= f[(k / inner) % len];
+    }
+}
+
+/// Keep positions `picks` along `dim`.
+fn select_along(vals: &[f64], shape: &[usize], dim: usize, picks: &[usize]) -> Vec<f64> {
+    let inner: usize = shape[dim + 1..].iter().product();
+    let len = shape[dim];
+    let outer: usize = shape[..dim].iter().product();
+    let mut out = Vec::with_capacity(outer * picks.len() * inner);
+    for o in 0..outer {
+        for &p in picks {
+            let s = (o * len + p) * inner;
+            out.extend_from_slice(&vals[s..s + inner]);
+        }
+    }
+    out
+}
+
+/// NaN-skipping mean along `dim` (result has length 1 there).
+fn mean_along(vals: &[f64], shape: &[usize], dim: usize) -> Vec<f64> {
+    let inner: usize = shape[dim + 1..].iter().product();
+    let len = shape[dim];
+    let outer: usize = shape[..dim].iter().product();
+    let mut out = vec![f64::NAN; outer * inner];
+    for o in 0..outer {
+        for j in 0..inner {
+            let (mut s, mut n) = (0.0, 0usize);
+            for i in 0..len {
+                let v = vals[(o * len + i) * inner + j];
+                if !v.is_nan() {
+                    s += v;
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                out[o * inner + j] = s / n as f64;
+            }
+        }
+    }
+    out
+}
+
+/// `vals − mean`, `mean` having length 1 along `dim`.
+fn broadcast_sub(vals: &[f64], shape: &[usize], dim: usize, mean: &[f64]) -> Vec<f64> {
+    let inner: usize = shape[dim + 1..].iter().product();
+    let len = shape[dim];
+    vals.iter()
+        .enumerate()
+        .map(|(k, v)| {
+            let o = k / (len * inner);
+            let j = k % inner;
+            v - mean[o * inner + j]
+        })
+        .collect()
+}
+
+/// Per dimension: (block index, [(output position, offset in block)]).
+type BlockGroups = Vec<(usize, Vec<(usize, usize)>)>;
+
+/// Read the elements at `idx` (per-dimension index lists) of `var` from
+/// `src`, decoded, through the block cache.
+fn gather(
+    src: &dyn DataSource,
+    cache: &BlockCache,
+    var: &Variable,
+    idx: &[Vec<usize>],
+    cancel: &CancelToken,
+) -> Result<Vec<f64>> {
+    let shape: Vec<usize> = idx.iter().map(Vec::len).collect();
+    let total: usize = shape.iter().product();
+    let mut out = vec![f64::NAN; total];
+    if total == 0 {
+        return Ok(out);
+    }
+    let rank = idx.len();
+    if rank == 0 {
+        let a = crate::coords::read_decoded_f64(src, var, &Hyperslab(vec![]), cancel)?;
+        out[0] = a.data.first().copied().unwrap_or(f64::NAN);
+        return Ok(out);
+    }
+    let bshape = block_shape(var);
+    // Per dimension: blocks touched, each with (output position, offset in block).
+    let groups: Vec<BlockGroups> = idx
+        .iter()
+        .zip(&bshape)
+        .map(|(list, &b)| {
+            let mut m: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+            for (o, &i) in list.iter().enumerate() {
+                m.entry(i / b).or_default().push((o, i % b));
+            }
+            m.into_iter().collect()
+        })
+        .collect();
+    let mut ostride = vec![1usize; rank];
+    for d in (0..rank - 1).rev() {
+        ostride[d] = ostride[d + 1] * shape[d + 1];
+    }
+    let mut gi = vec![0usize; rank];
+    loop {
+        cancel.check()?;
+        let index: Vec<usize> = (0..rank).map(|d| groups[d][gi[d]].0).collect();
+        let block = get_block(src, cache, var, &bshape, &index, cancel)?;
+        let mut bstride = vec![1usize; rank];
+        for d in (0..rank - 1).rev() {
+            bstride[d] = bstride[d + 1] * block.count[d + 1];
+        }
+        let lists: Vec<&Vec<(usize, usize)>> = (0..rank).map(|d| &groups[d][gi[d]].1).collect();
+        let mut pi = vec![0usize; rank];
+        'inner: loop {
+            let (mut o, mut b) = (0, 0);
+            for d in 0..rank - 1 {
+                let (op, bp) = lists[d][pi[d]];
+                o += op * ostride[d];
+                b += bp * bstride[d];
+            }
+            for &(op, bp) in lists[rank - 1] {
+                out[o + op] = block.data[b + bp] as f64;
+            }
+            let mut d = rank - 1;
+            loop {
+                if d == 0 {
+                    break 'inner;
+                }
+                d -= 1;
+                pi[d] += 1;
+                if pi[d] < lists[d].len() {
+                    break;
+                }
+                pi[d] = 0;
+            }
+        }
+        // Next block combination.
+        let mut d = rank;
+        loop {
+            if d == 0 {
+                return Ok(out);
+            }
+            d -= 1;
+            gi[d] += 1;
+            if gi[d] < groups[d].len() {
+                break;
+            }
+            gi[d] = 0;
+        }
+    }
+}
+
+fn insert_var(meta: &mut DatasetMeta, var: Variable) {
+    let group = parent_path(&var.path);
+    if let Some(g) = find_group(&mut meta.root, &group) {
+        g.variables.retain(|v| v.path != var.path);
+        g.variables.push(var);
+    }
+}
+
+fn remove_var(meta: &mut DatasetMeta, path: &str) {
+    if let Some(g) = find_group(&mut meta.root, &parent_path(path)) {
+        g.variables.retain(|v| v.path != path);
+    }
+}
+
+fn find_group<'a>(g: &'a mut Group, path: &str) -> Option<&'a mut Group> {
+    if g.path == path {
+        return Some(g);
+    }
+    g.groups.iter_mut().find_map(|c| find_group(c, path))
+}
+
+fn unique_name(meta: &DatasetMeta, group: &str, name: &str) -> String {
+    let taken = |n: &str| meta.variable(&join_path(group, n)).is_some();
+    if !taken(name) {
+        return name.to_string();
+    }
+    (2..)
+        .map(|i| format!("{name}_{i}"))
+        .find(|n| !taken(n))
+        .unwrap()
+}
+
+/// A variable name: letters, digits and `_` only.
+fn sanitize(s: &str) -> String {
+    let mut out: String = s
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while out.contains("__") && !out.starts_with("__firstlook") {
+        out = out.replace("__", "_");
+    }
+    let out = out.trim_matches('_').to_string();
+    if s.trim().starts_with("__firstlook") {
+        return s.trim().to_string();
+    }
+    if out.is_empty() {
+        "derived".into()
+    } else {
+        out
+    }
+}
+
+fn sup(n: u8) -> String {
+    if n <= 1 {
+        return String::new();
+    }
+    n.to_string()
+        .chars()
+        .map(|c| match c {
+            '0' => '⁰',
+            '1' => '¹',
+            '2' => '²',
+            '3' => '³',
+            '4' => '⁴',
+            '5' => '⁵',
+            '6' => '⁶',
+            '7' => '⁷',
+            '8' => '⁸',
+            _ => '⁹',
+        })
+        .collect()
+}
