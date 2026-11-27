@@ -1,12 +1,12 @@
 //! The plot canvas: GPU heatmap with pan/zoom, axes, hover card, colorbar.
 
 use super::{axes, colorbar, hover, line};
-use crate::GridscopeApp;
+use crate::FirstLookApp;
 use crate::state::{PlotKind, SliceData};
 use egui::{Rect, Sense, Ui, pos2, vec2};
-use gridscope_render::{HeatmapPaint, HeatmapStyle};
+use firstlook_render::{HeatmapPaint, HeatmapStyle};
 
-pub fn show(app: &mut GridscopeApp, ui: &mut Ui) {
+pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
     let rect = ui.available_rect_before_wrap();
     let resp = ui.allocate_rect(rect, Sense::click_and_drag());
     app.hover = None;
@@ -19,7 +19,7 @@ pub fn show(app: &mut GridscopeApp, ui: &mut Ui) {
     status_badges(app, ui, rect);
 }
 
-fn heatmap(app: &mut GridscopeApp, ui: &mut Ui, rect: Rect, resp: &egui::Response) {
+fn heatmap(app: &mut FirstLookApp, ui: &mut Ui, rect: Rect, resp: &egui::Response) {
     let dark = ui.visuals().dark_mode;
     let dt = ui.input(|i| i.stable_dt).min(0.1) as f64;
     let registry = app.colormaps.clone();
@@ -193,7 +193,7 @@ fn heatmap(app: &mut GridscopeApp, ui: &mut Ui, rect: Rect, resp: &egui::Respons
 }
 
 /// Loading spinner and errors in the canvas corner.
-fn status_badges(app: &GridscopeApp, ui: &Ui, rect: Rect) {
+fn status_badges(app: &FirstLookApp, ui: &Ui, rect: Rect) {
     let Some(p) = &app.plot else { return };
     let painter = ui.painter_at(rect);
     let dark = ui.visuals().dark_mode;

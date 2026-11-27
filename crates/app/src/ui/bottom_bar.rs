@@ -1,11 +1,11 @@
 //! Bottom bar: the animation-dimension timeline (Octant-style) and status.
 
-use crate::GridscopeApp;
+use crate::FirstLookApp;
 use crate::icons::{self, Icon};
 use egui::{RichText, Ui};
 
-pub fn show(app: &mut GridscopeApp, root: &mut Ui) {
-    egui::Panel::bottom("gridscope_bottom")
+pub fn show(app: &mut FirstLookApp, root: &mut Ui) {
+    egui::Panel::bottom("firstlook_bottom")
         .exact_size(32.0)
         .frame(
             egui::Frame::new()
@@ -33,7 +33,7 @@ pub fn show(app: &mut GridscopeApp, root: &mut Ui) {
         });
 }
 
-fn timeline(app: &mut GridscopeApp, ui: &mut Ui) {
+fn timeline(app: &mut FirstLookApp, ui: &mut Ui) {
     let Some(p) = &app.plot else {
         ui.label(RichText::new("No plot").weak());
         return;
@@ -80,7 +80,7 @@ fn timeline(app: &mut GridscopeApp, ui: &mut Ui) {
     }
 }
 
-fn status(app: &mut GridscopeApp, ui: &mut Ui) {
+fn status(app: &mut FirstLookApp, ui: &mut Ui) {
     let Some(p) = &mut app.plot else {
         if !app.opening.is_empty() {
             ui.spinner();

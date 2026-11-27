@@ -1,20 +1,20 @@
 [package]
-name = "gridscope"
-description = "Gridscope: a fast viewer for NetCDF and HDF5 data, locally or on a remote cluster"
+name = "firstlook"
+description = "FirstLook: a fast viewer for NetCDF and HDF5 data, locally or on a remote cluster"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-default-run = "gridscope"
+default-run = "firstlook"
 
 [[bin]]
-name = "gridscope"
+name = "firstlook"
 path = "src/main.rs"
 
 [dependencies]
-gridscope-core = { workspace = true, features = ["netcdf"] }
-gridscope-app.workspace = true
-gridscope-agent.workspace = true
+firstlook-core = { workspace = true, features = ["netcdf"] }
+firstlook-app.workspace = true
+firstlook-agent.workspace = true
 eframe.workspace = true
 egui.workspace = true
 env_logger.workspace = true

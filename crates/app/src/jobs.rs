@@ -25,7 +25,7 @@ impl<R: Send + 'static> Jobs<R> {
             let ctx = ctx.clone();
             let busy = busy.clone();
             let spawned = std::thread::Builder::new()
-                .name(format!("gridscope-io-{i}"))
+                .name(format!("firstlook-io-{i}"))
                 .spawn(move || {
                     loop {
                         let task = {

@@ -3,11 +3,11 @@
 
 use super::axes::{coord_ticks, format_coord, format_ticks, nice_ticks};
 use crate::state::SliceData;
-use crate::{GridscopeApp, HoverReadout};
+use crate::{FirstLookApp, HoverReadout};
 use egui::{Align2, Color32, FontId, Rect, Shape, Stroke, Ui, pos2, vec2};
-use gridscope_core::coords::format_data_value;
+use firstlook_core::coords::format_data_value;
 
-pub fn show(app: &mut GridscopeApp, ui: &mut Ui, rect: Rect, resp: &egui::Response) {
+pub fn show(app: &mut FirstLookApp, ui: &mut Ui, rect: Rect, resp: &egui::Response) {
     let Some(p) = &app.plot else { return };
     let Some(l) = &p.loaded else { return };
     let SliceData::D1(s) = &l.data else { return };

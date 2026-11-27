@@ -1,4 +1,4 @@
-# Gridscope architecture
+# FirstLook architecture
 
 ## Two rules
 
@@ -9,12 +9,12 @@
 
 | Crate | Role |
 |---|---|
-| `gridscope-core` | Format-neutral model (`DatasetMeta`, `Group`, `Variable`, `Attribute`), CF interpretation (`cf::VarCf`, `cf::Decoder`, `cf::CfTime`), hyperslab selections, statistics, and the `DataSource` trait. Feature `netcdf` adds the netCDF-C/HDF5 reader (native only). |
-| `gridscope-protocol` | Versioned, transport-agnostic binary API (milestone 3). Carries the core types, which are all `serde`-serializable. |
-| `gridscope-render` | wgpu renderers that live in egui-wgpu's callback resources, the colormap registry and its GPU atlas, and normalization. |
-| `gridscope-app` | The egui interface. It reaches data only through `DataSource`, so a local file, a remote agent and the browser look the same. |
-| `gridscope-agent` | `gridscope agent --stdio`: serves the protocol next to the data (milestone 3). |
-| `gridscope` (desktop) | The binary: GUI, `info`, `agent`. |
+| `firstlook-core` | Format-neutral model (`DatasetMeta`, `Group`, `Variable`, `Attribute`), CF interpretation (`cf::VarCf`, `cf::Decoder`, `cf::CfTime`), hyperslab selections, statistics, and the `DataSource` trait. Feature `netcdf` adds the netCDF-C/HDF5 reader (native only). |
+| `firstlook-protocol` | Versioned, transport-agnostic binary API (milestone 3). Carries the core types, which are all `serde`-serializable. |
+| `firstlook-render` | wgpu renderers that live in egui-wgpu's callback resources, the colormap registry and its GPU atlas, and normalization. |
+| `firstlook-app` | The egui interface. It reaches data only through `DataSource`, so a local file, a remote agent and the browser look the same. |
+| `firstlook-agent` | `firstlook agent --stdio`: serves the protocol next to the data (milestone 3). |
+| `firstlook` (desktop) | The binary: GUI, `info`, `agent`. |
 
 ## Data flow
 

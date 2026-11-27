@@ -5,8 +5,8 @@
 use crate::state::Mapping;
 use crate::theme;
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, pos2, vec2};
-use gridscope_core::cf::AxisKind;
-use gridscope_core::coords::{Coord, format_number};
+use firstlook_core::cf::AxisKind;
+use firstlook_core::coords::{Coord, format_number};
 
 /// "Nice" tick values covering `[lo, hi]`, about `target` of them.
 pub fn nice_ticks(lo: f64, hi: f64, target: usize) -> Vec<f64> {
@@ -120,8 +120,8 @@ pub fn degree_ticks(lo: f64, hi: f64, target: usize) -> Vec<f64> {
 
 /// Ticks for a CF time coordinate: whole minutes/hours/days/months/years
 /// in the coordinate's own calendar. Values are in the coordinate's units.
-pub fn time_ticks(t: &gridscope_core::cf::CfTime, lo: f64, hi: f64, target: usize) -> Vec<f64> {
-    use gridscope_core::cf::CalDateTime;
+pub fn time_ticks(t: &firstlook_core::cf::CfTime, lo: f64, hi: f64, target: usize) -> Vec<f64> {
+    use firstlook_core::cf::CalDateTime;
     if !lo.is_finite() || !hi.is_finite() || hi <= lo || target == 0 {
         return vec![];
     }
@@ -407,14 +407,14 @@ mod tests {
 
     #[test]
     fn time_ticks_align() {
-        let t = gridscope_core::cf::CfTime::parse("hours since 1900-01-01 00:00:00", None).unwrap();
+        let t = firstlook_core::cf::CfTime::parse("hours since 1900-01-01 00:00:00", None).unwrap();
         let lo = 1_078_776.0 + 4.0;
         let ticks = time_ticks(&t, lo, lo + 140.0, 7);
         assert!(!ticks.is_empty());
         for v in &ticks {
             assert_eq!((*v as i64).rem_euclid(24), 0, "ticks fall on midnight: {v}");
         }
-        let d = gridscope_core::cf::CfTime::parse("days since 2000-01-01", Some("noleap")).unwrap();
+        let d = firstlook_core::cf::CfTime::parse("days since 2000-01-01", Some("noleap")).unwrap();
         let ticks = time_ticks(&d, 0.0, 365.0 * 3.0, 6);
         let first = d.decode(ticks[0]).unwrap();
         assert_eq!((first.month, first.day), (1, 1));

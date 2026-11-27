@@ -1,13 +1,13 @@
 //! Top bar: brand, Open / Recent / path field on the left; theme and About
 //! on the right.
 
-use crate::GridscopeApp;
+use crate::FirstLookApp;
 use crate::icons::{self, Icon};
 use egui::{RichText, Ui};
 use std::path::PathBuf;
 
-pub fn show(app: &mut GridscopeApp, root: &mut Ui) {
-    egui::Panel::top("gridscope_top")
+pub fn show(app: &mut FirstLookApp, root: &mut Ui) {
+    egui::Panel::top("firstlook_top")
         .exact_size(36.0)
         .frame(
             egui::Frame::new()
@@ -22,7 +22,7 @@ pub fn show(app: &mut GridscopeApp, root: &mut Ui) {
             ui.horizontal_centered(|ui| {
                 icons::inline(ui, Icon::Logo, 20.0, ui.visuals().strong_text_color());
                 ui.label(
-                    RichText::new("Gridscope")
+                    RichText::new("FirstLook")
                         .size(16.0)
                         .color(ui.visuals().strong_text_color()),
                 );
@@ -62,7 +62,7 @@ pub fn show(app: &mut GridscopeApp, root: &mut Ui) {
                         Icon::Info,
                         Some("About"),
                         app.show_about,
-                        "About Gridscope, licenses and keyboard shortcuts",
+                        "About FirstLook, licenses and keyboard shortcuts",
                     )
                     .clicked()
                     {
@@ -95,7 +95,7 @@ pub fn show(app: &mut GridscopeApp, root: &mut Ui) {
         });
 }
 
-fn recent_menu(app: &mut GridscopeApp, ui: &mut Ui) {
+fn recent_menu(app: &mut FirstLookApp, ui: &mut Ui) {
     let resp = icons::button(
         ui,
         Icon::Recent,
@@ -129,7 +129,7 @@ fn recent_menu(app: &mut GridscopeApp, ui: &mut Ui) {
     });
 }
 
-fn path_field(app: &mut GridscopeApp, ui: &mut Ui) {
+fn path_field(app: &mut FirstLookApp, ui: &mut Ui) {
     let w = (ui.available_width() - 220.0).clamp(160.0, 520.0);
     let resp = ui.add(
         egui::TextEdit::singleline(&mut app.path_input)

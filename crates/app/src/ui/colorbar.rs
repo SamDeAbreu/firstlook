@@ -3,8 +3,8 @@
 use crate::state::{ColorSettings, LimitsMode, Plot};
 use crate::theme;
 use egui::{Align2, Color32, FontId, Mesh, Painter, Rect, RichText, Stroke, Ui, pos2, vec2};
-use gridscope_core::coords::format_data_value;
-use gridscope_render::{Colormap, ColormapKind, ColormapRegistry, Norm, NormKind};
+use firstlook_core::coords::format_data_value;
+use firstlook_render::{Colormap, ColormapKind, ColormapRegistry, Norm, NormKind};
 
 /// Horizontal gradient of a colormap in `rect`.
 pub fn paint_gradient(p: &Painter, rect: Rect, cm: &Colormap, reversed: bool) {

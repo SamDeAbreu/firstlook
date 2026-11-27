@@ -1,4 +1,4 @@
-//! Gridscope core: the data model shared by every front end and transport.
+//! FirstLook core: the data model shared by every front end and transport.
 //!
 //! - [`model`]: datasets, groups, variables, attributes.
 //! - [`cf`]: CF-convention decoding (packing, fill values, time, axes).

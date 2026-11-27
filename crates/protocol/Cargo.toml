@@ -1,11 +1,11 @@
 [package]
-name = "gridscope-protocol"
-description = "Gridscope's versioned, transport-agnostic binary data protocol"
+name = "firstlook-protocol"
+description = "FirstLook's versioned, transport-agnostic binary data protocol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-gridscope-core = { workspace = true, default-features = false }
+firstlook-core = { workspace = true, default-features = false }
 serde.workspace = true

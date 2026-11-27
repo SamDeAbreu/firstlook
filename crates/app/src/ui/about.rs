@@ -1,15 +1,15 @@
 //! About dialog: version, libraries, licenses and attributions, shortcuts.
 
-use crate::GridscopeApp;
+use crate::FirstLookApp;
 use crate::icons::{self, Icon};
 use egui::RichText;
 
-pub fn show(app: &mut GridscopeApp, ctx: &egui::Context) {
+pub fn show(app: &mut FirstLookApp, ctx: &egui::Context) {
     if !app.show_about {
         return;
     }
     let mut open = true;
-    egui::Window::new("About Gridscope")
+    egui::Window::new("About FirstLook")
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
@@ -19,7 +19,7 @@ pub fn show(app: &mut GridscopeApp, ctx: &egui::Context) {
             ui.horizontal(|ui| {
                 icons::inline(ui, Icon::Logo, 40.0, ui.visuals().strong_text_color());
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("Gridscope").size(20.0).strong());
+                    ui.label(RichText::new("FirstLook").size(20.0).strong());
                     ui.label(format!("Version {}  ·  MIT OR Apache-2.0", crate::VERSION));
                 });
             });
@@ -45,7 +45,7 @@ pub fn show(app: &mut GridscopeApp, ctx: &egui::Context) {
                 });
                 super::widgets::section(ui, "Libraries", true, |ui| {
                     #[cfg(not(target_arch = "wasm32"))]
-                    ui.label(format!("netCDF-C {} (with HDF5, statically linked)", gridscope_core::backends::netcdf::library_version()));
+                    ui.label(format!("netCDF-C {} (with HDF5, statically linked)", firstlook_core::backends::netcdf::library_version()));
                     ui.label("egui / eframe 0.37 and wgpu 30 for the interface and GPU rendering");
                     if !app.has_gpu {
                         ui.colored_label(egui::Color32::from_rgb(0xE0, 0x6C, 0x6C), "No GPU renderer is active.");
@@ -53,7 +53,7 @@ pub fn show(app: &mut GridscopeApp, ctx: &egui::Context) {
                 });
                 super::widgets::section(ui, "Attributions", true, |ui| {
                     ui.label(
-                        "Gridscope's layout and visual design are modeled on Octant \
+                        "FirstLook's layout and visual design are modeled on Octant \
                          (github.com/ndvis/octant, © Lazaro Alonso, MIT OR Apache-2.0). \
                          The dark theme palette is adapted from Octant's theme. See the NOTICE file.",
                     );

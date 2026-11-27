@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write the small sample files used by Gridscope's tests (tests/data/).
+"""Write the small sample files used by FirstLook's tests (tests/data/).
 
 Requires: pip install netCDF4 h5py numpy
 The outputs are committed, so this only needs re-running when fixtures change.
@@ -18,7 +18,7 @@ os.makedirs(OUT, exist_ok=True)
 def cf_basic(path):
     """NetCDF-4: packed int16 with fill, noleap time, a sub-group, chunked+zlib."""
     ds = netCDF4.Dataset(path, "w", format="NETCDF4")
-    ds.title = "Gridscope CF test file"
+    ds.title = "FirstLook CF test file"
     ds.Conventions = "CF-1.8"
     ds.createDimension("time", None)
     ds.createDimension("lat", 18)

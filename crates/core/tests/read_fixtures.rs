@@ -1,10 +1,10 @@
 //! Integration tests on the committed sample files (tests/data/).
 #![cfg(feature = "netcdf")]
 
-use gridscope_core::cf::{AxisKind, Calendar, VarCf};
-use gridscope_core::coords::{read_coord, read_decoded_f32};
-use gridscope_core::open::{FileKind, open_path, sniff};
-use gridscope_core::{CancelToken, DType, DimSlice, Hyperslab};
+use firstlook_core::cf::{AxisKind, Calendar, VarCf};
+use firstlook_core::coords::{read_coord, read_decoded_f32};
+use firstlook_core::open::{FileKind, open_path, sniff};
+use firstlook_core::{CancelToken, DType, DimSlice, Hyperslab};
 use std::path::PathBuf;
 
 fn data(name: &str) -> PathBuf {

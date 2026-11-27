@@ -1,11 +1,11 @@
 //! Application state that is independent of how it is drawn.
 
-use gridscope_core::cf::{AxisKind, VarCf};
-use gridscope_core::coords::Coord;
-use gridscope_core::{
+use firstlook_core::cf::{AxisKind, VarCf};
+use firstlook_core::coords::Coord;
+use firstlook_core::{
     CancelToken, DataSource, DatasetMeta, DimSlice, SharedSource, Stats, Variable,
 };
-use gridscope_render::{Grid2D, NormKind};
+use firstlook_render::{Grid2D, NormKind};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use web_time::Instant;
@@ -417,9 +417,9 @@ pub fn read_slice(
     var: &Variable,
     key: &SliceKey,
     cancel: &CancelToken,
-) -> gridscope_core::Result<SliceData> {
-    use gridscope_core::coords::read_decoded_f32;
-    use gridscope_core::{Hyperslab, stats};
+) -> firstlook_core::Result<SliceData> {
+    use firstlook_core::coords::read_decoded_f32;
+    use firstlook_core::{Hyperslab, stats};
     let shape = var.shape();
     let slab: Vec<DimSlice> = (0..shape.len())
         .map(|d| {

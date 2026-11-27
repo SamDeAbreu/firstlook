@@ -235,7 +235,7 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(&[(5.5, 8.0), (2.5, 11.0), (5.5, 14.0)]);
         }
         Icon::Logo => {
-            // A tilted grid "lens": the Gridscope mark.
+            // A tilted grid "lens": the FirstLook mark.
             p.circle_filled(at(8.0, 8.0), 7.2 * u, ACCENT_BG);
             let gs = Stroke::new((1.1 * u).max(1.0), Color32::from_rgb(0xE6, 0xF3, 0xFA));
             for k in [5.0f32, 8.0, 11.0] {

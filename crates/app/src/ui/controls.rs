@@ -2,15 +2,15 @@
 
 use super::colorbar::{colormap_picker, paint_gradient};
 use super::widgets::section;
-use crate::GridscopeApp;
+use crate::FirstLookApp;
 use crate::icons::{self, Icon};
 use crate::state::{LimitsMode, PlotKind, SliceData};
 use egui::{RichText, Ui};
-use gridscope_core::cf::AxisKind;
-use gridscope_core::coords::format_data_value;
-use gridscope_render::NormKind;
+use firstlook_core::cf::AxisKind;
+use firstlook_core::coords::format_data_value;
+use firstlook_render::NormKind;
 
-pub fn show(app: &mut GridscopeApp, ui: &mut Ui) {
+pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
     let Some(plot) = &app.plot else { return };
     let title = plot.var.display_name().to_string();
     let path = plot.var.path.clone();
@@ -29,7 +29,7 @@ pub fn show(app: &mut GridscopeApp, ui: &mut Ui) {
         });
 }
 
-fn plot_type(app: &mut GridscopeApp, ui: &mut Ui) {
+fn plot_type(app: &mut FirstLookApp, ui: &mut Ui) {
     let Some(p) = &mut app.plot else { return };
     section(ui, "Plot type", true, |ui| {
         egui::Grid::new("plot_types")
@@ -91,7 +91,7 @@ fn dim_label(p: &crate::state::Plot, d: usize) -> String {
     }
 }
 
-fn axes(app: &mut GridscopeApp, ui: &mut Ui) {
+fn axes(app: &mut FirstLookApp, ui: &mut Ui) {
     let Some(p) = &mut app.plot else { return };
     let n = p.var.ndim();
     section(ui, "Axes", true, |ui| {
@@ -172,7 +172,7 @@ fn axes(app: &mut GridscopeApp, ui: &mut Ui) {
     });
 }
 
-fn dimensions(app: &mut GridscopeApp, ui: &mut Ui) {
+fn dimensions(app: &mut FirstLookApp, ui: &mut Ui) {
     let Some(p) = &app.plot else { return };
     let free: Vec<usize> = p.free_dims();
     if free.is_empty() {
@@ -252,7 +252,7 @@ fn dimensions(app: &mut GridscopeApp, ui: &mut Ui) {
     }
 }
 
-fn color(app: &mut GridscopeApp, ui: &mut Ui) {
+fn color(app: &mut FirstLookApp, ui: &mut Ui) {
     let registry = app.colormaps.clone();
     let Some(p) = &mut app.plot else { return };
     if p.kind != PlotKind::Heatmap {
@@ -387,7 +387,7 @@ fn color(app: &mut GridscopeApp, ui: &mut Ui) {
     });
 }
 
-fn view(app: &mut GridscopeApp, ui: &mut Ui) {
+fn view(app: &mut FirstLookApp, ui: &mut Ui) {
     let Some(p) = &mut app.plot else { return };
     if p.kind != PlotKind::Heatmap {
         return;
@@ -421,7 +421,7 @@ fn view(app: &mut GridscopeApp, ui: &mut Ui) {
     });
 }
 
-fn info(app: &mut GridscopeApp, ui: &mut Ui) {
+fn info(app: &mut FirstLookApp, ui: &mut Ui) {
     let Some(p) = &app.plot else { return };
     let Some(l) = &p.loaded else { return };
     section(ui, "Slice statistics", false, |ui| {

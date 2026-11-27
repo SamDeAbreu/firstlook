@@ -3,14 +3,14 @@
 //! Expected values come from netCDF4-python.
 #![cfg(feature = "netcdf")]
 
-use gridscope_core::cf::{AxisKind, Calendar, VarCf};
-use gridscope_core::coords::{read_coord, read_decoded_f32};
-use gridscope_core::open::open_path;
-use gridscope_core::{CancelToken, DimSlice, Hyperslab};
+use firstlook_core::cf::{AxisKind, Calendar, VarCf};
+use firstlook_core::coords::{read_coord, read_decoded_f32};
+use firstlook_core::open::open_path;
+use firstlook_core::{CancelToken, DimSlice, Hyperslab};
 use std::path::PathBuf;
 
 fn sample(name: &str) -> Option<PathBuf> {
-    let dir = std::env::var_os("GRIDSCOPE_SAMPLES")
+    let dir = std::env::var_os("FIRSTLOOK_SAMPLES")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/samples"));
     let p = dir.join(name);

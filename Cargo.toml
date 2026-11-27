@@ -16,14 +16,14 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/SamDeAbreu/nc-dataview"
-authors = ["Gridscope contributors"]
+authors = ["FirstLook contributors"]
 
 [workspace.dependencies]
-gridscope-core = { path = "crates/core", default-features = false }
-gridscope-protocol = { path = "crates/protocol" }
-gridscope-render = { path = "crates/render" }
-gridscope-app = { path = "crates/app" }
-gridscope-agent = { path = "crates/agent" }
+firstlook-core = { path = "crates/core", default-features = false }
+firstlook-protocol = { path = "crates/protocol" }
+firstlook-render = { path = "crates/render" }
+firstlook-app = { path = "crates/app" }
+firstlook-agent = { path = "crates/agent" }
 
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"

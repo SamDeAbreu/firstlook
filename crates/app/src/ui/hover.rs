@@ -6,8 +6,8 @@ use crate::HoverReadout;
 use crate::state::Plot;
 use crate::theme;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, Ui, pos2, vec2};
-use gridscope_core::coords::format_data_value;
-use gridscope_render::ColormapRegistry;
+use firstlook_core::coords::format_data_value;
+use firstlook_render::ColormapRegistry;
 
 pub fn readout(p: &Plot, ix: usize, iy: usize, value: Option<f32>) -> HoverReadout {
     let mut coords = Vec::new();

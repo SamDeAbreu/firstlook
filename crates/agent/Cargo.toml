@@ -1,11 +1,11 @@
 [package]
-name = "gridscope-agent"
-description = "Headless Gridscope data agent (runs next to the data, e.g. on an HPC compute node)"
+name = "firstlook-agent"
+description = "Headless FirstLook data agent (runs next to the data, e.g. on an HPC compute node)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-gridscope-core = { workspace = true, features = ["netcdf"] }
-gridscope-protocol.workspace = true
+firstlook-core = { workspace = true, features = ["netcdf"] }
+firstlook-protocol.workspace = true

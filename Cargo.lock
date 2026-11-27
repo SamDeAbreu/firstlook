@@ -1200,6 +1200,76 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
+name = "firstlook"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "eframe",
+ "egui",
+ "env_logger",
+ "firstlook-agent",
+ "firstlook-app",
+ "firstlook-core",
+ "log",
+]
+
+[[package]]
+name = "firstlook-agent"
+version = "0.1.0"
+dependencies = [
+ "firstlook-core",
+ "firstlook-protocol",
+]
+
+[[package]]
+name = "firstlook-app"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "egui-wgpu",
+ "firstlook-core",
+ "firstlook-render",
+ "log",
+ "rfd",
+ "serde",
+ "web-time",
+]
+
+[[package]]
+name = "firstlook-core"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "netcdf-sys",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "firstlook-protocol"
+version = "0.1.0"
+dependencies = [
+ "firstlook-core",
+ "serde",
+]
+
+[[package]]
+name = "firstlook-render"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "egui",
+ "egui-wgpu",
+ "log",
+ "naga",
+ "serde",
+ "wgpu",
+]
+
+[[package]]
 name = "fixedbitset"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1490,76 +1560,6 @@ dependencies = [
  "presser",
  "thiserror 2.0.21",
  "windows",
-]
-
-[[package]]
-name = "gridscope"
-version = "0.1.0"
-dependencies = [
- "clap",
- "eframe",
- "egui",
- "env_logger",
- "gridscope-agent",
- "gridscope-app",
- "gridscope-core",
- "log",
-]
-
-[[package]]
-name = "gridscope-agent"
-version = "0.1.0"
-dependencies = [
- "gridscope-core",
- "gridscope-protocol",
-]
-
-[[package]]
-name = "gridscope-app"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "egui",
- "egui-wgpu",
- "gridscope-core",
- "gridscope-render",
- "log",
- "rfd",
- "serde",
- "web-time",
-]
-
-[[package]]
-name = "gridscope-core"
-version = "0.1.0"
-dependencies = [
- "log",
- "netcdf-sys",
- "parking_lot",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "gridscope-protocol"
-version = "0.1.0"
-dependencies = [
- "gridscope-core",
- "serde",
-]
-
-[[package]]
-name = "gridscope-render"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "egui",
- "egui-wgpu",
- "log",
- "naga",
- "serde",
- "wgpu",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 [package]
-name = "gridscope-render"
-description = "Gridscope GPU renderers (wgpu) and colormaps"
+name = "firstlook-render"
+description = "FirstLook GPU renderers (wgpu) and colormaps"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

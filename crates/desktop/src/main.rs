@@ -1,4 +1,4 @@
-//! The `gridscope` binary: the desktop app, plus the `agent` subcommand that
+//! The `firstlook` binary: the desktop app, plus the `agent` subcommand that
 //! runs next to the data on a remote machine.
 
 use clap::{Parser, Subcommand};
@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
-    name = "gridscope",
+    name = "firstlook",
     version,
     about = "A fast viewer for NetCDF and HDF5 data"
 )]
@@ -36,7 +36,7 @@ fn main() {
     let cli = Cli::parse();
     match cli.command {
         Some(Command::Agent { .. }) => {
-            if let Err(e) = gridscope_agent::run_stdio() {
+            if let Err(e) = firstlook_agent::run_stdio() {
                 eprintln!("{e}");
                 std::process::exit(2);
             }
@@ -48,7 +48,7 @@ fn main() {
 
 fn info(path: &std::path::Path) {
     use std::io::Write;
-    // Write errors (e.g. a closed pipe in `gridscope info f.nc | head`) end the listing quietly.
+    // Write errors (e.g. a closed pipe in `firstlook info f.nc | head`) end the listing quietly.
     let mut out = std::io::stdout().lock();
     macro_rules! println {
         ($($t:tt)*) => {
@@ -58,7 +58,7 @@ fn info(path: &std::path::Path) {
         };
     }
     let t0 = std::time::Instant::now();
-    let src = match gridscope_core::open::open_path(path) {
+    let src = match firstlook_core::open::open_path(path) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{e}");
@@ -102,12 +102,12 @@ fn info(path: &std::path::Path) {
 
 fn run_gui(paths: Vec<PathBuf>) {
     let result = eframe::run_native(
-        "Gridscope",
-        gridscope_app::native_options(),
-        Box::new(move |cc| Ok(Box::new(gridscope_app::GridscopeApp::new(cc, paths)))),
+        "FirstLook",
+        firstlook_app::native_options(),
+        Box::new(move |cc| Ok(Box::new(firstlook_app::FirstLookApp::new(cc, paths)))),
     );
     if let Err(e) = result {
-        eprintln!("Gridscope could not start: {e}");
+        eprintln!("FirstLook could not start: {e}");
         std::process::exit(1);
     }
 }

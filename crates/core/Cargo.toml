@@ -1,6 +1,6 @@
 [package]
-name = "gridscope-core"
-description = "Gridscope data model: datasets, CF conventions, slicing, and format readers"
+name = "firstlook-core"
+description = "FirstLook data model: datasets, CF conventions, slicing, and format readers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -2,12 +2,12 @@
 //! with a details pane (dimensions, chunking, compression, attributes).
 
 use super::widgets::{self, badge, kv};
-use crate::GridscopeApp;
+use crate::FirstLookApp;
 use crate::icons::{self, Icon};
 use crate::state::DatasetId;
 use egui::{RichText, Ui};
-use gridscope_core::DatasetMeta;
-use gridscope_core::model::{Attribute, Group, Variable};
+use firstlook_core::DatasetMeta;
+use firstlook_core::model::{Attribute, Group, Variable};
 
 enum Action {
     Plot(DatasetId, String),
@@ -15,7 +15,7 @@ enum Action {
     Close(DatasetId),
 }
 
-pub fn show(app: &mut GridscopeApp, ui: &mut Ui) {
+pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
     ui.horizontal(|ui| {
         icons::inline(ui, Icon::Dataset, 15.0, ui.visuals().text_color());
         ui.label(RichText::new("Data").strong().size(14.0));
@@ -42,7 +42,7 @@ pub fn show(app: &mut GridscopeApp, ui: &mut Ui) {
     let mut action = None;
     let has_details = app.selected.is_some();
     if has_details {
-        egui::Panel::bottom("gridscope_details")
+        egui::Panel::bottom("firstlook_details")
             .resizable(true)
             .default_size(ui.available_height() * 0.45)
             .size_range(80.0..=ui.available_height() - 80.0)
@@ -292,7 +292,7 @@ fn variable_row(
     });
 }
 
-fn details(app: &mut GridscopeApp, ui: &mut Ui) {
+fn details(app: &mut FirstLookApp, ui: &mut Ui) {
     let Some((id, path)) = app.selected.clone() else {
         return;
     };

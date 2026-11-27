@@ -1,5 +1,5 @@
-//! Gridscope's user interface. The UI reaches data only through
-//! [`gridscope_core::DataSource`], so local files, remote agents and the
+//! FirstLook's user interface. The UI reaches data only through
+//! [`firstlook_core::DataSource`], so local files, remote agents and the
 //! browser all look the same from here.
 
 pub mod icons;
@@ -8,9 +8,9 @@ pub mod state;
 pub mod theme;
 mod ui;
 
-use gridscope_core::coords::{Coord, read_coord};
-use gridscope_core::{CancelToken, DatasetMeta, SharedSource, Variable};
-use gridscope_render::{ColormapRegistry, HeatmapRenderer};
+use firstlook_core::coords::{Coord, read_coord};
+use firstlook_core::{CancelToken, DatasetMeta, SharedSource, Variable};
+use firstlook_render::{ColormapRegistry, HeatmapRenderer};
 use jobs::Jobs;
 use serde::{Deserialize, Serialize};
 use state::{DatasetId, LimitsMode, Loaded, OpenDataset, Pending, Plot, SliceData, SliceKey};
@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use web_time::Instant;
 
-pub use gridscope_core::VERSION;
+pub use firstlook_core::VERSION;
 
 /// Persisted user preferences.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,7 +41,7 @@ impl Default for Settings {
     }
 }
 
-const SETTINGS_KEY: &str = "gridscope-settings";
+const SETTINGS_KEY: &str = "firstlook-settings";
 const MAX_RECENT: usize = 12;
 
 /// Messages from background jobs.
@@ -81,7 +81,7 @@ pub struct HoverReadout {
     pub coords: Vec<(String, String)>,
 }
 
-pub struct GridscopeApp {
+pub struct FirstLookApp {
     pub(crate) datasets: Vec<OpenDataset>,
     next_id: u64,
     pub(crate) plot: Option<Plot>,
@@ -108,7 +108,7 @@ pub struct GridscopeApp {
     window_title: String,
 }
 
-impl GridscopeApp {
+impl FirstLookApp {
     /// Create the app; `paths` are opened at startup (command line).
     pub fn new(cc: &eframe::CreationContext<'_>, paths: Vec<PathBuf>) -> Self {
         theme::install(&cc.egui_ctx);
@@ -137,7 +137,7 @@ impl GridscopeApp {
             );
         }
         let (dialog_tx, dialog_rx) = std::sync::mpsc::channel();
-        let mut app = GridscopeApp {
+        let mut app = FirstLookApp {
             datasets: Vec::new(),
             next_id: 1,
             plot: None,
@@ -186,7 +186,7 @@ impl GridscopeApp {
             return;
         }
         if let Some(ds) = self.datasets.iter().find(|d| match d.source.location() {
-            gridscope_core::Location::Local(p) => p == &path,
+            firstlook_core::Location::Local(p) => p == &path,
             _ => false,
         }) {
             // Already open: just select it.
@@ -203,7 +203,7 @@ impl GridscopeApp {
         self.opening.push(path.clone());
         self.jobs.spawn(move || {
             let t0 = Instant::now();
-            let result = gridscope_core::open::open_path(&path)
+            let result = firstlook_core::open::open_path(&path)
                 .map(|s| (s, t0.elapsed().as_secs_f64() * 1000.0))
                 .map_err(|e| e.to_string());
             Some(Msg::Opened { path, result })
@@ -221,7 +221,7 @@ impl GridscopeApp {
                 .spawn(move || {
                     let picked = rfd::FileDialog::new()
                         .set_title("Open NetCDF or HDF5 files")
-                        .add_filter("NetCDF / HDF5", gridscope_core::open::EXTENSIONS)
+                        .add_filter("NetCDF / HDF5", firstlook_core::open::EXTENSIONS)
                         .add_filter("All files", &["*"])
                         .pick_files();
                     if let Some(paths) = picked {
@@ -605,7 +605,7 @@ fn is_bounds_var(meta: &DatasetMeta, v: &Variable) -> bool {
         .any(|c| c.attr_str("bounds") == Some(v.name.as_str()))
 }
 
-impl eframe::App for GridscopeApp {
+impl eframe::App for FirstLookApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, SETTINGS_KEY, &self.settings);
     }
@@ -635,7 +635,7 @@ impl eframe::App for GridscopeApp {
     }
 }
 
-impl GridscopeApp {
+impl FirstLookApp {
     fn sync_title(&mut self, ctx: &egui::Context) {
         let title = match &self.plot {
             Some(p) => {
@@ -643,9 +643,9 @@ impl GridscopeApp {
                     .dataset(p.dataset)
                     .map(|d| d.display_name())
                     .unwrap_or_default();
-                format!("{} — {file} — Gridscope", p.var.name)
+                format!("{} — {file} — FirstLook", p.var.name)
             }
-            None => "Gridscope".to_string(),
+            None => "FirstLook".to_string(),
         };
         if self.window_title != title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -659,7 +659,7 @@ impl GridscopeApp {
 pub fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Gridscope")
+            .with_title("FirstLook")
             .with_inner_size([1400.0, 880.0])
             .with_min_inner_size([720.0, 480.0])
             .with_drag_and_drop(true),

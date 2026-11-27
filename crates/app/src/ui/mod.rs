@@ -15,20 +15,20 @@ mod top_bar;
 mod tree;
 pub(crate) mod widgets;
 
-use crate::GridscopeApp;
+use crate::FirstLookApp;
 
-pub fn show(app: &mut GridscopeApp, ui: &mut egui::Ui) {
+pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     top_bar::show(app, ui);
     bottom_bar::show(app, ui);
-    egui::Panel::left("gridscope_data")
+    egui::Panel::left("firstlook_data")
         .resizable(true)
         .default_size(300.0)
         .size_range(200.0..=600.0)
         .frame(widgets::side_frame(ui))
         .show(ui, |ui| tree::show(app, ui));
     if app.plot.is_some() {
-        egui::Panel::right("gridscope_controls")
+        egui::Panel::right("firstlook_controls")
             .resizable(true)
             .default_size(300.0)
             .size_range(240.0..=520.0)

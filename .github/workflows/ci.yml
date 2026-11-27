@@ -39,7 +39,7 @@ jobs:
         run: cargo test --workspace
       - name: Smoke-test the binary
         shell: bash
-        run: cargo run -p gridscope -- info tests/data/cf_basic.nc
+        run: cargo run -p firstlook -- info tests/data/cf_basic.nc
 
   lint:
     name: rustfmt and clippy
@@ -67,7 +67,7 @@ jobs:
       - name: Check shared crates for wasm32
         run: |
           cargo check --target wasm32-unknown-unknown --no-default-features \
-            -p gridscope-core -p gridscope-protocol -p gridscope-render -p gridscope-app
+            -p firstlook-core -p firstlook-protocol -p firstlook-render -p firstlook-app
 
   release:
     name: Release binaries (${{ matrix.os }})
@@ -80,9 +80,9 @@ jobs:
           # Built on the oldest available runner so the binary runs on older glibc.
           # Milestone 7 moves this to a manylinux container for RHEL-based clusters.
           - os: ubuntu-22.04
-            archive: gridscope-linux-x86_64.tar.gz
+            archive: firstlook-linux-x86_64.tar.gz
           - os: windows-latest
-            archive: gridscope-windows-x86_64.zip
+            archive: firstlook-windows-x86_64.zip
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
@@ -94,18 +94,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # Windows keeps the shared C runtime: with crt-static, netCDF's
       # `#define fstat _fstat64` clashes with the static CRT (as in Octant).
-      - run: cargo build --release -p gridscope
+      - run: cargo build --release -p firstlook
       - name: Package
         shell: bash
         run: |
-          mkdir -p dist/gridscope
-          cp README.md LICENSE-MIT LICENSE-APACHE NOTICE dist/gridscope/
+          mkdir -p dist/firstlook
+          cp README.md LICENSE-MIT LICENSE-APACHE NOTICE dist/firstlook/
           if [ "${{ runner.os }}" = "Windows" ]; then
-            cp target/release/gridscope.exe dist/gridscope/
-            (cd dist && 7z a ../${{ matrix.archive }} gridscope)
+            cp target/release/firstlook.exe dist/firstlook/
+            (cd dist && 7z a ../${{ matrix.archive }} firstlook)
           else
-            cp target/release/gridscope dist/gridscope/
-            tar -C dist -czf ${{ matrix.archive }} gridscope
+            cp target/release/firstlook dist/firstlook/
+            tar -C dist -czf ${{ matrix.archive }} firstlook
           fi
       - uses: softprops/action-gh-release@v2
         with:

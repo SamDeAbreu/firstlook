@@ -1,6 +1,6 @@
 [package]
-name = "gridscope-app"
-description = "Gridscope's egui user interface, shared by the desktop app and the browser front end"
+name = "firstlook-app"
+description = "FirstLook's egui user interface, shared by the desktop app and the browser front end"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,11 +8,11 @@ rust-version.workspace = true
 
 [features]
 default = ["netcdf"]
-netcdf = ["gridscope-core/netcdf"]
+netcdf = ["firstlook-core/netcdf"]
 
 [dependencies]
-gridscope-core.workspace = true
-gridscope-render.workspace = true
+firstlook-core.workspace = true
+firstlook-render.workspace = true
 egui.workspace = true
 eframe.workspace = true
 egui-wgpu.workspace = true

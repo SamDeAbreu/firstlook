@@ -1,9 +1,9 @@
 //! Toast notices in the top-right corner of the canvas.
 
-use crate::{GridscopeApp, NoticeKind};
+use crate::{FirstLookApp, NoticeKind};
 use egui::{Align2, Color32, FontId, Rect, Stroke, Ui, pos2, vec2};
 
-pub fn show(app: &mut GridscopeApp, ui: &mut Ui) {
+pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
     let rect = ui.max_rect();
     let painter = ui.ctx().layer_painter(egui::LayerId::new(
         egui::Order::Foreground,

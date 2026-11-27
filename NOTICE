@@ -1,12 +1,12 @@
-Gridscope
-Copyright (c) 2026 Gridscope contributors
+FirstLook
+Copyright (c) 2026 FirstLook contributors
 Licensed under either of Apache License 2.0 (LICENSE-APACHE) or MIT (LICENSE-MIT), at your option.
 
 ------------------------------------------------------------------------------
 Octant (https://github.com/ndvis/octant)
 Copyright (c) 2026 Lazaro Alonso. Licensed under MIT OR Apache-2.0.
 
-Gridscope's feature set, layout and visual design are modeled on Octant.
+FirstLook's feature set, layout and visual design are modeled on Octant.
 Adapted material:
   - crates/app/src/theme.rs: the dark theme palette (surface, border, widget
     and text colors) is adapted from Octant's src/ui/theme.rs.
@@ -15,7 +15,7 @@ Octant's licenses; the full license texts are in LICENSE-MIT and
 LICENSE-APACHE (Octant uses the same two licenses).
 
 ------------------------------------------------------------------------------
-Bundled native libraries (statically linked into the gridscope binary)
+Bundled native libraries (statically linked into the firstlook binary)
 
 netCDF-C — Copyright 1993-2025 University Corporation for Atmospheric
 Research/Unidata. BSD-3-Clause.

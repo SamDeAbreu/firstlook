@@ -1,4 +1,4 @@
-//! Gridscope renderers. Each plot type has a wgpu renderer that lives in
+//! FirstLook renderers. Each plot type has a wgpu renderer that lives in
 //! egui-wgpu's callback resources and draws inside an egui paint callback.
 
 pub mod colormap;

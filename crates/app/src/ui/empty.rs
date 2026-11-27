@@ -1,11 +1,11 @@
 //! What the canvas shows before anything is plotted.
 
-use crate::GridscopeApp;
+use crate::FirstLookApp;
 use crate::icons::{self, Icon};
 use egui::{RichText, Ui};
 use std::path::PathBuf;
 
-pub fn show(app: &mut GridscopeApp, ui: &mut Ui) {
+pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
     let rect = ui.available_rect_before_wrap();
     let w = 440.0f32.min(rect.width() - 32.0);
     let top = rect.top() + (rect.height() * 0.18).max(24.0);
@@ -17,7 +17,7 @@ pub fn show(app: &mut GridscopeApp, ui: &mut Ui) {
         ui.vertical_centered(|ui| {
             icons::inline(ui, Icon::Logo, 72.0, ui.visuals().strong_text_color());
             ui.add_space(8.0);
-            ui.label(RichText::new("Gridscope").size(30.0).color(ui.visuals().strong_text_color()));
+            ui.label(RichText::new("FirstLook").size(30.0).color(ui.visuals().strong_text_color()));
             ui.label(RichText::new("Fast views of NetCDF and HDF5 data").weak());
             ui.add_space(18.0);
             if !app.datasets.is_empty() {
