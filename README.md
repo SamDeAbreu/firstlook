@@ -4,7 +4,7 @@ A fast, GPU-rendered viewer for NetCDF and HDF5 data: climate and ocean model ou
 
 FirstLook's features, layout and visual design are modeled on [Octant](https://github.com/ndvis/octant) (see [NOTICE](NOTICE)). It is written in Rust with [egui](https://github.com/emilk/egui) and [wgpu](https://wgpu.rs/), and statically links netCDF-C and HDF5, so the binaries need no separately installed libraries.
 
-> **Status: milestone 1 of 8.** Opening and browsing local files, CF decoding, and GPU heatmaps with a hover readout all work. See the [roadmap](#roadmap).
+> **Status: milestone 1 of 9.** Opening and browsing local files, CF decoding, and GPU heatmaps with a hover readout all work. See the [roadmap](#roadmap).
 
 ![FirstLook: sea surface temperature with a land mask, hover card and colorbar](docs/screenshots/m1-heatmap-dark.png)
 
