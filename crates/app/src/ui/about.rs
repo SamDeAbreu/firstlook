@@ -1,0 +1,80 @@
+//! About dialog: version, libraries, licenses and attributions, shortcuts.
+
+use crate::GridscopeApp;
+use crate::icons::{self, Icon};
+use egui::RichText;
+
+pub fn show(app: &mut GridscopeApp, ctx: &egui::Context) {
+    if !app.show_about {
+        return;
+    }
+    let mut open = true;
+    egui::Window::new("About Gridscope")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_size([520.0, 560.0])
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                icons::inline(ui, Icon::Logo, 40.0, ui.visuals().strong_text_color());
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Gridscope").size(20.0).strong());
+                    ui.label(format!("Version {}  ·  MIT OR Apache-2.0", crate::VERSION));
+                });
+            });
+            ui.label("A fast viewer for NetCDF and HDF5 data, on your machine or on a remote cluster.");
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                super::widgets::section(ui, "Keyboard shortcuts", true, |ui| {
+                    egui::Grid::new("keys").num_columns(2).show(ui, |ui| {
+                        for (k, v) in [
+                            ("Ctrl+O", "Open files"),
+                            ("Left / Right", "Previous / next step of the animation dimension (time)"),
+                            ("Home / End", "First / last step"),
+                            ("Up / Down", "Step the second free dimension (e.g. level)"),
+                            ("R or double-click", "Reset the view"),
+                            ("Scroll / pinch", "Zoom at the pointer"),
+                            ("Drag", "Pan"),
+                        ] {
+                            ui.label(RichText::new(k).monospace());
+                            ui.label(v);
+                            ui.end_row();
+                        }
+                    });
+                });
+                super::widgets::section(ui, "Libraries", true, |ui| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    ui.label(format!("netCDF-C {} (with HDF5, statically linked)", gridscope_core::backends::netcdf::library_version()));
+                    ui.label("egui / eframe 0.37 and wgpu 30 for the interface and GPU rendering");
+                    if !app.has_gpu {
+                        ui.colored_label(egui::Color32::from_rgb(0xE0, 0x6C, 0x6C), "No GPU renderer is active.");
+                    }
+                });
+                super::widgets::section(ui, "Attributions", true, |ui| {
+                    ui.label(
+                        "Gridscope's layout and visual design are modeled on Octant \
+                         (github.com/ndvis/octant, © Lazaro Alonso, MIT OR Apache-2.0). \
+                         The dark theme palette is adapted from Octant's theme. See the NOTICE file.",
+                    );
+                    ui.add_space(4.0);
+                    ui.label("netCDF-C: © University Corporation for Atmospheric Research/Unidata, BSD-3-Clause.");
+                    ui.label("HDF5: © The HDF Group, BSD-3-Clause.");
+                    ui.label("zlib: © Jean-loup Gailly and Mark Adler, zlib license.");
+                });
+                super::widgets::section(ui, "Colormaps", false, |ui| {
+                    egui::Grid::new("cmaps").num_columns(3).striped(true).show(ui, |ui| {
+                        for m in app.colormaps.all() {
+                            ui.label(&m.name);
+                            ui.label(RichText::new(&m.family).weak());
+                            ui.label(RichText::new(&m.license).weak());
+                            ui.end_row();
+                        }
+                    });
+                });
+            });
+        });
+    if !open {
+        app.show_about = false;
+    }
+}

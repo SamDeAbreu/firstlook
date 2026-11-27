@@ -1,0 +1,110 @@
+# Gridscope
+
+A fast, GPU-rendered viewer for NetCDF and HDF5 data: climate and ocean model output, reanalyses, simulation volumes. Gridscope runs as a desktop app and, from milestone 3, browses files that stay on a remote HPC cluster over SSH.
+
+Gridscope's features, layout and visual design are modeled on [Octant](https://github.com/ndvis/octant) (see [NOTICE](NOTICE)). It is written in Rust with [egui](https://github.com/emilk/egui) and [wgpu](https://wgpu.rs/), and statically links netCDF-C and HDF5, so the binaries need no separately installed libraries.
+
+> **Status: milestone 1 of 8.** Opening and browsing local files, CF decoding, and GPU heatmaps with a hover readout all work. See the [roadmap](#roadmap).
+
+## What works now (milestone 1)
+
+- **Files**: NetCDF-3 (classic, 64-bit offset, CDF5), NetCDF-4, and plain HDF5. Open them from the command line, with **Open** (Ctrl+O), by dragging them onto the window, by pasting a path into the top bar, or from **Recent**. You can have several files open at once.
+- **Data tree** (left panel): groups, data variables and coordinates, with a search box that also matches attributes. The details pane lists dimensions, shape, dtype, chunk shape, compression filters, uncompressed size, and every variable and global attribute.
+- **CF conventions**: `scale_factor`/`add_offset`, `_FillValue`, `missing_value`, `valid_min`/`valid_max`/`valid_range`, `_Unsigned`, and netCDF's default fill. Time decoding supports every CF calendar (`standard`/`gregorian` with the 1582 switch, `proleptic_gregorian`, `julian`, `noleap`/`365_day`, `all_leap`/`366_day`, `360_day`, `none`), plus time zones and calendar months. Coordinates are found through dimension scoping in groups. Axes are detected from `axis`, `units`, `standard_name` and `positive`, with name heuristics as a fallback. Gridscope also recognizes `coordinates`, `bounds` and `grid_mapping` (curvilinear rendering arrives in milestone 6).
+- **Heatmap**: values are uploaded once as a float texture. Normalization and colormap lookup run on the GPU, so changing limits, colormaps or scales costs nothing. Linear, log and symmetric-log scales; discrete levels; bilinear smoothing that never blends missing cells; opacity; min–max, 2–98 % robust, or manual limits; centering on zero.
+- **Sensible defaults**: the most interesting variable is plotted on open. Longitude/latitude become X/Y, geographic grids keep their aspect ratio, latitude points north whatever its storage order, and time is the dimension you step through.
+- **Navigation**: scroll or pinch to zoom at the pointer, drag to pan, double-click or **R** for an animated reset. **Left/Right** step time and **Up/Down** step the next dimension (such as level).
+- **Hover card**: the value with units and a color swatch, plus every coordinate (decoded dates, °N/°S, °E/°W, pressure levels with units).
+- **Colorbar**: a floating colorbar with editable limits. Click the bar for the colormap picker (16 colormaps from matplotlib, cmocean and ColorBrewer for now; more than 200 arrive in milestone 4).
+- **Line plot** for 1-D variables, or along any dimension (milestone 2 adds point picking and multiple series).
+- **Non-blocking**: all I/O runs on background threads. Large reads are split into blocks that can be cancelled, stale reads are cancelled when you move on, and a slice larger than the GPU's texture limit is read with a stride (lazy multi-resolution arrives in milestone 2).
+- Dark (default) and light themes, an About dialog with licenses and shortcuts, and `gridscope info FILE` for an `ncdump -h`-style listing.
+
+## Install
+
+Prebuilt binaries will be attached to GitHub releases (tags `v*`). Milestone 7 adds a Windows installer and a Linux build that runs on Bouchet without root.
+
+### Build from source
+
+You need [Rust](https://rustup.rs) (stable) and [CMake](https://cmake.org/download/), which builds the bundled netCDF-C and HDF5 libraries.
+
+- **Windows**: install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the *Desktop development with C++* workload, which includes CMake. Then, in a *Developer PowerShell*:
+
+  ```powershell
+  git clone https://github.com/SamDeAbreu/nc-dataview
+  cd nc-dataview
+  cargo build --release
+  .\target\release\gridscope.exe
+  ```
+
+- **Linux** (Debian/Ubuntu): `sudo apt install cmake build-essential libxkbcommon-dev libwayland-dev`, then:
+
+  ```bash
+  cargo build --release
+  ./target/release/gridscope path/to/file.nc
+  ```
+
+The first build compiles netCDF-C and HDF5 and takes a few minutes. Later builds are incremental.
+
+## Usage
+
+```bash
+gridscope                         # start empty: Open, drop files, or pick from Recent
+gridscope a.nc b.nc data.h5       # open several files
+gridscope info file.nc            # print the structure (like ncdump -h) and exit
+gridscope agent --stdio           # remote data agent (milestone 3)
+```
+
+| Action | How |
+|---|---|
+| Open files | Ctrl+O, **Open**, drag and drop, or paste a path into the top bar and press Enter |
+| Plot a variable | Click it in the Data panel |
+| Zoom / pan | Scroll or pinch at the pointer / drag |
+| Reset view | R or double-click (animated) |
+| Step time / level | Left/Right, Home/End / Up/Down, or the bottom timeline and the sliders in **Dimensions** |
+| Change colormap | Click the colorbar, or **Color → Colormap** |
+| Fix color limits | Type or drag the numbers at the colorbar's ends |
+
+## Use Gridscope on Bouchet from Windows
+
+Remote mode (milestone 3) will let the desktop app on your laptop connect to Yale's Bouchet cluster over SSH. You will be able to start the data agent on a compute node through Slurm, answer Duo prompts inside the app, and browse and plot files that never leave the cluster. The step-by-step guide will appear here with that milestone. Bouchet specifics (login host, partitions, modules) will be taken from YCRC's documentation or left as clearly marked settings for you to fill in.
+
+## Development
+
+```text
+crates/
+  core/      data model, CF decoding, DataSource trait, netCDF/HDF5 reader (netCDF-C, static)
+  protocol/  versioned binary data protocol (milestone 3)
+  render/    wgpu renderers (heatmap), colormaps, normalization
+  app/       egui UI shared by desktop and browser
+  agent/     `gridscope agent --stdio` (milestone 3)
+  desktop/   the `gridscope` binary
+scripts/     fixture, colormap and sample-download scripts
+tests/data/  small committed sample files (made by scripts/make_fixtures.py)
+```
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how data flows from a file to the screen.
+
+```bash
+cargo test --workspace                  # unit and integration tests
+scripts/fetch_samples.sh                # optional: public samples (NCEP, RASM, ROMS) for extra tests
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all
+```
+
+CI (GitHub Actions) builds and tests on Linux and Windows, checks formatting and clippy, checks that the shared crates compile for `wasm32`, and attaches release binaries to `v*` tags.
+
+## Roadmap
+
+1. ✅ Workspace, NetCDF/HDF5 reading with CF decoding, variable browser, heatmap with hover readout
+2. Lazy chunked I/O with a bounded LRU cache, multi-resolution downsampling, a benchmark suite with multi-GB synthetic files, line plots with point picking
+3. Protocol crate, `gridscope agent`, and remote mode over SSH (connect dialog, Slurm launch, Duo/2FA, binary upload, remote file browser)
+4. Globe and map projections, coastlines, more than 200 colormaps, animation with remote prefetch
+5. Volume rendering, surfaces, point clouds, overlays
+6. Curvilinear and unstructured grids (UGRID, MPAS, ICON, cubed-sphere)
+7. Export (PNG/JPEG/WebP/SVG/PDF, MP4/GIF, CSV/NetCDF), view links, Windows installer, Linux build for Bouchet
+8. WASM front end and `gridscope serve` with token auth and a Bouchet tunnel script
+
+## License
+
+Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. Bundled libraries and colormaps keep their own licenses, listed in [NOTICE](NOTICE) and in the app's About dialog.

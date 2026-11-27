@@ -1,0 +1,137 @@
+// Heatmap: a 2-D float texture colored through a colormap atlas row.
+// Normalization matches `norm.rs`.
+
+struct Uniforms {
+    // Visible data window in index space, mapped to the callback rect
+    // (x left->right, y top->bottom). min may exceed max to flip an axis.
+    view_min: vec2<f32>,
+    view_max: vec2<f32>,
+    data_size: vec2<f32>,
+    // vmin, vmax already passed through the forward transform.
+    frange: vec2<f32>,
+    nan_color: vec4<f32>,
+    cmap_row: f32,
+    cmap_rows: f32,
+    opacity: f32,
+    linthresh: f32,
+    scale: u32,     // 0 linear, 1 log, 2 symlog
+    levels: u32,    // 0 continuous
+    flags: u32,     // bit0 reversed, bit1 sRGB target, bit2 smooth
+    _pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var data_tex: texture_2d<f32>;
+@group(0) @binding(2) var cmap_tex: texture_2d<f32>;
+@group(0) @binding(3) var cmap_sampler: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
+    // One triangle covering the viewport.
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    var out: VsOut;
+    out.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    out.uv = vec2<f32>(x, y);
+    return out;
+}
+
+fn is_finite(v: f32) -> bool {
+    return (bitcast<u32>(v) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn fwd(v: f32) -> f32 {
+    if (u.scale == 1u) {
+        return log(max(v, 1.0e-37));
+    }
+    if (u.scale == 2u) {
+        return sign(v) * log(1.0 + abs(v) / u.linthresh);
+    }
+    return v;
+}
+
+fn normalize_value(v: f32) -> f32 {
+    let span = u.frange.y - u.frange.x;
+    var t = 0.5;
+    if (span != 0.0) {
+        t = clamp((fwd(v) - u.frange.x) / span, 0.0, 1.0);
+    }
+    if (u.levels > 1u) {
+        let n = f32(u.levels);
+        t = (min(floor(t * n), n - 1.0) + 0.5) / n;
+    }
+    if ((u.flags & 1u) != 0u) {
+        t = 1.0 - t;
+    }
+    return t;
+}
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+fn fetch(p: vec2<i32>) -> f32 {
+    let size = vec2<i32>(u.data_size);
+    let q = clamp(p, vec2<i32>(0), size - vec2<i32>(1));
+    return textureLoad(data_tex, q, 0).r;
+}
+
+// Bilinear interpolation that never mixes in missing neighbours.
+fn sample_smooth(idx: vec2<f32>) -> f32 {
+    let p = idx - 0.5;
+    let base = vec2<i32>(floor(p));
+    let f = p - floor(p);
+    let v00 = fetch(base);
+    let v10 = fetch(base + vec2<i32>(1, 0));
+    let v01 = fetch(base + vec2<i32>(0, 1));
+    let v11 = fetch(base + vec2<i32>(1, 1));
+    let w = vec4<f32>((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+    var sum = 0.0;
+    var wsum = 0.0;
+    if (is_finite(v00)) { sum += v00 * w.x; wsum += w.x; }
+    if (is_finite(v10)) { sum += v10 * w.y; wsum += w.y; }
+    if (is_finite(v01)) { sum += v01 * w.z; wsum += w.z; }
+    if (is_finite(v11)) { sum += v11 * w.w; wsum += w.w; }
+    // Keep the nearest cell's missing-ness so coastlines stay crisp.
+    let nearest = fetch(vec2<i32>(floor(idx)));
+    if (!is_finite(nearest) || wsum <= 0.0) {
+        return nearest;
+    }
+    return sum / wsum;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let idx = mix(u.view_min, u.view_max, in.uv);
+    if (idx.x < 0.0 || idx.y < 0.0 || idx.x >= u.data_size.x || idx.y >= u.data_size.y) {
+        discard;
+    }
+    var v: f32;
+    if ((u.flags & 4u) != 0u) {
+        v = sample_smooth(idx);
+    } else {
+        v = textureLoad(data_tex, vec2<i32>(floor(idx)), 0).r;
+    }
+    var rgb: vec3<f32>;
+    var a = u.opacity;
+    if (!is_finite(v)) {
+        rgb = u.nan_color.rgb;
+        a = a * u.nan_color.a;
+    } else {
+        let t = normalize_value(v);
+        let tc = vec2<f32>(t * (255.0 / 256.0) + 0.5 / 256.0, (u.cmap_row + 0.5) / u.cmap_rows);
+        rgb = textureSampleLevel(cmap_tex, cmap_sampler, tc, 0.0).rgb;
+    }
+    if ((u.flags & 2u) != 0u) {
+        rgb = srgb_to_linear(rgb);
+    }
+    // egui blends premultiplied alpha.
+    return vec4<f32>(rgb * a, a);
+}

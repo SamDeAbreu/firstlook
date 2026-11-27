@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/protocol",
+    "crates/render",
+    "crates/agent",
+    "crates/app",
+    "crates/desktop",
+]
+default-members = ["crates/desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/SamDeAbreu/nc-dataview"
+authors = ["Gridscope contributors"]
+
+[workspace.dependencies]
+gridscope-core = { path = "crates/core", default-features = false }
+gridscope-protocol = { path = "crates/protocol" }
+gridscope-render = { path = "crates/render" }
+gridscope-app = { path = "crates/app" }
+gridscope-agent = { path = "crates/agent" }
+
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = "1.0"
+thiserror = "2.0"
+log = "0.4"
+parking_lot = "0.12"
+bytemuck = { version = "1.25", features = ["derive"] }
+egui = "0.37.0"
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "wgpu", "persistence", "x11", "wayland", "accesskit"] }
+egui-wgpu = "0.37.0"
+wgpu = { version = "30.0.1" }
+netcdf-sys = { version = "0.9.2", features = ["static"] }
+env_logger = "0.11"
+web-time = "1.1"
+
+# Debug builds are used for interactive testing; keep the numeric code fast.
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

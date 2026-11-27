@@ -1,0 +1,24 @@
+[package]
+name = "gridscope-core"
+description = "Gridscope data model: datasets, CF conventions, slicing, and format readers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["netcdf"]
+# netCDF-C + HDF5, statically built with CMake. Native targets only.
+netcdf = ["dep:netcdf-sys"]
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+netcdf-sys = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true

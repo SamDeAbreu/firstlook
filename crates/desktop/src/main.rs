@@ -1,0 +1,113 @@
+//! The `gridscope` binary: the desktop app, plus the `agent` subcommand that
+//! runs next to the data on a remote machine.
+
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "gridscope",
+    version,
+    about = "A fast viewer for NetCDF and HDF5 data"
+)]
+struct Cli {
+    /// Files to open (local paths; ssh://host/path arrives in milestone 3).
+    paths: Vec<PathBuf>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Serve the data protocol on stdin/stdout (run on the remote machine).
+    Agent {
+        #[arg(long)]
+        stdio: bool,
+    },
+    /// Print a file's structure, like `ncdump -h`, and exit.
+    Info { path: PathBuf },
+}
+
+fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
+        "info,wgpu_core=warn,wgpu_hal=warn,naga=warn,eframe=warn,egui_wgpu=warn",
+    ))
+    .init();
+    let cli = Cli::parse();
+    match cli.command {
+        Some(Command::Agent { .. }) => {
+            if let Err(e) = gridscope_agent::run_stdio() {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
+        Some(Command::Info { path }) => info(&path),
+        None => run_gui(cli.paths),
+    }
+}
+
+fn info(path: &std::path::Path) {
+    use std::io::Write;
+    // Write errors (e.g. a closed pipe in `gridscope info f.nc | head`) end the listing quietly.
+    let mut out = std::io::stdout().lock();
+    macro_rules! println {
+        ($($t:tt)*) => {
+            if writeln!(out, $($t)*).is_err() {
+                return;
+            }
+        };
+    }
+    let t0 = std::time::Instant::now();
+    let src = match gridscope_core::open::open_path(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    let meta = src.metadata();
+    println!(
+        "{} ({}) opened in {:.1} ms",
+        meta.title,
+        meta.format,
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    for g in meta.root.walk() {
+        println!("group {}", g.path);
+        for d in &g.dims {
+            println!(
+                "  dim {} = {}{}",
+                d.name,
+                d.len,
+                if d.unlimited { " (unlimited)" } else { "" }
+            );
+        }
+        for v in &g.variables {
+            let dims = v
+                .dims
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("  {} {}({dims})", v.dtype.name(), v.name);
+            if let Some(c) = &v.storage.chunks {
+                println!("    chunks {:?} filters {:?}", c, v.storage.filters);
+            }
+            for a in &v.attrs {
+                println!("    :{} = {}", a.name, a.value.display());
+            }
+        }
+    }
+}
+
+fn run_gui(paths: Vec<PathBuf>) {
+    let result = eframe::run_native(
+        "Gridscope",
+        gridscope_app::native_options(),
+        Box::new(move |cc| Ok(Box::new(gridscope_app::GridscopeApp::new(cc, paths)))),
+    );
+    if let Err(e) = result {
+        eprintln!("Gridscope could not start: {e}");
+        std::process::exit(1);
+    }
+}

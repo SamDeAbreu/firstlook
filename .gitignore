@@ -1,0 +1,6 @@
+/target
+/dist
+*.nc.tmp
+/bench-data
+.DS_Store
+/tests/samples

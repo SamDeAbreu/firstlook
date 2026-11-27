@@ -1,0 +1,427 @@
+//! Left panel: open datasets as a searchable tree of groups and variables,
+//! with a details pane (dimensions, chunking, compression, attributes).
+
+use super::widgets::{self, badge, kv};
+use crate::GridscopeApp;
+use crate::icons::{self, Icon};
+use crate::state::DatasetId;
+use egui::{RichText, Ui};
+use gridscope_core::DatasetMeta;
+use gridscope_core::model::{Attribute, Group, Variable};
+
+enum Action {
+    Plot(DatasetId, String),
+    Select(DatasetId, String),
+    Close(DatasetId),
+}
+
+pub fn show(app: &mut GridscopeApp, ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        icons::inline(ui, Icon::Dataset, 15.0, ui.visuals().text_color());
+        ui.label(RichText::new("Data").strong().size(14.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if icons::small(ui, Icon::Open, "Open files (Ctrl+O)").clicked() {
+                app.open_dialog(ui.ctx());
+            }
+        });
+    });
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        icons::inline(ui, Icon::Search, 14.0, ui.visuals().weak_text_color());
+        ui.add(
+            egui::TextEdit::singleline(&mut app.search)
+                .hint_text("Search variables, attributes…")
+                .desired_width(f32::INFINITY),
+        )
+        .on_hover_text(
+            "Filter by variable name, long_name, standard_name, units or attribute value",
+        );
+    });
+    ui.add_space(4.0);
+
+    let mut action = None;
+    let has_details = app.selected.is_some();
+    if has_details {
+        egui::Panel::bottom("gridscope_details")
+            .resizable(true)
+            .default_size(ui.available_height() * 0.45)
+            .size_range(80.0..=ui.available_height() - 80.0)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+                left: 0,
+                right: 0,
+                top: 6,
+                bottom: 0,
+            }))
+            .show(ui, |ui| details(app, ui));
+    }
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE)
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if app.datasets.is_empty() && app.opening.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("No files open.").weak());
+                        ui.label(
+                            RichText::new(
+                                "Open a file, drop one on the window, or pick one from Recent.",
+                            )
+                            .weak()
+                            .small(),
+                        );
+                    }
+                    for p in &app.opening {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!(
+                                "Opening {}",
+                                p.file_name()
+                                    .map(|f| f.to_string_lossy())
+                                    .unwrap_or_default()
+                            ));
+                        });
+                    }
+                    let query = app.search.trim().to_lowercase();
+                    let plotted = app.plot.as_ref().map(|p| (p.dataset, p.var.path.clone()));
+                    for ds in &app.datasets {
+                        dataset_node(
+                            ui,
+                            ds.id,
+                            &ds.display_name(),
+                            &ds.meta,
+                            &query,
+                            plotted.as_ref(),
+                            app.selected.as_ref(),
+                            &mut action,
+                        );
+                    }
+                });
+        });
+
+    match action {
+        Some(Action::Plot(d, v)) => app.plot_variable(d, &v),
+        Some(Action::Select(d, v)) => app.selected = Some((d, v)),
+        Some(Action::Close(d)) => app.close_dataset(d),
+        None => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dataset_node(
+    ui: &mut Ui,
+    id: DatasetId,
+    name: &str,
+    meta: &DatasetMeta,
+    query: &str,
+    plotted: Option<&(DatasetId, String)>,
+    selected: Option<&(DatasetId, String)>,
+    action: &mut Option<Action>,
+) {
+    let state_id = ui.make_persistent_id(("dataset", id));
+    let header_selected = selected.is_some_and(|(d, v)| *d == id && v.is_empty());
+    egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), state_id, true)
+        .show_header(ui, |ui| {
+            icons::inline(ui, Icon::Dataset, 14.0, ui.visuals().text_color());
+            let r = ui.selectable_label(header_selected, RichText::new(name).strong());
+            if r.clicked() {
+                *action = Some(Action::Select(id, String::new()));
+            }
+            r.on_hover_text(format!(
+                "{}\n{} · {} variables\nClick for global attributes",
+                meta.title,
+                meta.format,
+                meta.total_variables()
+            ));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons::small(ui, Icon::Close, "Close this file").clicked() {
+                    *action = Some(Action::Close(id));
+                }
+            });
+        })
+        .body(|ui| {
+            if query.is_empty() {
+                group_node(ui, id, meta, &meta.root, plotted, selected, action);
+            } else {
+                let mut n = 0;
+                for v in meta.all_variables().filter(|v| matches(v, query)) {
+                    variable_row(ui, id, v, true, plotted, selected, action);
+                    n += 1;
+                }
+                if n == 0 {
+                    ui.label(RichText::new("No matches").weak().small());
+                }
+            }
+        });
+}
+
+fn is_coordinate(meta: &DatasetMeta, v: &Variable) -> bool {
+    (v.ndim() == 1 && v.dims[0].name == v.name)
+        || meta.all_variables().any(|o| {
+            o.attr_str("bounds") == Some(v.name.as_str())
+                || o.attr_str("coordinates")
+                    .is_some_and(|c| c.split_whitespace().any(|n| n == v.name))
+        })
+}
+
+fn group_node(
+    ui: &mut Ui,
+    id: DatasetId,
+    meta: &DatasetMeta,
+    g: &Group,
+    plotted: Option<&(DatasetId, String)>,
+    selected: Option<&(DatasetId, String)>,
+    action: &mut Option<Action>,
+) {
+    let (coords, data): (Vec<&Variable>, Vec<&Variable>) =
+        g.variables.iter().partition(|v| is_coordinate(meta, v));
+    for v in &data {
+        variable_row(ui, id, v, false, plotted, selected, action);
+    }
+    if !coords.is_empty() {
+        let cid = ui.make_persistent_id(("coords", id, &g.path));
+        egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            cid,
+            data.is_empty(),
+        )
+        .show_header(ui, |ui| {
+            ui.label(RichText::new(format!("Coordinates ({})", coords.len())).weak());
+        })
+        .body(|ui| {
+            for v in &coords {
+                variable_row(ui, id, v, false, plotted, selected, action);
+            }
+        });
+    }
+    for sub in &g.groups {
+        let gid = ui.make_persistent_id(("group", id, &sub.path));
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), gid, true)
+            .show_header(ui, |ui| {
+                icons::inline(ui, Icon::Folder, 13.0, ui.visuals().weak_text_color());
+                let r = ui.label(RichText::new(&sub.name).strong());
+                r.on_hover_text(format!("Group {}", sub.path));
+            })
+            .body(|ui| group_node(ui, id, meta, sub, plotted, selected, action));
+    }
+}
+
+fn matches(v: &Variable, q: &str) -> bool {
+    let hit = |s: &str| s.to_lowercase().contains(q);
+    hit(&v.path)
+        || v.attrs
+            .iter()
+            .any(|a| hit(&a.name) || a.value.as_str().is_some_and(hit))
+}
+
+fn variable_row(
+    ui: &mut Ui,
+    id: DatasetId,
+    v: &Variable,
+    show_path: bool,
+    plotted: Option<&(DatasetId, String)>,
+    selected: Option<&(DatasetId, String)>,
+    action: &mut Option<Action>,
+) {
+    let is_plotted = plotted.is_some_and(|(d, p)| *d == id && *p == v.path);
+    let is_selected = selected.is_some_and(|(d, p)| *d == id && *p == v.path);
+    let dims = v
+        .dims
+        .iter()
+        .map(|d| d.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let name = if show_path {
+        v.path.trim_start_matches('/').to_string()
+    } else {
+        v.name.clone()
+    };
+    let mut job = egui::text::LayoutJob::default();
+    let strong = ui.visuals().strong_text_color();
+    let weak = ui.visuals().weak_text_color();
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let small = egui::FontId::proportional(font.size - 1.5);
+    job.append(
+        &name,
+        0.0,
+        egui::TextFormat::simple(
+            font.clone(),
+            if v.dtype.is_numeric() { strong } else { weak },
+        ),
+    );
+    if !dims.is_empty() {
+        job.append(
+            &format!("  ({dims})"),
+            0.0,
+            egui::TextFormat::simple(small.clone(), weak),
+        );
+    }
+    if let Some(u) = v.units() {
+        job.append(
+            &format!("  {u}"),
+            0.0,
+            egui::TextFormat::simple(small, weak),
+        );
+    }
+    let resp = ui.add(
+        egui::Button::selectable(is_plotted || is_selected, job)
+            .wrap_mode(egui::TextWrapMode::Truncate),
+    );
+    if resp.clicked() {
+        *action = Some(if v.dtype.is_numeric() && v.ndim() > 0 {
+            Action::Plot(id, v.path.clone())
+        } else {
+            Action::Select(id, v.path.clone())
+        });
+    }
+    resp.on_hover_ui(|ui| {
+        ui.label(RichText::new(v.display_name()).strong());
+        ui.label(format!(
+            "{} {}  [{}]",
+            v.dtype.name(),
+            v.path,
+            v.shape()
+                .iter()
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(" × ")
+        ));
+        if v.dtype.is_numeric() && v.ndim() > 0 {
+            ui.label(RichText::new("Click to plot").weak());
+        }
+    });
+}
+
+fn details(app: &mut GridscopeApp, ui: &mut Ui) {
+    let Some((id, path)) = app.selected.clone() else {
+        return;
+    };
+    let Some(ds) = app.dataset(id) else { return };
+    let meta = ds.meta.clone();
+    let open_ms = ds.open_ms;
+    let location = ds.source.location().display();
+    ui.separator();
+    egui::ScrollArea::vertical()
+        .id_salt("details_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if path.is_empty() {
+                ui.label(RichText::new(&meta.title).strong().size(14.0));
+                egui::Grid::new("ds_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 3.0])
+                    .show(ui, |ui| {
+                        kv(ui, "Location", location.as_str());
+                        kv(ui, "Format", meta.format.as_str());
+                        kv(ui, "Variables", meta.total_variables().to_string());
+                        kv(ui, "Opened in", format!("{open_ms:.1} ms"));
+                    });
+                widgets::section(ui, "Dimensions", true, |ui| {
+                    egui::Grid::new("ds_dims")
+                        .num_columns(2)
+                        .spacing([10.0, 2.0])
+                        .show(ui, |ui| {
+                            for g in meta.root.walk() {
+                                for d in &g.dims {
+                                    let name = if g.path == "/" {
+                                        d.name.clone()
+                                    } else {
+                                        format!("{}/{}", g.path, d.name)
+                                    };
+                                    kv(
+                                        ui,
+                                        &name,
+                                        format!(
+                                            "{}{}",
+                                            d.len,
+                                            if d.unlimited { " (unlimited)" } else { "" }
+                                        ),
+                                    );
+                                }
+                            }
+                        });
+                });
+                widgets::section(ui, "Global attributes", true, |ui| {
+                    attrs(ui, "gattrs", &meta.root.attrs)
+                });
+                return;
+            }
+            let Some(v) = meta.variable(&path) else {
+                return;
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&v.name).strong().size(14.0));
+                badge(ui, v.dtype.name(), "Storage type");
+            });
+            if let Some(ln) = v.attr_str("long_name") {
+                ui.label(RichText::new(ln).weak());
+            }
+            egui::Grid::new("var_grid")
+                .num_columns(2)
+                .spacing([10.0, 3.0])
+                .show(ui, |ui| {
+                    kv(ui, "Path", v.path.as_str());
+                    let dims = v
+                        .dims
+                        .iter()
+                        .map(|d| format!("{} = {}", d.name, d.len))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    kv(
+                        ui,
+                        "Dimensions",
+                        if dims.is_empty() {
+                            "scalar".to_string()
+                        } else {
+                            dims
+                        },
+                    );
+                    if let Some(u) = v.units() {
+                        kv(ui, "Units", u);
+                    }
+                    if let Some(n) = v.nbytes() {
+                        kv(ui, "Size", format!("{} uncompressed", widgets::bytes(n)));
+                    }
+                    let chunks = match &v.storage.chunks {
+                        Some(c) => c
+                            .iter()
+                            .map(|n| n.to_string())
+                            .collect::<Vec<_>>()
+                            .join(" × "),
+                        None => "contiguous".into(),
+                    };
+                    kv(ui, "Chunks", chunks);
+                    kv(
+                        ui,
+                        "Filters",
+                        if v.storage.filters.is_empty() {
+                            "none".to_string()
+                        } else {
+                            v.storage.filters.join(", ")
+                        },
+                    );
+                });
+            widgets::section(ui, "Attributes", true, |ui| attrs(ui, "vattrs", &v.attrs));
+        });
+}
+
+fn attrs(ui: &mut Ui, salt: &str, attrs: &[Attribute]) {
+    if attrs.is_empty() {
+        ui.label(RichText::new("none").weak());
+        return;
+    }
+    egui::Grid::new(salt)
+        .num_columns(2)
+        .spacing([10.0, 3.0])
+        .striped(true)
+        .show(ui, |ui| {
+            for a in attrs {
+                let mut text = a.value.display();
+                if text.len() > 600 {
+                    text.truncate(600);
+                    text.push('…');
+                }
+                kv(ui, &a.name, text);
+            }
+        });
+}

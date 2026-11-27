@@ -1,0 +1,22 @@
+[package]
+name = "gridscope"
+description = "Gridscope: a fast viewer for NetCDF and HDF5 data, locally or on a remote cluster"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+default-run = "gridscope"
+
+[[bin]]
+name = "gridscope"
+path = "src/main.rs"
+
+[dependencies]
+gridscope-core = { workspace = true, features = ["netcdf"] }
+gridscope-app.workspace = true
+gridscope-agent.workspace = true
+eframe.workspace = true
+egui.workspace = true
+env_logger.workspace = true
+log.workspace = true
+clap = { version = "4.5", features = ["derive"] }

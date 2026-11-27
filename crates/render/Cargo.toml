@@ -1,0 +1,18 @@
+[package]
+name = "gridscope-render"
+description = "Gridscope GPU renderers (wgpu) and colormaps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+wgpu.workspace = true
+egui-wgpu.workspace = true
+egui.workspace = true
+bytemuck.workspace = true
+log.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+naga = { version = "30.0.1", features = ["wgsl-in"] }

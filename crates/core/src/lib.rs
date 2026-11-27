@@ -1,0 +1,26 @@
+//! Gridscope core: the data model shared by every front end and transport.
+//!
+//! - [`model`]: datasets, groups, variables, attributes.
+//! - [`cf`]: CF-convention decoding (packing, fill values, time, axes).
+//! - [`source`]: the [`DataSource`] trait that format readers and the
+//!   remote client implement.
+//! - [`backends`]: format readers (netCDF-C/HDF5 on native targets).
+
+pub mod backends;
+pub mod cf;
+pub mod coords;
+pub mod error;
+pub mod model;
+pub mod open;
+pub mod selection;
+pub mod source;
+pub mod stats;
+
+pub use error::{Error, Result};
+pub use model::{AttrValue, Attribute, DType, DatasetMeta, Dimension, Group, Storage, Variable};
+pub use selection::{DimSlice, Hyperslab};
+pub use source::{CancelToken, DataSource, Location, NdArray, SharedSource};
+pub use stats::Stats;
+
+/// Version string shared by client and agent (checked on connect).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

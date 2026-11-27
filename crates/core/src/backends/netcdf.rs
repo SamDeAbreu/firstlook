@@ -1,0 +1,678 @@
+//! NetCDF (classic, 64-bit offset, CDF5, NetCDF-4) and HDF5 reader on
+//! netCDF-C, built statically together with HDF5.
+//!
+//! netCDF-C is not thread-safe, so every call holds the library's global
+//! (re-entrant) lock. Large reads are split into blocks so that cancellation
+//! is checked between them and other files get a turn at the lock.
+
+use crate::error::{Error, Result};
+use crate::model::{
+    AttrValue, Attribute, DType, DatasetMeta, Dimension, Group, Storage, Variable, join_path,
+};
+use crate::selection::{DimSlice, Hyperslab};
+use crate::source::{CancelToken, DataSource, Location, NdArray};
+use netcdf_sys as nc;
+use std::collections::HashMap;
+use std::ffi::{CStr, CString, c_char, c_int};
+use std::path::Path;
+use std::sync::Arc;
+
+const BACKEND: &str = "netCDF";
+/// Elements per block read; between blocks the reader checks cancellation.
+const BLOCK_ELEMS: usize = 1 << 20;
+
+/// Holds netCDF-C's global lock for the rest of the scope.
+macro_rules! nc_lock {
+    () => {
+        nc::libnetcdf_lock.lock()
+    };
+}
+
+fn check(code: c_int) -> Result<()> {
+    if code == nc::NC_NOERR {
+        return Ok(());
+    }
+    // SAFETY: nc_strerror returns a static string for any code.
+    let msg = unsafe { CStr::from_ptr(nc::nc_strerror(code)) }
+        .to_string_lossy()
+        .into_owned();
+    Err(Error::backend(BACKEND, msg))
+}
+
+/// Read data despite NC_ERANGE (out-of-range values during type conversion
+/// are still written, as the nearest representable value).
+fn check_read(code: c_int) -> Result<()> {
+    if code == nc::NC_ERANGE {
+        Ok(())
+    } else {
+        check(code)
+    }
+}
+
+fn name_buf() -> Vec<u8> {
+    vec![0u8; nc::NC_MAX_NAME as usize + 1]
+}
+
+fn buf_to_string(buf: &[u8]) -> String {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VarHandle {
+    ncid: c_int,
+    varid: c_int,
+    xtype: c_int,
+}
+
+/// An open netCDF/HDF5 file.
+pub struct NetcdfSource {
+    location: Location,
+    ncid: c_int,
+    meta: Arc<DatasetMeta>,
+    handles: HashMap<String, VarHandle>,
+    shapes: HashMap<String, Vec<usize>>,
+}
+
+impl std::fmt::Debug for NetcdfSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetcdfSource")
+            .field("location", &self.location)
+            .finish()
+    }
+}
+
+impl Drop for NetcdfSource {
+    fn drop(&mut self) {
+        let _g = nc_lock!();
+        // SAFETY: ncid came from nc_open and is closed once.
+        unsafe { nc::nc_close(self.ncid) };
+    }
+}
+
+impl NetcdfSource {
+    pub fn open(path: &Path) -> Result<NetcdfSource> {
+        let cpath = path_to_cstring(path)?;
+        let mut ncid = 0;
+        {
+            let _g = nc_lock!();
+            // SAFETY: valid C string and out-pointer.
+            let code = unsafe { nc::nc_open(cpath.as_ptr(), nc::NC_NOWRITE, &mut ncid) };
+            check(code).map_err(|e| Error::Open {
+                path: path.display().to_string(),
+                reason: e.to_string(),
+            })?;
+        }
+        let mut src = NetcdfSource {
+            location: Location::Local(path.to_path_buf()),
+            ncid,
+            meta: Arc::new(DatasetMeta {
+                title: String::new(),
+                format: String::new(),
+                root: Group::default(),
+            }),
+            handles: HashMap::new(),
+            shapes: HashMap::new(),
+        };
+        let _g = nc_lock!();
+        let format = src.format_name();
+        let root = src.read_group(ncid, "/", "/")?;
+        let title = src.location.file_name();
+        src.meta = Arc::new(DatasetMeta {
+            title,
+            format,
+            root,
+        });
+        Ok(src)
+    }
+
+    fn format_name(&self) -> String {
+        let (mut fmt, mut mode) = (0, 0);
+        // SAFETY: out-pointers are valid.
+        if unsafe { nc::nc_inq_format_extended(self.ncid, &mut fmt, &mut mode) } != nc::NC_NOERR {
+            return "netCDF".into();
+        }
+        match fmt {
+            nc::NC_FORMATX_NC3 => {
+                if mode & nc::NC_64BIT_DATA != 0 {
+                    "NetCDF-3 CDF5 (64-bit data)".into()
+                } else if mode & nc::NC_64BIT_OFFSET != 0 {
+                    "NetCDF-3 64-bit offset".into()
+                } else {
+                    "NetCDF-3 classic".into()
+                }
+            }
+            nc::NC_FORMATX_NC_HDF5 => {
+                // Files written by netCDF-4 carry a hidden `_NCProperties`
+                // attribute; plain HDF5 files do not.
+                let name = c"_NCProperties";
+                let (mut xtype, mut len) = (0, 0usize);
+                // SAFETY: NUL-terminated name and valid out-pointers.
+                let has_props = unsafe {
+                    nc::nc_inq_att(
+                        self.ncid,
+                        nc::NC_GLOBAL,
+                        name.as_ptr(),
+                        &mut xtype,
+                        &mut len,
+                    )
+                } == nc::NC_NOERR;
+                if !has_props {
+                    "HDF5".into()
+                } else if mode & nc::NC_CLASSIC_MODEL != 0 {
+                    "NetCDF-4 classic model (HDF5)".into()
+                } else {
+                    "NetCDF-4 / HDF5".into()
+                }
+            }
+            nc::NC_FORMATX_NC_HDF4 => "HDF4".into(),
+            _ => "netCDF".into(),
+        }
+    }
+
+    fn read_group(&mut self, ncid: c_int, name: &str, path: &str) -> Result<Group> {
+        let mut group = Group {
+            name: name.to_string(),
+            path: path.to_string(),
+            ..Default::default()
+        };
+
+        // Dimensions defined in this group.
+        let mut ndims = 0;
+        // SAFETY: first call queries the count.
+        check(unsafe { nc::nc_inq_dimids(ncid, &mut ndims, std::ptr::null_mut(), 0) })?;
+        let mut dimids = vec![0; ndims as usize];
+        if ndims > 0 {
+            check(unsafe { nc::nc_inq_dimids(ncid, &mut ndims, dimids.as_mut_ptr(), 0) })?;
+        }
+        let unlimited = unlimited_dims(ncid);
+        for id in dimids {
+            let (dname, len) = dim_info(ncid, id)?;
+            group.dims.push(Dimension {
+                name: dname,
+                len,
+                unlimited: unlimited.contains(&id),
+            });
+        }
+
+        group.attrs = read_attrs(ncid, nc::NC_GLOBAL)?;
+
+        // Variables.
+        let mut nvars = 0;
+        check(unsafe { nc::nc_inq_varids(ncid, &mut nvars, std::ptr::null_mut()) })?;
+        let mut varids = vec![0; nvars as usize];
+        if nvars > 0 {
+            check(unsafe { nc::nc_inq_varids(ncid, &mut nvars, varids.as_mut_ptr()) })?;
+        }
+        for varid in varids {
+            match self.read_variable(ncid, varid, path) {
+                Ok(v) => group.variables.push(v),
+                Err(e) => log::warn!("skipping variable {varid} in {path}: {e}"),
+            }
+        }
+
+        // Sub-groups (netCDF-4 only; classic files report none).
+        let mut ngrps = 0;
+        if unsafe { nc::nc_inq_grps(ncid, &mut ngrps, std::ptr::null_mut()) } == nc::NC_NOERR
+            && ngrps > 0
+        {
+            let mut ids = vec![0; ngrps as usize];
+            check(unsafe { nc::nc_inq_grps(ncid, &mut ngrps, ids.as_mut_ptr()) })?;
+            for gid in ids {
+                let mut buf = name_buf();
+                check(unsafe { nc::nc_inq_grpname(gid, buf.as_mut_ptr().cast()) })?;
+                let gname = buf_to_string(&buf);
+                let gpath = join_path(path, &gname);
+                group.groups.push(self.read_group(gid, &gname, &gpath)?);
+            }
+        }
+        Ok(group)
+    }
+
+    fn read_variable(&mut self, ncid: c_int, varid: c_int, group_path: &str) -> Result<Variable> {
+        let mut buf = name_buf();
+        let (mut xtype, mut ndims, mut natts) = (0, 0, 0);
+        // SAFETY: query ndims first, then the dimids.
+        check(unsafe {
+            nc::nc_inq_var(
+                ncid,
+                varid,
+                buf.as_mut_ptr().cast(),
+                &mut xtype,
+                &mut ndims,
+                std::ptr::null_mut(),
+                &mut natts,
+            )
+        })?;
+        let name = buf_to_string(&buf);
+        let mut dimids = vec![0; ndims as usize];
+        if ndims > 0 {
+            check(unsafe {
+                nc::nc_inq_var(
+                    ncid,
+                    varid,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    dimids.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            })?;
+        }
+        let unlimited = unlimited_dims_all(ncid);
+        let mut dims = Vec::with_capacity(dimids.len());
+        for id in &dimids {
+            let (dname, len) = dim_info(ncid, *id)?;
+            dims.push(Dimension {
+                name: dname,
+                len,
+                unlimited: unlimited.contains(id),
+            });
+        }
+        let path = join_path(group_path, &name);
+        let dtype = map_type(xtype);
+        let storage = storage_info(ncid, varid, dims.len());
+        self.handles
+            .insert(path.clone(), VarHandle { ncid, varid, xtype });
+        self.shapes
+            .insert(path.clone(), dims.iter().map(|d| d.len).collect());
+        Ok(Variable {
+            name,
+            path,
+            dims,
+            dtype,
+            attrs: read_attrs(ncid, varid)?,
+            storage,
+        })
+    }
+
+    fn handle(&self, var: &str) -> Result<(VarHandle, &[usize])> {
+        match (self.handles.get(var), self.shapes.get(var)) {
+            (Some(h), Some(s)) => Ok((*h, s.as_slice())),
+            _ => Err(Error::NoSuchVariable(var.to_string())),
+        }
+    }
+
+    /// Read a hyperslab in blocks along the outermost selected dimension with
+    /// more than one element. `read_block` performs one netCDF call.
+    fn read_blocked<T: Copy + Default>(
+        &self,
+        var: &str,
+        slab: &Hyperslab,
+        cancel: &CancelToken,
+        read_block: impl Fn(VarHandle, &[usize], &[usize], &[isize], &mut [T]) -> c_int,
+    ) -> Result<NdArray<T>> {
+        let (h, shape) = self.handle(var)?;
+        let dtype = map_type(h.xtype);
+        if !dtype.is_numeric() {
+            return Err(Error::NotNumeric(var.to_string()));
+        }
+        slab.validate(shape)?;
+        let out_shape = slab.shape();
+        let total = slab
+            .num_elements()
+            .ok_or_else(|| Error::TooLarge(format!("{var}: selection overflows")))?;
+        let mut out = vec![T::default(); total];
+        if total == 0 {
+            return Ok(NdArray::new(out_shape, out));
+        }
+        if slab.0.is_empty() {
+            // Scalar variable.
+            let _g = nc_lock!();
+            check_read(read_block(h, &[], &[], &[], &mut out))?;
+            return Ok(NdArray::new(out_shape, out));
+        }
+
+        // Split along the first dimension with count > 1.
+        let split = slab.0.iter().position(|d| d.count > 1).unwrap_or(0);
+        let inner: usize = slab.0[split + 1..].iter().map(|d| d.count).product();
+        let outer_before: usize = slab.0[..split].iter().map(|d| d.count).product();
+        debug_assert_eq!(outer_before, 1);
+        let rows_per_block = (BLOCK_ELEMS / inner.max(1)).max(1);
+        let split_dim: DimSlice = slab.0[split];
+
+        let stride: Vec<isize> = slab.0.iter().map(|d| d.stride as isize).collect();
+        let mut row = 0;
+        while row < split_dim.count {
+            cancel.check()?;
+            let n = rows_per_block.min(split_dim.count - row);
+            let mut start: Vec<usize> = slab.0.iter().map(|d| d.start).collect();
+            let mut count: Vec<usize> = slab.0.iter().map(|d| d.count).collect();
+            start[split] = split_dim.source_index(row);
+            count[split] = n;
+            let dst = &mut out[row * inner..(row + n) * inner];
+            {
+                let _g = nc_lock!();
+                check_read(read_block(h, &start, &count, &stride, dst))?;
+            }
+            row += n;
+        }
+        Ok(NdArray::new(out_shape, out))
+    }
+}
+
+impl DataSource for NetcdfSource {
+    fn location(&self) -> &Location {
+        &self.location
+    }
+
+    fn metadata(&self) -> Arc<DatasetMeta> {
+        self.meta.clone()
+    }
+
+    fn read_f32(&self, var: &str, slab: &Hyperslab, cancel: &CancelToken) -> Result<NdArray<f32>> {
+        self.read_blocked(
+            var,
+            slab,
+            cancel,
+            |h, start, count, stride, dst: &mut [f32]| {
+                // SAFETY: dst holds product(count) elements; slices have ndims entries.
+                unsafe {
+                    nc::nc_get_vars_float(
+                        h.ncid,
+                        h.varid,
+                        start.as_ptr(),
+                        count.as_ptr(),
+                        stride.as_ptr(),
+                        dst.as_mut_ptr(),
+                    )
+                }
+            },
+        )
+    }
+
+    fn read_f64(&self, var: &str, slab: &Hyperslab, cancel: &CancelToken) -> Result<NdArray<f64>> {
+        self.read_blocked(
+            var,
+            slab,
+            cancel,
+            |h, start, count, stride, dst: &mut [f64]| {
+                // SAFETY: as above.
+                unsafe {
+                    nc::nc_get_vars_double(
+                        h.ncid,
+                        h.varid,
+                        start.as_ptr(),
+                        count.as_ptr(),
+                        stride.as_ptr(),
+                        dst.as_mut_ptr(),
+                    )
+                }
+            },
+        )
+    }
+
+    fn read_strings(&self, var: &str) -> Result<Vec<String>> {
+        let (h, shape) = self.handle(var)?;
+        let _g = nc_lock!();
+        let n: usize = shape.iter().product();
+        let start = vec![0usize; shape.len()];
+        let stride = vec![1isize; shape.len()];
+        match map_type(h.xtype) {
+            DType::Char => {
+                let mut buf = vec![0u8; n];
+                // SAFETY: buf holds every element.
+                check(unsafe {
+                    nc::nc_get_vars_text(
+                        h.ncid,
+                        h.varid,
+                        start.as_ptr(),
+                        shape.as_ptr(),
+                        stride.as_ptr(),
+                        buf.as_mut_ptr().cast(),
+                    )
+                })?;
+                let width = shape.last().copied().unwrap_or(1).max(1);
+                Ok(buf
+                    .chunks(width)
+                    .map(|c| buf_to_string(c).trim_end().to_string())
+                    .collect())
+            }
+            DType::String => {
+                let mut ptrs: Vec<*mut c_char> = vec![std::ptr::null_mut(); n];
+                // SAFETY: ptrs holds every element; freed with nc_free_string.
+                check(unsafe {
+                    nc::nc_get_vars_string(
+                        h.ncid,
+                        h.varid,
+                        start.as_ptr(),
+                        shape.as_ptr(),
+                        stride.as_ptr(),
+                        ptrs.as_mut_ptr(),
+                    )
+                })?;
+                let out = ptrs
+                    .iter()
+                    .map(|&p| {
+                        if p.is_null() {
+                            String::new()
+                        } else {
+                            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+                        }
+                    })
+                    .collect();
+                unsafe { nc::nc_free_string(n, ptrs.as_mut_ptr()) };
+                Ok(out)
+            }
+            _ => Err(Error::NotNumeric(var.to_string())),
+        }
+    }
+}
+
+fn path_to_cstring(path: &Path) -> Result<CString> {
+    // netCDF-C expects UTF-8 paths on every platform (it converts to wide
+    // strings on Windows itself).
+    let s = path.to_str().ok_or_else(|| Error::Open {
+        path: path.display().to_string(),
+        reason: "path is not valid UTF-8".into(),
+    })?;
+    CString::new(s).map_err(|_| Error::Open {
+        path: s.to_string(),
+        reason: "path contains a NUL byte".into(),
+    })
+}
+
+fn dim_info(ncid: c_int, dimid: c_int) -> Result<(String, usize)> {
+    let mut buf = name_buf();
+    let mut len = 0usize;
+    // SAFETY: buffer sized NC_MAX_NAME+1.
+    check(unsafe { nc::nc_inq_dim(ncid, dimid, buf.as_mut_ptr().cast(), &mut len) })?;
+    Ok((buf_to_string(&buf), len))
+}
+
+fn unlimited_dims(ncid: c_int) -> Vec<c_int> {
+    let mut n = 0;
+    // SAFETY: count query, then fill.
+    if unsafe { nc::nc_inq_unlimdims(ncid, &mut n, std::ptr::null_mut()) } != nc::NC_NOERR || n <= 0
+    {
+        return vec![];
+    }
+    let mut ids = vec![0; n as usize];
+    if unsafe { nc::nc_inq_unlimdims(ncid, &mut n, ids.as_mut_ptr()) } != nc::NC_NOERR {
+        return vec![];
+    }
+    ids
+}
+
+/// Unlimited dims visible from a group (its own and its parents').
+fn unlimited_dims_all(ncid: c_int) -> Vec<c_int> {
+    let mut out = unlimited_dims(ncid);
+    let mut cur = ncid;
+    loop {
+        let mut parent = 0;
+        // SAFETY: out-pointer valid; fails at the root.
+        if unsafe { nc::nc_inq_grp_parent(cur, &mut parent) } != nc::NC_NOERR {
+            break;
+        }
+        out.extend(unlimited_dims(parent));
+        cur = parent;
+    }
+    out
+}
+
+fn map_type(xtype: c_int) -> DType {
+    match xtype {
+        nc::NC_BYTE => DType::I8,
+        nc::NC_UBYTE => DType::U8,
+        nc::NC_SHORT => DType::I16,
+        nc::NC_USHORT => DType::U16,
+        nc::NC_INT => DType::I32,
+        nc::NC_UINT => DType::U32,
+        nc::NC_INT64 => DType::I64,
+        nc::NC_UINT64 => DType::U64,
+        nc::NC_FLOAT => DType::F32,
+        nc::NC_DOUBLE => DType::F64,
+        nc::NC_CHAR => DType::Char,
+        nc::NC_STRING => DType::String,
+        _ => DType::Other,
+    }
+}
+
+fn storage_info(ncid: c_int, varid: c_int, ndims: usize) -> Storage {
+    let mut storage = Storage::default();
+    if ndims > 0 {
+        let mut kind = 0;
+        let mut chunks = vec![0usize; ndims];
+        // SAFETY: chunks has ndims entries. Fails (harmlessly) on classic files.
+        let ok = unsafe { nc::nc_inq_var_chunking(ncid, varid, &mut kind, chunks.as_mut_ptr()) };
+        if ok == nc::NC_NOERR && kind == nc::NC_CHUNKED {
+            storage.chunks = Some(chunks);
+        }
+    }
+    let mut nfilters = 0usize;
+    // SAFETY: count query, then fill.
+    if unsafe { nc::nc_inq_var_filter_ids(ncid, varid, &mut nfilters, std::ptr::null_mut()) }
+        == nc::NC_NOERR
+        && nfilters > 0
+    {
+        let mut ids = vec![0u32; nfilters];
+        if unsafe { nc::nc_inq_var_filter_ids(ncid, varid, &mut nfilters, ids.as_mut_ptr()) }
+            == nc::NC_NOERR
+        {
+            for id in ids {
+                storage.filters.push(filter_name(ncid, varid, id));
+            }
+        }
+    }
+    // Shuffle is not reported as a filter id by every netCDF-C version.
+    let (mut shuffle, mut deflate, mut level) = (0, 0, 0);
+    if unsafe { nc::nc_inq_var_deflate(ncid, varid, &mut shuffle, &mut deflate, &mut level) }
+        == nc::NC_NOERR
+        && shuffle != 0
+        && !storage.filters.iter().any(|f| f == "shuffle")
+    {
+        storage.filters.insert(0, "shuffle".into());
+    }
+    storage
+}
+
+fn filter_name(ncid: c_int, varid: c_int, id: u32) -> String {
+    match id {
+        1 => {
+            let (mut s, mut d, mut level) = (0, 0, 0);
+            // SAFETY: out-pointers valid.
+            unsafe { nc::nc_inq_var_deflate(ncid, varid, &mut s, &mut d, &mut level) };
+            format!("deflate (zlib, level {level})")
+        }
+        2 => "shuffle".into(),
+        3 => "fletcher32 checksum".into(),
+        4 => "szip".into(),
+        5 => "nbit".into(),
+        6 => "scale-offset".into(),
+        307 => "bzip2".into(),
+        32001 => "blosc".into(),
+        32004 => "lz4".into(),
+        32008 => "bitshuffle".into(),
+        32013 => "zfp".into(),
+        32015 => "zstd".into(),
+        32017 => "sz".into(),
+        other => format!("HDF5 filter {other}"),
+    }
+}
+
+fn read_attrs(ncid: c_int, varid: c_int) -> Result<Vec<Attribute>> {
+    let mut natts = 0;
+    // SAFETY: valid ids and out-pointers.
+    if varid == nc::NC_GLOBAL {
+        check(unsafe { nc::nc_inq_natts(ncid, &mut natts) })?;
+    } else {
+        check(unsafe { nc::nc_inq_varnatts(ncid, varid, &mut natts) })?;
+    }
+    let mut out = Vec::with_capacity(natts as usize);
+    for i in 0..natts {
+        let mut buf = name_buf();
+        check(unsafe { nc::nc_inq_attname(ncid, varid, i, buf.as_mut_ptr().cast()) })?;
+        let name = buf_to_string(&buf);
+        match read_attr(ncid, varid, &buf) {
+            Ok(value) => out.push(Attribute { name, value }),
+            Err(e) => log::debug!("attribute {name}: {e}"),
+        }
+    }
+    Ok(out)
+}
+
+fn read_attr(ncid: c_int, varid: c_int, cname: &[u8]) -> Result<AttrValue> {
+    let name = cname.as_ptr().cast::<c_char>();
+    let (mut xtype, mut len) = (0, 0usize);
+    // SAFETY: name is NUL-terminated; buffers sized from len.
+    check(unsafe { nc::nc_inq_att(ncid, varid, name, &mut xtype, &mut len) })?;
+    Ok(match xtype {
+        nc::NC_CHAR => {
+            let mut buf = vec![0u8; len];
+            if len > 0 {
+                check(unsafe { nc::nc_get_att_text(ncid, varid, name, buf.as_mut_ptr().cast()) })?;
+            }
+            AttrValue::Str(buf_to_string(&buf))
+        }
+        nc::NC_STRING => {
+            let mut ptrs: Vec<*mut c_char> = vec![std::ptr::null_mut(); len];
+            check(unsafe { nc::nc_get_att_string(ncid, varid, name, ptrs.as_mut_ptr()) })?;
+            let strs: Vec<String> = ptrs
+                .iter()
+                .map(|&p| {
+                    if p.is_null() {
+                        String::new()
+                    } else {
+                        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+                    }
+                })
+                .collect();
+            unsafe { nc::nc_free_string(len, ptrs.as_mut_ptr()) };
+            if strs.len() == 1 {
+                AttrValue::Str(strs.into_iter().next().unwrap_or_default())
+            } else {
+                AttrValue::Strs(strs)
+            }
+        }
+        nc::NC_FLOAT | nc::NC_DOUBLE => {
+            let mut v = vec![0f64; len];
+            check(unsafe { nc::nc_get_att_double(ncid, varid, name, v.as_mut_ptr()) })?;
+            if xtype == nc::NC_FLOAT {
+                // Keep the f32's shortest decimal form (0.1f -> 0.1).
+                for x in &mut v {
+                    *x = (*x as f32).to_string().parse().unwrap_or(*x);
+                }
+            }
+            AttrValue::Floats(v)
+        }
+        nc::NC_UBYTE | nc::NC_USHORT | nc::NC_UINT | nc::NC_UINT64 => {
+            let mut v = vec![0u64; len];
+            check(unsafe { nc::nc_get_att_ulonglong(ncid, varid, name, v.as_mut_ptr()) })?;
+            AttrValue::UInts(v)
+        }
+        nc::NC_BYTE | nc::NC_SHORT | nc::NC_INT | nc::NC_INT64 => {
+            let mut v = vec![0i64; len];
+            check(unsafe { nc::nc_get_att_longlong(ncid, varid, name, v.as_mut_ptr()) })?;
+            AttrValue::Ints(v)
+        }
+        _ => AttrValue::Str("<user-defined type>".into()),
+    })
+}
+
+/// netCDF-C and HDF5 library versions, for the About dialog.
+pub fn library_version() -> String {
+    // SAFETY: returns a static string.
+    unsafe { CStr::from_ptr(nc::nc_inq_libvers()) }
+        .to_string_lossy()
+        .into_owned()
+}
