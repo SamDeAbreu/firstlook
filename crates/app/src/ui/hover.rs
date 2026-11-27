@@ -3,7 +3,7 @@
 
 use super::axes::format_coord;
 use crate::HoverReadout;
-use crate::state::Plot;
+use crate::panes::MapPane as Plot;
 use crate::theme;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, Ui, pos2, vec2};
 use firstlook_core::coords::format_data_value;

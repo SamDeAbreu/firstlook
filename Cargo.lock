@@ -1006,6 +1006,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui_tiles"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c08803282261f981e84f422b9f716450caee4c2a0301278e27aab721dff99218"
+dependencies = [
+ "ahash",
+ "egui",
+ "itertools",
+ "log",
+ "serde",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1228,12 +1241,30 @@ dependencies = [
  "eframe",
  "egui",
  "egui-wgpu",
+ "egui_tiles",
  "firstlook-core",
  "firstlook-render",
  "log",
  "rfd",
  "serde",
  "web-time",
+]
+
+[[package]]
+name = "firstlook-bench"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "egui",
+ "egui-wgpu",
+ "firstlook-core",
+ "firstlook-render",
+ "libc",
+ "netcdf-sys",
+ "pollster 0.4.0",
+ "serde",
+ "serde_json",
+ "wgpu",
 ]
 
 [[package]]

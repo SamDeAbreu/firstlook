@@ -1,6 +1,7 @@
 //! Colorbar overlay on the canvas, colormap swatches and the picker.
 
-use crate::state::{ColorSettings, LimitsMode, Plot};
+use crate::panes::MapPane as Plot;
+use crate::state::{ColorSettings, LimitsMode};
 use crate::theme;
 use egui::{Align2, Color32, FontId, Mesh, Painter, Rect, RichText, Stroke, Ui, pos2, vec2};
 use firstlook_core::coords::format_data_value;
@@ -123,6 +124,7 @@ fn colorbar_ticks(norm: &Norm, n: usize) -> Vec<f64> {
 pub fn overlay(
     ui: &mut Ui,
     canvas: Rect,
+    data_bottom: f32,
     plot: &mut Plot,
     registry: &ColormapRegistry,
     picker_open: &mut bool,
@@ -130,10 +132,15 @@ pub fn overlay(
     let dark = ui.visuals().dark_mode;
     let w = (canvas.width() - 140.0).clamp(220.0, 460.0);
     let h = 66.0;
-    let card = Rect::from_center_size(
-        pos2(canvas.center().x, canvas.bottom() - 10.0 - h / 2.0),
-        vec2(w, h),
-    );
+    // Below the axis labels when the map leaves room (letterboxed), else
+    // over the bottom of the data, as in Octant.
+    let below = data_bottom + 50.0;
+    let cy = if canvas.bottom() - below >= h + 6.0 {
+        below + h / 2.0
+    } else {
+        canvas.bottom() - 10.0 - h / 2.0
+    };
+    let card = Rect::from_center_size(pos2(canvas.center().x, cy), vec2(w, h));
     let painter = ui.painter_at(canvas);
     painter.rect(
         card,

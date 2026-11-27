@@ -13,6 +13,9 @@ use std::path::PathBuf;
 struct Cli {
     /// Files to open (local paths; ssh://host/path arrives in milestone 3).
     paths: Vec<PathBuf>,
+    /// Memory for decoded data, in MiB (default: last setting, else 1024).
+    #[arg(long)]
+    cache_mb: Option<usize>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -42,7 +45,7 @@ fn main() {
             }
         }
         Some(Command::Info { path }) => info(&path),
-        None => run_gui(cli.paths),
+        None => run_gui(cli.paths, cli.cache_mb),
     }
 }
 
@@ -100,11 +103,15 @@ fn info(path: &std::path::Path) {
     }
 }
 
-fn run_gui(paths: Vec<PathBuf>) {
+fn run_gui(paths: Vec<PathBuf>, cache_mb: Option<usize>) {
     let result = eframe::run_native(
         "FirstLook",
         firstlook_app::native_options(),
-        Box::new(move |cc| Ok(Box::new(firstlook_app::FirstLookApp::new(cc, paths)))),
+        Box::new(move |cc| {
+            Ok(Box::new(firstlook_app::FirstLookApp::with_cache(
+                cc, paths, cache_mb,
+            )))
+        }),
     );
     if let Err(e) = result {
         eprintln!("FirstLook could not start: {e}");

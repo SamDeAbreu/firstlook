@@ -4,18 +4,30 @@
 
 pub mod icons;
 pub mod jobs;
+pub mod panes;
 pub mod state;
 pub mod theme;
+pub mod tilestore;
 mod ui;
 
+use egui_tiles::LinearDir;
+use firstlook_core::cf::{AxisKind, CfTime, VarCf};
 use firstlook_core::coords::{Coord, read_coord};
+use firstlook_core::tiles::{Tile, TileKey, get_tile};
 use firstlook_core::{CancelToken, DatasetMeta, SharedSource, Variable};
 use firstlook_render::{ColormapRegistry, HeatmapRenderer};
 use jobs::Jobs;
+use panes::{
+    AreaMarker, MapPane, Marker, Pane, PaneEntry, PaneId, Series, SeriesKey, SeriesKind,
+    SeriesState,
+};
 use serde::{Deserialize, Serialize};
-use state::{DatasetId, LimitsMode, Loaded, OpenDataset, Pending, Plot, SliceData, SliceKey};
+use state::{DatasetId, OpenDataset};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use tilestore::{TileRequest, TileStore};
 use web_time::Instant;
 
 pub use firstlook_core::VERSION;
@@ -28,6 +40,8 @@ pub struct Settings {
     pub dark: bool,
     pub show_hover_card: bool,
     pub show_grid: bool,
+    /// Block cache budget in MiB.
+    pub cache_mb: usize,
 }
 
 impl Default for Settings {
@@ -37,6 +51,7 @@ impl Default for Settings {
             dark: true,
             show_hover_card: true,
             show_grid: true,
+            cache_mb: 1024,
         }
     }
 }
@@ -51,14 +66,64 @@ pub enum Msg {
         result: Result<(SharedSource, f64), String>,
     },
     Coords {
-        dataset: DatasetId,
+        pane: PaneId,
         var: String,
         coords: Vec<Coord>,
     },
-    Slice {
-        key: SliceKey,
-        result: Result<(SliceData, f64), String>,
+    Tile {
+        key: TileKey,
+        result: Result<(Tile, f64), String>,
     },
+    Series {
+        pane: PaneId,
+        series: u64,
+        key: SeriesKey,
+        result: Result<(Vec<f32>, Vec<Coord>, f64), String>,
+    },
+}
+
+/// Things panes and panels ask the app to do (applied after drawing).
+pub enum Action {
+    Focus(PaneId),
+    Pick {
+        pane: PaneId,
+        ix: usize,
+        iy: usize,
+    },
+    Area {
+        pane: PaneId,
+        x: (usize, usize),
+        y: (usize, usize),
+    },
+    /// A click on a line pane's x axis: move linked panes there.
+    JumpTo {
+        pane: PaneId,
+        x: f64,
+        time: Option<CfTime>,
+    },
+    SetIndex {
+        pane: PaneId,
+        dim: usize,
+        index: usize,
+    },
+    Split {
+        pane: PaneId,
+        dir: LinearDir,
+    },
+    Close(PaneId),
+    ToggleLink(PaneId),
+    RemoveSeries {
+        pane: PaneId,
+        series: u64,
+    },
+}
+
+/// Where a variable chosen in the data tree goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Focused,
+    NewPane(LinearDir),
+    AddSeries,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,49 +149,65 @@ pub struct HoverReadout {
 pub struct FirstLookApp {
     pub(crate) datasets: Vec<OpenDataset>,
     next_id: u64,
-    pub(crate) plot: Option<Plot>,
+    pub(crate) tree: egui_tiles::Tree<PaneId>,
+    pub(crate) panes: HashMap<PaneId, PaneEntry>,
+    next_pane: PaneId,
+    next_series: u64,
+    pub(crate) focused: Option<PaneId>,
+    pub(crate) store: TileStore,
     /// Tree selection for the details pane: (dataset, variable path or "").
     pub(crate) selected: Option<(DatasetId, String)>,
     jobs: Jobs<Msg>,
+    tile_jobs: Jobs<Msg>,
     dialog_rx: std::sync::mpsc::Receiver<Vec<PathBuf>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     dialog_tx: std::sync::mpsc::Sender<Vec<PathBuf>>,
     pub(crate) settings: Settings,
     pub(crate) colormaps: ColormapRegistry,
-    pub(crate) max_texture: u32,
     pub(crate) notices: Vec<Notice>,
     pub(crate) search: String,
     pub(crate) path_input: String,
     pub(crate) show_about: bool,
-    pub(crate) show_cmap_picker: bool,
+    pub(crate) picker: Option<PaneId>,
     pub(crate) hover: Option<HoverReadout>,
     pub(crate) opening: Vec<PathBuf>,
     pub(crate) frame_ms: f32,
-    last_frame: Instant,
-    grid_version: u64,
     pub(crate) has_gpu: bool,
+    pub(crate) actions: Vec<Action>,
+    pub(crate) requests: Vec<TileRequest>,
     window_title: String,
 }
 
 impl FirstLookApp {
     /// Create the app; `paths` are opened at startup (command line).
     pub fn new(cc: &eframe::CreationContext<'_>, paths: Vec<PathBuf>) -> Self {
+        Self::with_cache(cc, paths, None)
+    }
+
+    /// Like [`Self::new`], with an optional block-cache size override (MiB).
+    pub fn with_cache(
+        cc: &eframe::CreationContext<'_>,
+        paths: Vec<PathBuf>,
+        cache_mb: Option<usize>,
+    ) -> Self {
         theme::install(&cc.egui_ctx);
-        let settings: Settings = cc
+        let mut settings: Settings = cc
             .storage
             .and_then(|s| eframe::get_value(s, SETTINGS_KEY))
             .unwrap_or_default();
+        if let Some(mb) = cache_mb {
+            settings.cache_mb = mb;
+        }
+        settings.cache_mb = settings.cache_mb.clamp(64, 1 << 20);
         cc.egui_ctx.set_theme(if settings.dark {
             egui::Theme::Dark
         } else {
             egui::Theme::Light
         });
-
         let colormaps = ColormapRegistry::builtin();
-        let (mut max_texture, mut has_gpu) = (4096, false);
+        let mut has_gpu = false;
         if let Some(rs) = cc.wgpu_render_state.as_ref() {
             HeatmapRenderer::install(rs, &colormaps);
-            max_texture = rs.device.limits().max_texture_dimension_2d;
             has_gpu = true;
             let info = rs.adapter.get_info();
             log::info!(
@@ -137,30 +218,44 @@ impl FirstLookApp {
             );
         }
         let (dialog_tx, dialog_rx) = std::sync::mpsc::channel();
+        let store = TileStore::new(settings.cache_mb << 20);
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 6);
         let mut app = FirstLookApp {
             datasets: Vec::new(),
             next_id: 1,
-            plot: None,
+            tree: egui_tiles::Tree::empty(egui::Id::unique("firstlook_panes")),
+            panes: HashMap::new(),
+            next_pane: 1,
+            next_series: 1,
+            focused: None,
+            store,
             selected: None,
             jobs: Jobs::new(cc.egui_ctx.clone(), 3),
+            tile_jobs: Jobs::new(cc.egui_ctx.clone(), workers),
             dialog_rx,
             dialog_tx,
             settings,
             colormaps,
-            max_texture,
             notices: Vec::new(),
             search: String::new(),
             path_input: String::new(),
             show_about: false,
-            show_cmap_picker: false,
+            picker: None,
             hover: None,
             opening: Vec::new(),
             frame_ms: 0.0,
-            last_frame: Instant::now(),
-            grid_version: 0,
             has_gpu,
+            actions: Vec::new(),
+            requests: Vec::new(),
             window_title: String::new(),
         };
+        app.store.max_in_flight = workers;
+        let first = app.add_pane(Pane::Empty);
+        app.tree.root = Some(app.tree.tiles.insert_pane(first));
+        app.focused = Some(first);
         for p in paths {
             app.open_path(p);
         }
@@ -180,6 +275,20 @@ impl FirstLookApp {
         });
     }
 
+    fn add_pane(&mut self, pane: Pane) -> PaneId {
+        let id = self.next_pane;
+        self.next_pane += 1;
+        self.panes.insert(id, PaneEntry { pane, linked: true });
+        id
+    }
+
+    pub(crate) fn focused_pane(&self) -> Option<&PaneEntry> {
+        self.focused.and_then(|f| self.panes.get(&f))
+    }
+
+    // ------------------------------------------------------------------
+    // Files
+
     /// Open a local file in the background.
     pub fn open_path(&mut self, path: PathBuf) {
         if self.opening.contains(&path) {
@@ -189,7 +298,6 @@ impl FirstLookApp {
             firstlook_core::Location::Local(p) => p == &path,
             _ => false,
         }) {
-            // Already open: just select it.
             self.selected = Some((ds.id, String::new()));
             return;
         }
@@ -251,22 +359,34 @@ impl FirstLookApp {
     }
 
     pub(crate) fn close_dataset(&mut self, id: DatasetId) {
+        if let Some(ds) = self.dataset(id) {
+            let uid = ds.source.uid();
+            self.store.drop_source(uid);
+        }
         self.datasets.retain(|d| d.id != id);
-        if self.plot.as_ref().is_some_and(|p| p.dataset == id) {
-            if let Some(p) = &self.plot
-                && let Some(pending) = &p.pending
-            {
-                pending.cancel.cancel();
+        for e in self.panes.values_mut() {
+            match &mut e.pane {
+                Pane::Map(m) if m.dataset == id => e.pane = Pane::Empty,
+                Pane::Line(l) => {
+                    for s in &l.series {
+                        if s.dataset == id
+                            && let Some(SeriesState::Loading { cancel, .. }) = &s.state
+                        {
+                            cancel.cancel();
+                        }
+                    }
+                    l.series.retain(|s| s.dataset != id);
+                }
+                _ => {}
             }
-            self.plot = None;
         }
         if self.selected.as_ref().is_some_and(|(d, _)| *d == id) {
             self.selected = None;
         }
     }
 
-    /// Pick the variable to show first: the largest-dimensional numeric
-    /// data variable that is not a coordinate.
+    /// The variable to show first: the largest-dimensional numeric data
+    /// variable that is not a coordinate.
     fn default_variable(meta: &DatasetMeta) -> Option<&Variable> {
         let coords: Vec<String> = meta
             .all_variables()
@@ -284,15 +404,18 @@ impl FirstLookApp {
             })
     }
 
-    /// Select a variable and plot it with sensible defaults.
-    pub(crate) fn plot_variable(&mut self, dataset: DatasetId, var_path: &str) {
+    // ------------------------------------------------------------------
+    // Plotting
+
+    /// Show a variable: in the focused pane, a new pane, or as a series.
+    pub(crate) fn plot_variable(&mut self, dataset: DatasetId, var_path: &str, target: Target) {
         self.selected = Some((dataset, var_path.to_string()));
         let Some(ds) = self.dataset(dataset) else {
             return;
         };
         let meta = ds.meta.clone();
-        let source = ds.source.clone();
-        let Some(var) = meta.variable(var_path) else {
+        let uid = ds.source.uid();
+        let Some(var) = meta.variable(var_path).cloned() else {
             return;
         };
         if !var.dtype.is_numeric() {
@@ -316,50 +439,345 @@ impl FirstLookApp {
             );
             return;
         }
-        if let Some(p) = &self.plot
-            && let Some(pending) = &p.pending
-        {
-            pending.cancel.cancel();
+        let two_d = var.dims.iter().filter(|d| d.len > 1).count() >= 2;
+        let pane = if target == Target::AddSeries || !two_d {
+            None
+        } else {
+            let mut m = MapPane::new(dataset, uid, &meta, &var);
+            // Keep color choices when switching between related variables.
+            if let Some(Pane::Map(old)) = self.focused_pane().map(|e| &e.pane)
+                && old.var.units() == var.units()
+                && old.var.attr_str("standard_name") == var.attr_str("standard_name")
+            {
+                m.color = old.color.clone();
+            }
+            Some(Pane::Map(Box::new(m)))
+        };
+        match (pane, target) {
+            (Some(p), Target::Focused) => {
+                let id = self.replace_focused(p);
+                self.load_map_coords(id);
+            }
+            (Some(p), Target::NewPane(dir)) => {
+                let id = self.add_pane(p);
+                self.split_beside_focused(id, dir);
+                self.focused = Some(id);
+                self.load_map_coords(id);
+            }
+            (_, t) => {
+                // 1-D (or forced) → a profile series in a line pane.
+                let line = match t {
+                    Target::AddSeries => self.line_pane_for(self.focused),
+                    Target::NewPane(dir) => {
+                        let id = self.add_pane(Pane::Line(Box::default()));
+                        self.split_beside_focused(id, dir);
+                        id
+                    }
+                    Target::Focused => match self.focused_pane().map(|e| &e.pane) {
+                        Some(Pane::Line(_)) => self.focused.unwrap_or(0),
+                        _ => self.replace_focused(Pane::Line(Box::default())),
+                    },
+                };
+                let cf = VarCf::analyze(&meta, &var);
+                let along = cf.suggest_line_dim().unwrap_or(0);
+                let fixed = vec![0; var.ndim()];
+                self.add_series(
+                    line,
+                    dataset,
+                    &var,
+                    cf,
+                    along,
+                    fixed,
+                    SeriesKind::Profile,
+                    var.name.clone(),
+                );
+                self.focused = Some(line);
+            }
         }
-        self.grid_version += 1;
-        let mut plot = Plot::new(dataset, &meta, var, self.grid_version);
-        // Keep the user's color choices when switching between variables
-        // with the same units (e.g. stepping through ensemble members).
-        if let Some(old) = &self.plot
-            && old.var.units() == var.units()
-            && old.var.attr_str("standard_name") == var.attr_str("standard_name")
-        {
-            plot.color = old.color.clone();
-        }
-        self.plot = Some(plot);
+    }
 
-        // Coordinates load in the background; the plot uses indices until then.
-        let cf_dims = self
-            .plot
-            .as_ref()
-            .map(|p| p.cf.dims.clone())
-            .unwrap_or_default();
-        let var_path = var_path.to_string();
+    /// Turn a map pane into a line pane showing the same variable as a profile.
+    pub(crate) fn close_map_into_line(&mut self, pane: PaneId, dataset: DatasetId, var_path: &str) {
+        let Some(ds) = self.dataset(dataset) else {
+            return;
+        };
+        let meta = ds.meta.clone();
+        let Some(var) = meta.variable(var_path).cloned() else {
+            return;
+        };
+        self.focused = Some(pane);
+        let id = self.replace_focused(Pane::Line(Box::default()));
+        let cf = VarCf::analyze(&meta, &var);
+        let along = cf.suggest_line_dim().unwrap_or(0);
+        self.add_series(
+            id,
+            dataset,
+            &var,
+            cf,
+            along,
+            vec![0; var.ndim()],
+            SeriesKind::Profile,
+            var.name.clone(),
+        );
+    }
+
+    /// Place a new pane next to the focused one (or as the root if none).
+    fn split_beside_focused(&mut self, id: PaneId, dir: LinearDir) {
+        let anchor = self
+            .focused
+            .filter(|a| *a != id && self.tree.tiles.find_pane(a).is_some());
+        ui::layout::split(&mut self.tree, anchor.unwrap_or(id), id, dir, 0.5);
+    }
+
+    /// Replace the focused pane's content, keeping its place and link state.
+    fn replace_focused(&mut self, pane: Pane) -> PaneId {
+        let id = match self.focused.filter(|f| self.panes.contains_key(f)) {
+            Some(f) => f,
+            None => {
+                let id = self.add_pane(Pane::Empty);
+                if self.tree.root.is_none() {
+                    self.tree.root = Some(self.tree.tiles.insert_pane(id));
+                } else if let Some(any) = self.panes.keys().find(|k| **k != id).copied() {
+                    ui::layout::split(&mut self.tree, any, id, LinearDir::Horizontal, 0.5);
+                }
+                id
+            }
+        };
+        if let Some(e) = self.panes.get_mut(&id) {
+            cancel_pane(&e.pane);
+            e.pane = pane;
+        }
+        self.focused = Some(id);
+        id
+    }
+
+    /// The line pane picks and series go to: the given pane if it is one,
+    /// else the most recent line pane, else a new one to the right.
+    fn line_pane_for(&mut self, near: Option<PaneId>) -> PaneId {
+        if let Some(n) = near
+            && matches!(self.panes.get(&n).map(|e| &e.pane), Some(Pane::Line(_)))
+        {
+            return n;
+        }
+        if let Some(id) = self
+            .panes
+            .iter()
+            .filter(|(_, e)| matches!(e.pane, Pane::Line(_)))
+            .map(|(id, _)| *id)
+            .max()
+        {
+            return id;
+        }
+        let id = self.add_pane(Pane::Line(Box::default()));
+        let anchor = near
+            .or(self.focused)
+            .filter(|a| *a != id && self.tree.tiles.find_pane(a).is_some());
+        match anchor {
+            Some(a) => ui::layout::split(&mut self.tree, a, id, LinearDir::Horizontal, 0.62),
+            None => ui::layout::split(&mut self.tree, id, id, LinearDir::Horizontal, 0.62),
+        }
+        id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_series(
+        &mut self,
+        pane: PaneId,
+        dataset: DatasetId,
+        var: &Variable,
+        cf: VarCf,
+        along: usize,
+        fixed: Vec<usize>,
+        kind: SeriesKind,
+        label: String,
+    ) -> Option<u64> {
+        let id = self.next_series;
+        self.next_series += 1;
+        let Some(Pane::Line(l)) = self.panes.get_mut(&pane).map(|e| &mut e.pane) else {
+            return None;
+        };
+        let color = l.next_color();
+        let coords = cf.dims.iter().cloned().map(Coord::index_only).collect();
+        l.series.push(Series {
+            id,
+            label,
+            dataset,
+            var: var.clone(),
+            cf,
+            along,
+            fixed,
+            kind,
+            color,
+            visible: true,
+            coords,
+            state: None,
+            xs: Arc::from(Vec::<f64>::new()),
+        });
+        Some(id)
+    }
+
+    fn load_map_coords(&mut self, pane: PaneId) {
+        let Some(Pane::Map(m)) = self.panes.get(&pane).map(|e| &e.pane) else {
+            return;
+        };
+        let Some(ds) = self.dataset(m.dataset) else {
+            return;
+        };
+        let (source, meta) = (ds.source.clone(), ds.meta.clone());
+        let dims = m.cf.dims.clone();
+        let var = m.var.path.clone();
         self.jobs.spawn(move || {
-            let coords = cf_dims
+            let coords = dims
                 .iter()
                 .map(|d| {
-                    read_coord(source.as_ref(), &meta, d).unwrap_or_else(|e| {
-                        log::warn!("coordinate {}: {e}", d.dim);
-                        Coord::index_only(d.clone())
-                    })
+                    read_coord(source.as_ref(), &meta, d)
+                        .unwrap_or_else(|_| Coord::index_only(d.clone()))
                 })
                 .collect();
-            Some(Msg::Coords {
-                dataset,
-                var: var_path,
-                coords,
-            })
+            Some(Msg::Coords { pane, var, coords })
         });
     }
 
+    /// Start reads for series whose key changed.
+    fn request_series(&mut self) {
+        let mut starts = Vec::new();
+        for (pid, e) in &mut self.panes {
+            let Pane::Line(l) = &mut e.pane else { continue };
+            for s in &mut l.series {
+                let key = s.key();
+                if s.state.as_ref().is_some_and(|st| *st.key() == key) {
+                    continue;
+                }
+                if let Some(SeriesState::Loading { cancel, .. }) = &s.state {
+                    cancel.cancel();
+                }
+                let cancel = CancelToken::new();
+                let progress = Arc::new(AtomicU32::new(0f32.to_bits()));
+                s.state = Some(SeriesState::Loading {
+                    key: key.clone(),
+                    cancel: cancel.clone(),
+                    progress: progress.clone(),
+                });
+                starts.push((
+                    *pid,
+                    s.id,
+                    key,
+                    s.var.clone(),
+                    s.cf.clone(),
+                    cancel,
+                    progress,
+                ));
+            }
+        }
+        for (pane, series, key, var, cf, cancel, progress) in starts {
+            let Some(ds) = self.dataset(key.dataset) else {
+                continue;
+            };
+            let (source, meta) = (ds.source.clone(), ds.meta.clone());
+            self.jobs.spawn(move || {
+                let t0 = Instant::now();
+                let report = |f: f32| progress.store(f.to_bits(), Ordering::Relaxed);
+                let values = match &key.kind {
+                    SeriesKind::Profile | SeriesKind::Point => {
+                        firstlook_core::series::point_series(
+                            source.as_ref(),
+                            &var,
+                            key.along,
+                            &key.fixed,
+                            &cancel,
+                            &report,
+                        )
+                    }
+                    SeriesKind::Area {
+                        x_dim,
+                        x,
+                        y_dim,
+                        y,
+                        weights,
+                    } => firstlook_core::series::area_mean_series(
+                        source.as_ref(),
+                        &var,
+                        key.along,
+                        (*x_dim, x.0, x.1),
+                        (*y_dim, y.0, y.1),
+                        &key.fixed,
+                        weights.as_deref(),
+                        &cancel,
+                        &report,
+                    ),
+                };
+                match values {
+                    Err(e) if e.is_cancelled() => None,
+                    Err(e) => Some(Msg::Series {
+                        pane,
+                        series,
+                        key,
+                        result: Err(e.to_string()),
+                    }),
+                    Ok(v) => {
+                        let coords = cf
+                            .dims
+                            .iter()
+                            .map(|d| {
+                                read_coord(source.as_ref(), &meta, d)
+                                    .unwrap_or_else(|_| Coord::index_only(d.clone()))
+                            })
+                            .collect();
+                        Some(Msg::Series {
+                            pane,
+                            series,
+                            key,
+                            result: Ok((v, coords, t0.elapsed().as_secs_f64() * 1000.0)),
+                        })
+                    }
+                }
+            });
+        }
+    }
+
+    /// Start the most urgent tile reads the panes asked for this frame.
+    fn pump_tiles(&mut self) {
+        let mut reqs = std::mem::take(&mut self.requests);
+        reqs.sort_by_key(|r| r.priority);
+        let mut slots = self.store.free_slots();
+        for r in reqs {
+            if slots == 0 {
+                break;
+            }
+            if self.store.pending.contains_key(&r.key) {
+                continue;
+            }
+            let Some(ds) = self.dataset(r.dataset) else {
+                continue;
+            };
+            let source = ds.source.clone();
+            let meta = ds.meta.clone();
+            let Some(var) = meta.variable(&r.key.plane.var).cloned() else {
+                continue;
+            };
+            let cancel = self.store.start(r.key.clone());
+            let blocks = self.store.blocks.clone();
+            let key = r.key;
+            slots -= 1;
+            self.tile_jobs.spawn(move || {
+                let t0 = Instant::now();
+                match get_tile(source.as_ref(), &blocks, &var, &key, &cancel) {
+                    Err(e) if e.is_cancelled() => None,
+                    result => Some(Msg::Tile {
+                        key,
+                        result: result
+                            .map(|t| (t, t0.elapsed().as_secs_f64() * 1000.0))
+                            .map_err(|e| e.to_string()),
+                    }),
+                }
+            });
+        }
+    }
+
     fn handle_messages(&mut self) {
-        for msg in self.jobs.poll() {
+        let mut msgs = self.jobs.poll();
+        msgs.extend(self.tile_jobs.poll());
+        for msg in msgs {
             match msg {
                 Msg::Opened { path, result } => {
                     self.opening.retain(|p| p != &path);
@@ -382,9 +800,13 @@ impl FirstLookApp {
                                 open_ms,
                             });
                             self.remember_recent(&path.to_string_lossy());
+                            let focused_empty = matches!(
+                                self.focused_pane().map(|e| &e.pane),
+                                Some(Pane::Empty) | None
+                            );
                             match first {
-                                Some(v) if self.plot.is_none() || self.datasets.len() == 1 => {
-                                    self.plot_variable(id, &v);
+                                Some(v) if focused_empty => {
+                                    self.plot_variable(id, &v, Target::Focused)
                                 }
                                 _ => self.selected = Some((id, String::new())),
                             }
@@ -392,43 +814,53 @@ impl FirstLookApp {
                         Err(e) => self.notify(NoticeKind::Error, e),
                     }
                 }
-                Msg::Coords {
-                    dataset,
-                    var,
-                    coords,
-                } => {
-                    if let Some(p) = &mut self.plot
-                        && p.dataset == dataset
-                        && p.var.path == var
+                Msg::Coords { pane, var, coords } => {
+                    if let Some(Pane::Map(m)) = self.panes.get_mut(&pane).map(|e| &mut e.pane)
+                        && m.var.path == var
                     {
-                        p.coords = coords;
-                        p.coords_loaded = true;
-                        // Aspect and orientation depend on coordinates.
-                        p.needs_fit = true;
+                        m.coords = coords;
+                        m.coords_loaded = true;
+                        m.needs_fit = true;
                     }
                 }
-                Msg::Slice { key, result } => {
-                    let max_side = self.max_texture.min(8192) as usize;
-                    let mut failure = None;
-                    let Some(p) = &mut self.plot else { continue };
-                    if p.pending.as_ref().is_some_and(|pd| pd.key == key) {
-                        p.pending = None;
-                    }
-                    if p.slice_key(max_side) != key {
-                        continue; // stale
-                    }
-                    match result {
-                        Ok((mut data, read_ms)) => {
-                            self.grid_version += 1;
-                            if let SliceData::D2(s) = &mut data {
-                                s.grid.version = self.grid_version;
+                Msg::Tile { key, result } => match result {
+                    Ok((tile, ms)) => self.store.insert(tile, ms),
+                    Err(e) => {
+                        self.store.failed(&key);
+                        for en in self.panes.values_mut() {
+                            if let Pane::Map(m) = &mut en.pane
+                                && m.plane() == key.plane
+                            {
+                                m.error = Some(e.clone());
                             }
-                            p.error = None;
-                            p.loaded = Some(Loaded { key, data, read_ms });
                         }
-                        Err(e) => {
-                            p.error = Some(e.clone());
-                            failure = Some(format!("Reading {}: {e}", p.var.name));
+                    }
+                },
+                Msg::Series {
+                    pane,
+                    series,
+                    key,
+                    result,
+                } => {
+                    let mut failure = None;
+                    if let Some(Pane::Line(l)) = self.panes.get_mut(&pane).map(|e| &mut e.pane)
+                        && let Some(s) = l.series.iter_mut().find(|s| s.id == series)
+                        && s.key() == key
+                    {
+                        match result {
+                            Ok((values, coords, ms)) => {
+                                s.coords = coords;
+                                s.state = Some(SeriesState::Ready {
+                                    key,
+                                    values: values.into(),
+                                    ms,
+                                });
+                                s.xs = ui::line_view::series_xs(s).into();
+                            }
+                            Err(e) => {
+                                failure = Some(format!("{}: {e}", s.label));
+                                s.state = Some(SeriesState::Failed { key, error: e });
+                            }
                         }
                     }
                     if let Some(f) = failure {
@@ -444,82 +876,298 @@ impl FirstLookApp {
         }
     }
 
-    /// Start a read if the plot shows something not yet loaded or loading.
-    fn request_slice(&mut self) {
-        let max_side = self.max_texture.min(8192) as usize;
-        let Some(p) = &mut self.plot else { return };
-        let key = p.slice_key(max_side);
-        if p.loaded.as_ref().is_some_and(|l| l.key == key)
-            || p.pending.as_ref().is_some_and(|pd| pd.key == key)
-        {
-            return;
-        }
-        if let Some(old) = p.pending.take() {
-            old.cancel.cancel();
-        }
-        let Some(ds) = self.datasets.iter().find(|d| d.id == p.dataset) else {
-            return;
-        };
-        let source = ds.source.clone();
-        let var = p.var.clone();
-        let cancel = CancelToken::new();
-        p.pending = Some(Pending {
-            key: key.clone(),
-            cancel: cancel.clone(),
-            started: Instant::now(),
-        });
-        self.jobs.spawn(move || {
-            let t0 = Instant::now();
-            match state::read_slice(source.as_ref(), &var, &key, &cancel) {
-                Err(e) if e.is_cancelled() => None,
-                result => Some(Msg::Slice {
-                    key,
-                    result: result
-                        .map(|d| (d, t0.elapsed().as_secs_f64() * 1000.0))
-                        .map_err(|e| e.to_string()),
-                }),
+    // ------------------------------------------------------------------
+    // Actions, linking
+
+    fn apply_actions(&mut self) {
+        let actions = std::mem::take(&mut self.actions);
+        for a in actions {
+            match a {
+                Action::Focus(p) => {
+                    if self.panes.contains_key(&p) {
+                        self.focused = Some(p);
+                        ui::layout::activate(&mut self.tree, p);
+                    }
+                }
+                Action::Pick { pane, ix, iy } => self.pick(pane, ix, iy),
+                Action::Area { pane, x, y } => self.area(pane, x, y),
+                Action::JumpTo { pane, x, time } => self.jump_to(pane, x, time),
+                Action::SetIndex { pane, dim, index } => self.set_index(pane, dim, index),
+                Action::Split { pane, dir } => {
+                    let id = self.add_pane(Pane::Empty);
+                    ui::layout::split(&mut self.tree, pane, id, dir, 0.5);
+                    self.focused = Some(id);
+                }
+                Action::Close(p) => self.close_pane(p),
+                Action::ToggleLink(p) => {
+                    if let Some(e) = self.panes.get_mut(&p) {
+                        e.linked = !e.linked;
+                    }
+                }
+                Action::RemoveSeries { pane, series } => self.remove_series(pane, series),
             }
-        });
+        }
     }
 
-    /// Resolve the color range from the limits mode and the loaded slice.
-    pub(crate) fn update_range(&mut self) {
-        let Some(p) = &mut self.plot else { return };
-        let Some(l) = &p.loaded else { return };
-        let st = l.data.stats();
-        let (mut lo, mut hi) = match p.color.limits {
-            LimitsMode::Manual => p.color.manual,
-            LimitsMode::Robust => match &l.data {
-                SliceData::D2(s) => s.robust.unwrap_or((st.min, st.max)),
-                SliceData::D1(_) => (st.min, st.max),
-            },
-            LimitsMode::Auto => (st.min, st.max),
+    fn close_pane(&mut self, p: PaneId) {
+        if self.panes.len() <= 1 {
+            // Keep one pane: just empty it.
+            if let Some(e) = self.panes.get_mut(&p) {
+                cancel_pane(&e.pane);
+                e.pane = Pane::Empty;
+            }
+            return;
+        }
+        if let Some(e) = self.panes.remove(&p) {
+            cancel_pane(&e.pane);
+            if let Pane::Line(l) = &e.pane {
+                let ids: Vec<u64> = l.series.iter().map(|s| s.id).collect();
+                self.forget_markers(&ids);
+            }
+        }
+        ui::layout::remove(&mut self.tree, p);
+        if self.focused == Some(p) {
+            self.focused = self.panes.keys().min().copied();
+        }
+    }
+
+    fn remove_series(&mut self, pane: PaneId, series: u64) {
+        if let Some(Pane::Line(l)) = self.panes.get_mut(&pane).map(|e| &mut e.pane) {
+            for s in l.series.iter().filter(|s| s.id == series) {
+                if let Some(SeriesState::Loading { cancel, .. }) = &s.state {
+                    cancel.cancel();
+                }
+            }
+            l.series.retain(|s| s.id != series);
+        }
+        self.forget_markers(&[series]);
+    }
+
+    fn forget_markers(&mut self, series: &[u64]) {
+        for e in self.panes.values_mut() {
+            if let Pane::Map(m) = &mut e.pane {
+                m.markers.retain(|mk| !series.contains(&mk.series));
+                m.areas.retain(|a| !series.contains(&a.series));
+            }
+        }
+    }
+
+    /// Click on a map: time series (along the animation dimension) there.
+    fn pick(&mut self, pane: PaneId, ix: usize, iy: usize) {
+        let Some(Pane::Map(m)) = self.panes.get(&pane).map(|e| &e.pane) else {
+            return;
         };
-        if p.color.symmetric && p.color.limits != LimitsMode::Manual {
-            let m = lo.abs().max(hi.abs());
-            (lo, hi) = (-m, m);
-        }
-        if !lo.is_finite() || !hi.is_finite() {
-            (lo, hi) = (0.0, 1.0);
-        }
-        if lo == hi {
-            let d = if lo == 0.0 { 1.0 } else { lo.abs() * 0.01 };
-            (lo, hi) = (lo - d, hi + d);
-        }
-        p.range = (lo, hi);
-        if p.color.limits != LimitsMode::Manual {
-            p.color.manual = (lo, hi);
+        let Some(along) = m.animation_dim() else {
+            self.notify(
+                NoticeKind::Info,
+                format!(
+                    "{} has no other dimension to plot a series along.",
+                    m.var.name
+                ),
+            );
+            return;
+        };
+        let mut fixed = m.indices.clone();
+        fixed[m.x_dim] = ix;
+        fixed[m.y_dim] = iy;
+        let fmt = |d: usize, i: usize| {
+            let c = &m.coords[d];
+            ui::axes::format_coord(c, c.value(i), true)
+        };
+        let label = format!(
+            "{} at {}, {}",
+            m.var.name,
+            fmt(m.y_dim, iy),
+            fmt(m.x_dim, ix)
+        );
+        let (dataset, var, cf) = (m.dataset, m.var.clone(), m.cf.clone());
+        let line = self.line_pane_for(Some(pane));
+        if let Some(id) = self.add_series(
+            line,
+            dataset,
+            &var,
+            cf,
+            along,
+            fixed,
+            SeriesKind::Point,
+            label,
+        ) {
+            let color = self.series_color(line, id);
+            if let Some(Pane::Map(m)) = self.panes.get_mut(&pane).map(|e| &mut e.pane) {
+                m.markers.push(Marker {
+                    series: id,
+                    ix,
+                    iy,
+                    color,
+                });
+            }
         }
     }
 
-    /// Step a free dimension by `delta`, clamped.
-    pub(crate) fn step_dim(&mut self, dim: usize, delta: i64) {
-        if let Some(p) = &mut self.plot {
-            let n = p.var.dims[dim].len as i64;
-            let i = (p.indices[dim] as i64 + delta).clamp(0, (n - 1).max(0));
-            p.indices[dim] = i as usize;
+    /// Shift-drag on a map: area-mean series (cos-latitude weighted).
+    fn area(&mut self, pane: PaneId, x: (usize, usize), y: (usize, usize)) {
+        let Some(Pane::Map(m)) = self.panes.get(&pane).map(|e| &e.pane) else {
+            return;
+        };
+        let Some(along) = m.animation_dim() else {
+            self.notify(
+                NoticeKind::Info,
+                format!("{} has no other dimension to average along.", m.var.name),
+            );
+            return;
+        };
+        let weights = m.row_weights(y.0, y.1);
+        let fmt = |d: usize, i: usize| {
+            let c = &m.coords[d];
+            ui::axes::format_coord(c, c.value(i), true)
+        };
+        let label = format!(
+            "{} mean {}–{}, {}–{}",
+            m.var.name,
+            fmt(m.y_dim, y.0),
+            fmt(m.y_dim, y.1 - 1),
+            fmt(m.x_dim, x.0),
+            fmt(m.x_dim, x.1 - 1)
+        );
+        let kind = SeriesKind::Area {
+            x_dim: m.x_dim,
+            x,
+            y_dim: m.y_dim,
+            y,
+            weights,
+        };
+        let (dataset, var, cf, fixed) = (m.dataset, m.var.clone(), m.cf.clone(), m.indices.clone());
+        let line = self.line_pane_for(Some(pane));
+        if let Some(id) = self.add_series(line, dataset, &var, cf, along, fixed, kind, label) {
+            let color = self.series_color(line, id);
+            if let Some(Pane::Map(m)) = self.panes.get_mut(&pane).map(|e| &mut e.pane) {
+                m.areas.push(AreaMarker {
+                    series: id,
+                    x,
+                    y,
+                    color,
+                });
+            }
         }
     }
+
+    fn series_color(&self, pane: PaneId, series: u64) -> egui::Color32 {
+        match self.panes.get(&pane).map(|e| &e.pane) {
+            Some(Pane::Line(l)) => l
+                .series
+                .iter()
+                .find(|s| s.id == series)
+                .map(|s| s.color)
+                .unwrap_or(egui::Color32::WHITE),
+            _ => egui::Color32::WHITE,
+        }
+    }
+
+    /// The coordinate of a pane's dimension, and its free dimensions.
+    fn pane_dims(&self, pane: PaneId) -> Option<(Vec<Coord>, Vec<usize>)> {
+        match self.panes.get(&pane).map(|e| &e.pane)? {
+            Pane::Map(m) => Some((m.coords.clone(), m.free_dims())),
+            Pane::Line(l) => l.primary().map(|s| (s.coords.clone(), s.free_dims())),
+            Pane::Empty => None,
+        }
+    }
+
+    fn set_pane_index(&mut self, pane: PaneId, dim: usize, index: usize) {
+        match self.panes.get_mut(&pane).map(|e| &mut e.pane) {
+            Some(Pane::Map(m)) => {
+                if dim < m.indices.len() {
+                    m.indices[dim] = index.min(m.var.dims[dim].len.saturating_sub(1));
+                }
+            }
+            Some(Pane::Line(l)) => {
+                for s in l.series.iter_mut().filter(|s| s.follows_steps()) {
+                    if dim < s.fixed.len() && dim != s.along {
+                        s.fixed[dim] = index.min(s.var.dims[dim].len.saturating_sub(1));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Set a dimension's index; linked panes follow by coordinate value.
+    pub(crate) fn set_index(&mut self, pane: PaneId, dim: usize, index: usize) {
+        self.set_pane_index(pane, dim, index);
+        let linked = self.panes.get(&pane).is_some_and(|e| e.linked);
+        let Some((coords, _)) = self.pane_dims(pane) else {
+            return;
+        };
+        if !linked || dim >= coords.len() {
+            return;
+        }
+        let src = coords[dim].clone();
+        let others: Vec<PaneId> = self
+            .panes
+            .iter()
+            .filter(|(id, e)| **id != pane && e.linked)
+            .map(|(id, _)| *id)
+            .collect();
+        for o in others {
+            let Some((oc, free)) = self.pane_dims(o) else {
+                continue;
+            };
+            if let Some(d) = panes::matching_dim(&src, &oc, &free) {
+                let i = panes::translate_index(&src, index, &oc[d]);
+                self.set_pane_index(o, d, i);
+            }
+        }
+    }
+
+    /// Step a dimension of a pane by `delta` (clamped), through linking.
+    pub(crate) fn step(&mut self, pane: PaneId, dim: usize, delta: i64) {
+        let cur = match self.panes.get(&pane).map(|e| &e.pane) {
+            Some(Pane::Map(m)) => m.indices.get(dim).map(|&i| (i, m.var.dims[dim].len)),
+            Some(Pane::Line(l)) => l
+                .primary()
+                .and_then(|s| s.fixed.get(dim).map(|&i| (i, s.var.dims[dim].len))),
+            _ => None,
+        };
+        if let Some((i, n)) = cur {
+            let j = (i as i64 + delta).clamp(0, n as i64 - 1) as usize;
+            self.set_index(pane, dim, j);
+        }
+    }
+
+    /// A click on a line pane at `x`: move linked maps to that time/value.
+    fn jump_to(&mut self, pane: PaneId, x: f64, time: Option<CfTime>) {
+        if !self.panes.get(&pane).is_some_and(|e| e.linked) {
+            return;
+        }
+        let targets: Vec<PaneId> = self
+            .panes
+            .iter()
+            .filter(|(id, e)| **id != pane && e.linked && matches!(e.pane, Pane::Map(_)))
+            .map(|(id, _)| *id)
+            .collect();
+        for t in targets {
+            let Some(Pane::Map(m)) = self.panes.get(&t).map(|e| &e.pane) else {
+                continue;
+            };
+            let dim = m.free_dims().into_iter().find(|&d| match &time {
+                Some(_) => m.cf.dims[d].kind == AxisKind::Time,
+                None => m.cf.dims[d].len > 1,
+            });
+            let Some(d) = dim else { continue };
+            let c = &m.coords[d];
+            let v = match (&time, &c.dim.time) {
+                (Some(axis), Some(own)) => axis.decode(x).map(|date| own.encode(&date)),
+                (None, None) => Some(x),
+                _ => None,
+            };
+            if let Some(i) = v.and_then(|v| c.index_of(v)) {
+                let i = (i.round().max(0.0) as usize).min(c.len().saturating_sub(1));
+                self.set_index(t, d, i);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Input
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -541,7 +1189,6 @@ impl FirstLookApp {
         if ctx.input_mut(|i| i.consume_shortcut(&open)) {
             self.open_dialog(ctx);
         }
-        // Plain keys only when no text field has focus.
         if ctx.text_edit_focused() {
             return;
         }
@@ -556,45 +1203,77 @@ impl FirstLookApp {
                 i.key_pressed(Key::R),
             )
         });
-        let Some(p) = &self.plot else { return };
+        let Some(f) = self.focused else { return };
         if left || right || up || down || home || end {
-            // The plot takes the arrows; egui would otherwise move focus.
             ctx.memory_mut(|m| {
                 if let Some(id) = m.focused() {
                     m.surrender_focus(id);
                 }
             });
         }
-        let anim = p.animation_dim();
-        let second = p
-            .free_dims()
-            .into_iter()
-            .find(|d| Some(*d) != anim && p.var.dims[*d].len > 1);
+        let Some((coords, free)) = self.pane_dims(f) else {
+            return;
+        };
+        let cf_dims: Vec<_> = coords.iter().map(|c| c.dim.clone()).collect();
+        let cf = VarCf {
+            dims: cf_dims,
+            ..empty_cf()
+        };
+        let anim = panes::animation_dim(&cf, &free);
+        let second = free
+            .iter()
+            .copied()
+            .find(|d| Some(*d) != anim && coords[*d].len() > 1);
         if let Some(d) = anim {
-            let n = p.var.dims[d].len as i64;
-            if left {
-                self.step_dim(d, -1);
-            }
-            if right {
-                self.step_dim(d, 1);
-            }
-            if home {
-                self.step_dim(d, -n);
-            }
-            if end {
-                self.step_dim(d, n);
+            let n = coords[d].len() as i64;
+            for (pressed, delta) in [(left, -1), (right, 1), (home, -n), (end, n)] {
+                if pressed {
+                    self.step(f, d, delta);
+                }
             }
         }
         if let Some(d) = second {
             if up {
-                self.step_dim(d, 1);
+                self.step(f, d, 1);
             }
             if down {
-                self.step_dim(d, -1);
+                self.step(f, d, -1);
             }
         }
-        if reset && let Some(p) = &mut self.plot {
-            p.needs_fit = true;
+        if reset {
+            match self.panes.get_mut(&f).map(|e| &mut e.pane) {
+                Some(Pane::Map(m)) => m.needs_fit = true,
+                Some(Pane::Line(l)) => l.x_range = None,
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn set_cache_budget(&mut self, mb: usize) {
+        self.settings.cache_mb = mb.clamp(64, 1 << 20);
+        self.store.blocks.set_budget(self.settings.cache_mb << 20);
+    }
+}
+
+fn empty_cf() -> VarCf {
+    VarCf {
+        decoder: Default::default(),
+        dims: vec![],
+        aux_coords: vec![],
+        aux_lon: None,
+        aux_lat: None,
+        grid_mapping: None,
+        mesh: None,
+    }
+}
+
+/// Stop the background work a pane started.
+fn cancel_pane(p: &Pane) {
+    if let Pane::Line(l) = p {
+        for s in &l.series {
+            if let Some(SeriesState::Loading { cancel, .. }) = &s.state {
+                cancel.cancel();
+            }
         }
     }
 }
@@ -613,17 +1292,20 @@ impl eframe::App for FirstLookApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let started = Instant::now();
-
         self.handle_messages();
         self.handle_dropped_files(&ctx);
         self.handle_shortcuts(&ctx);
-        self.request_slice();
-        self.update_range();
+        self.store.begin_frame();
+        self.hover = None;
         self.notices.retain(|n| n.at.elapsed().as_secs_f32() < 6.0);
-        if !self.notices.is_empty() || self.jobs.busy() > 0 {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        }
         ui::show(self, ui);
+        self.apply_actions();
+        self.request_series();
+        self.pump_tiles();
+        self.store.end_frame();
+        if !self.notices.is_empty() || self.jobs.busy() > 0 || self.tile_jobs.busy() > 0 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
         self.sync_title(&ctx);
         let ms = started.elapsed().as_secs_f32() * 1000.0;
         self.frame_ms = if self.frame_ms == 0.0 {
@@ -631,21 +1313,21 @@ impl eframe::App for FirstLookApp {
         } else {
             self.frame_ms * 0.9 + ms * 0.1
         };
-        self.last_frame = started;
     }
 }
 
 impl FirstLookApp {
     fn sync_title(&mut self, ctx: &egui::Context) {
-        let title = match &self.plot {
-            Some(p) => {
+        let title = match self.focused_pane().map(|e| &e.pane) {
+            Some(Pane::Map(m)) => {
                 let file = self
-                    .dataset(p.dataset)
+                    .dataset(m.dataset)
                     .map(|d| d.display_name())
                     .unwrap_or_default();
-                format!("{} — {file} — FirstLook", p.var.name)
+                format!("{} — {file} — FirstLook", m.var.name)
             }
-            None => "FirstLook".to_string(),
+            Some(p @ Pane::Line(_)) => format!("{} — FirstLook", p.title()),
+            _ => "FirstLook".to_string(),
         };
         if self.window_title != title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -666,6 +1348,3 @@ pub fn native_options() -> eframe::NativeOptions {
         ..Default::default()
     }
 }
-
-/// Keep `Arc` in the public API surface used by the desktop crate.
-pub type Shared<T> = Arc<T>;

@@ -1,0 +1,509 @@
+//! A map pane: progressive multi-resolution heatmap with pan/zoom, axes,
+//! colorbar, hover card, picked points and averaged areas.
+
+use super::layout::PaneCtx;
+use super::{axes, colorbar, hover};
+use crate::Action;
+use crate::panes::MapPane;
+use crate::state::LimitsMode;
+use crate::tilestore::{TileRequest, gpu_id};
+use egui::{Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
+use firstlook_core::stats::quantile_range;
+use firstlook_core::tiles::{PlaneKey, TILE, TileKey, TileStats, level_for, tile_counts};
+use firstlook_render::{Grid2D, HeatmapPaint, HeatmapStyle, TileDraw};
+
+/// Tiles of `level` covering source range `[x0, x1) × [y0, y1)`.
+fn tiles_in(nx: usize, ny: usize, level: u32, x: (f64, f64), y: (f64, f64)) -> Vec<(usize, usize)> {
+    let span = (TILE << level) as f64;
+    let (ntx, nty) = tile_counts(nx, ny, level);
+    let r = |a: f64, b: f64, n: usize| -> (usize, usize) {
+        let lo = (a.max(0.0) / span).floor() as usize;
+        let hi = ((b.max(0.0) / span).ceil() as usize).min(n);
+        (lo.min(n), hi.max(lo.min(n)))
+    };
+    let (tx0, tx1) = r(x.0, x.1, ntx);
+    let (ty0, ty1) = r(y.0, y.1, nty);
+    let mut out = Vec::with_capacity((tx1 - tx0) * (ty1 - ty0));
+    for ty in ty0..ty1 {
+        for tx in tx0..tx1 {
+            out.push((tx, ty));
+        }
+    }
+    out
+}
+
+fn key(plane: &PlaneKey, level: u32, (tx, ty): (usize, usize)) -> TileKey {
+    TileKey {
+        plane: plane.clone(),
+        level,
+        tx,
+        ty,
+    }
+}
+
+pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
+    let rect = ui.available_rect_before_wrap();
+    let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+    if resp.clicked() || resp.drag_started() {
+        ctx.actions.push(Action::Focus(ctx.id));
+    }
+    let dark = ui.visuals().dark_mode;
+    let dt = ui.input(|i| i.stable_dt).min(0.1) as f64;
+    let ppp = ui.ctx().pixels_per_point() as f64;
+    let shift = ui.input(|i| i.modifiers.shift);
+
+    // ---- View: fit, follow resizes, pan, zoom, animate. ----
+    if m.auto_fit && m.last_rect.is_some_and(|r| r.size() != rect.size()) && !m.needs_fit {
+        let fit = m.fit_view(rect);
+        m.view = Some(fit);
+        m.target_view = Some(fit);
+    }
+    m.last_rect = Some(rect);
+    if m.needs_fit {
+        m.auto_fit = true;
+        let fit = m.fit_view(rect);
+        if m.view.is_none() || !m.coords_loaded {
+            m.view = Some(fit);
+        }
+        m.target_view = Some(fit);
+        m.needs_fit = false;
+    }
+    let (Some(mut view), Some(target)) = (m.view, m.target_view) else {
+        return;
+    };
+    let area_mode = shift || m.area_drag.is_some();
+    if resp.dragged() && !area_mode {
+        let d = resp.drag_delta();
+        let (xs, ys) = m.signs();
+        view.center[0] -= xs * d.x as f64 * view.scale[0];
+        view.center[1] -= ys * d.y as f64 * view.scale[1];
+        m.target_view = Some(view);
+        m.auto_fit = false;
+    }
+    if resp.double_clicked() {
+        m.target_view = Some(m.fit_view(rect));
+        m.auto_fit = true;
+    }
+    if let Some(pointer) = resp.hover_pos() {
+        let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+        let factor = (-(scroll as f64) * 0.0018).exp() / zoom as f64;
+        if (factor - 1.0).abs() > 1e-6
+            && let Some(mut mp) = m.mapping(rect)
+        {
+            mp.view = view;
+            let before = mp.to_index(pointer);
+            let fit = m.fit_view(rect);
+            let s0 = (view.scale[0] * factor).clamp(fit.scale[0] / 4000.0, fit.scale[0] * 4.0);
+            let f = s0 / view.scale[0];
+            view.scale = [view.scale[0] * f, view.scale[1] * f];
+            mp.view = view;
+            let after = mp.to_index(pointer);
+            view.center[0] += before[0] - after[0];
+            view.center[1] += before[1] - after[1];
+            m.target_view = Some(view);
+            m.auto_fit = false;
+        }
+    }
+    let target = m.target_view.unwrap_or(target);
+    if !view.close_to(&target) {
+        view = view.lerp(&target, 1.0 - (-dt * 14.0).exp());
+        ui.ctx().request_repaint();
+    } else {
+        view = target;
+    }
+    m.view = Some(view);
+    let Some(mp) = m.mapping(rect) else { return };
+
+    // ---- Levels and the tiles this view needs. ----
+    let (nx, ny) = m.extent();
+    let fit = m.fit_view(rect);
+    let overview = level_for(fit.scale[0].max(fit.scale[1]) / ppp);
+    let level = level_for(view.scale[0].max(view.scale[1]) / ppp).min(overview);
+    m.level = level;
+    m.overview_level = overview;
+    let tl = mp.to_index(rect.left_top());
+    let br = mp.to_index(rect.right_bottom());
+    let vx = (tl[0].min(br[0]), tl[0].max(br[0]));
+    let vy = (tl[1].min(br[1]), tl[1].max(br[1]));
+    let center = [(vx.0 + vx.1) / 2.0, (vy.0 + vy.1) / 2.0];
+    let plane = m.plane();
+    let span = |l: u32| (TILE << l) as f64;
+
+    let want = |k: TileKey,
+                priority: u32,
+                store: &mut crate::tilestore::TileStore,
+                reqs: &mut Vec<TileRequest>| {
+        if store.want(&k) {
+            reqs.push(TileRequest {
+                key: k,
+                dataset: m.dataset,
+                priority,
+            });
+        }
+    };
+    let overview_tiles = tiles_in(nx, ny, overview, (0.0, nx as f64), (0.0, ny as f64));
+    for t in &overview_tiles {
+        want(key(&plane, overview, *t), 0, ctx.store, ctx.requests);
+    }
+    let mut visible = tiles_in(nx, ny, level, vx, vy);
+    visible.sort_by(|a, b| {
+        let d = |t: &(usize, usize)| {
+            let cx = (t.0 as f64 + 0.5) * span(level) - center[0];
+            let cy = (t.1 as f64 + 0.5) * span(level) - center[1];
+            cx * cx + cy * cy
+        };
+        d(a).total_cmp(&d(b))
+    });
+    if level < overview {
+        for t in &visible {
+            want(key(&plane, level, *t), 1, ctx.store, ctx.requests);
+        }
+        // One ring of neighbours, so short pans find their tiles ready.
+        let pad = span(level);
+        for t in tiles_in(
+            nx,
+            ny,
+            level,
+            (vx.0 - pad, vx.1 + pad),
+            (vy.0 - pad, vy.1 + pad),
+        ) {
+            if !visible.contains(&t) {
+                want(key(&plane, level, t), 2, ctx.store, ctx.requests);
+            }
+        }
+    }
+    let overview_done = overview_tiles
+        .iter()
+        .all(|t| ctx.store.has(&key(&plane, overview, *t)));
+    // Prefetch the next step of the animation dimension once this one is in.
+    if overview_done && let Some(d) = m.animation_dim() {
+        let next = m.indices[d] + 1;
+        if next < m.var.dims[d].len {
+            let mut p2 = plane.clone();
+            p2.fixed[d] = next;
+            for t in &overview_tiles {
+                want(key(&p2, overview, *t), 3, ctx.store, ctx.requests);
+            }
+            if level < overview {
+                for t in &visible {
+                    want(key(&p2, level, *t), 4, ctx.store, ctx.requests);
+                }
+            }
+        }
+    }
+
+    // ---- Statistics and color range from the overview. ----
+    // Until the first plane is complete, use whatever part of the overview
+    // has arrived, so early tiles are not colored against a placeholder range.
+    if overview_done || m.shown_plane.is_none() {
+        let mut st = TileStats::default();
+        let mut sample: Vec<f32> = Vec::new();
+        for t in &overview_tiles {
+            if let Some(tile) = ctx.store.get(&key(&plane, overview, *t)) {
+                st.merge(&tile.stats);
+                sample.extend_from_slice(&tile.data);
+            }
+        }
+        if st.valid > 0 {
+            m.stats = Some(st);
+            m.robust = quantile_range(&sample, 0.02, 0.98, 1 << 18);
+        }
+        if overview_done {
+            m.shown_plane = Some(plane.clone());
+        }
+    }
+    resolve_range(m);
+
+    // ---- Draw: the previous step underneath while this one loads, then
+    // coarse to fine. ----
+    let mut draws: Vec<TileDraw> = Vec::new();
+    let mut planes = vec![];
+    if !overview_done && let Some(prev) = m.shown_plane.clone().filter(|p| *p != plane) {
+        planes.push(prev);
+    }
+    planes.push(plane.clone());
+    let mut missing = 0;
+    for p in &planes {
+        for l in (level..=overview).rev() {
+            for t in tiles_in(nx, ny, l, vx, vy) {
+                let k = key(p, l, t);
+                match ctx.store.get(&k) {
+                    Some(tile) => {
+                        let f = tile.factor as f64;
+                        let g = |v: f64, o: usize| ((v - o as f64) / f) as f32;
+                        draws.push(TileDraw {
+                            grid: Grid2D {
+                                width: tile.w as u32,
+                                height: tile.h as u32,
+                                data: tile.data.clone(),
+                                version: gpu_id(&k),
+                            },
+                            view_min: [g(tl[0], tile.x0), g(tl[1], tile.y0)],
+                            view_max: [g(br[0], tile.x0), g(br[1], tile.y0)],
+                            clip_max: [
+                                ((nx - tile.x0) as f64 / f) as f32,
+                                ((ny - tile.y0) as f64 / f) as f32,
+                            ],
+                        });
+                    }
+                    None if l == level && p == &plane => missing += 1,
+                    None => {}
+                }
+            }
+        }
+    }
+    m.tiles_missing = missing;
+    let painter = ui.painter_at(rect);
+    if !draws.is_empty() {
+        let style = HeatmapStyle {
+            norm: colorbar::norm_of(m),
+            cmap_row: ctx.colormaps.index_of(&m.color.cmap).unwrap_or(0) as u32,
+            reversed: m.color.reversed,
+            smooth: m.color.smooth,
+            opacity: m.color.opacity,
+            nan_color: [0.0; 4],
+        };
+        painter.add(egui_wgpu::Callback::new_paint_callback(
+            rect,
+            HeatmapPaint {
+                paint_id: ctx.id,
+                tiles: draws,
+                style,
+            },
+        ));
+    }
+
+    axes::draw(
+        &painter,
+        &mp,
+        &axes::AxesSpec {
+            x: &m.coords[m.x_dim],
+            y: &m.coords[m.y_dim],
+            extent: (nx, ny),
+            grid: ctx.settings.show_grid,
+        },
+        dark,
+    );
+
+    // ---- Markers for picked points and areas. ----
+    for mk in &m.markers {
+        let c = mp.to_screen([mk.ix as f64 + 0.5, mk.iy as f64 + 0.5]);
+        if rect.contains(c) {
+            painter.circle(c, 5.5, mk.color, Stroke::new(2.0, Color32::WHITE));
+        }
+    }
+    for a in &m.areas {
+        let r = Rect::from_two_pos(
+            mp.to_screen([a.x.0 as f64, a.y.0 as f64]),
+            mp.to_screen([a.x.1 as f64, a.y.1 as f64]),
+        );
+        painter.rect_stroke(r, 0.0, Stroke::new(2.0, a.color), egui::StrokeKind::Middle);
+        painter.rect_filled(r, 0.0, a.color.gamma_multiply(0.12));
+    }
+
+    // ---- Pick and area gestures. ----
+    let clamp_idx = |i: [f64; 2]| -> (usize, usize) {
+        (
+            i[0].clamp(0.0, nx as f64 - 1.0) as usize,
+            i[1].clamp(0.0, ny as f64 - 1.0) as usize,
+        )
+    };
+    if resp.drag_started()
+        && shift
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        m.area_drag = Some(mp.to_index(p));
+    }
+    if let (Some(start), Some(p)) = (m.area_drag, ui.input(|i| i.pointer.interact_pos())) {
+        let end = mp.to_index(p);
+        let (a, b) = (clamp_idx(start), clamp_idx(end));
+        let (x0, x1) = (a.0.min(b.0), a.0.max(b.0) + 1);
+        let (y0, y1) = (a.1.min(b.1), a.1.max(b.1) + 1);
+        let r = Rect::from_two_pos(
+            mp.to_screen([x0 as f64, y0 as f64]),
+            mp.to_screen([x1 as f64, y1 as f64]),
+        );
+        painter.rect_stroke(
+            r,
+            0.0,
+            Stroke::new(1.5, Color32::WHITE),
+            egui::StrokeKind::Middle,
+        );
+        if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+            m.area_drag = None;
+            ctx.actions.push(Action::Area {
+                pane: ctx.id,
+                x: (x0, x1),
+                y: (y0, y1),
+            });
+        }
+    }
+    if resp.clicked()
+        && !shift
+        && ctx.focused
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        let i = mp.to_index(p);
+        if i[0] >= 0.0 && i[1] >= 0.0 && i[0] < nx as f64 && i[1] < ny as f64 {
+            ctx.actions.push(Action::Pick {
+                pane: ctx.id,
+                ix: i[0] as usize,
+                iy: i[1] as usize,
+            });
+        }
+    }
+
+    let over_bar = if m.stats.is_some() || m.shown_plane.is_some() {
+        let mut open = ctx.picker_open;
+        let data_bottom = mp
+            .to_screen([0.0, 0.0])
+            .y
+            .max(mp.to_screen([nx as f64, ny as f64]).y);
+        let over = colorbar::overlay(ui, rect, data_bottom, m, ctx.colormaps, &mut open);
+        ctx.picker_open = open;
+        over
+    } else {
+        false
+    };
+
+    // ---- Hover. ----
+    if let Some(pos) = resp.hover_pos()
+        && !resp.dragged()
+        && !over_bar
+    {
+        let idx = mp.to_index(pos);
+        if idx[0] >= 0.0 && idx[1] >= 0.0 && idx[0] < nx as f64 && idx[1] < ny as f64 {
+            let (ix, iy) = (idx[0] as usize, idx[1] as usize);
+            let mut found = None;
+            for l in level..=overview {
+                let t = (ix / (TILE << l), iy / (TILE << l));
+                if let Some(tile) = ctx.store.get(&key(&plane, l, t)) {
+                    found = tile.value_at_source(ix, iy).map(|v| (v, tile.factor));
+                    break;
+                }
+            }
+            let f = found.map(|x| x.1).unwrap_or(1);
+            let (cx, cy) = ((ix / f * f) as f64, (iy / f * f) as f64);
+            let cell = Rect::from_two_pos(
+                mp.to_screen([cx, cy]),
+                mp.to_screen([cx + f as f64, cy + f as f64]),
+            );
+            if cell.width() > 3.0 {
+                painter.rect_stroke(
+                    cell,
+                    0.0,
+                    Stroke::new(1.5, Color32::WHITE),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            let mut readout = hover::readout(m, ix, iy, found.map(|x| x.0));
+            if f > 1 {
+                readout
+                    .coords
+                    .push(("cell".into(), format!("mean of {f}×{f}")));
+            }
+            if ctx.settings.show_hover_card {
+                hover::card(ui, rect, pos, m, ctx.colormaps, &readout);
+            }
+            *ctx.hover = Some(readout);
+        }
+    }
+    status_badge(ui, rect, m, !overview_done);
+}
+
+/// Color range from the limits mode and the plane's statistics. Keeps the
+/// last range while a new step loads, so the colorbar does not jump.
+pub fn resolve_range(m: &mut MapPane) {
+    let Some(st) = m.stats else { return };
+    let (mut lo, mut hi) = match m.color.limits {
+        LimitsMode::Manual => m.color.manual,
+        LimitsMode::Robust => m.robust.unwrap_or((st.min as f64, st.max as f64)),
+        LimitsMode::Auto => (st.min as f64, st.max as f64),
+    };
+    if m.color.symmetric && m.color.limits != LimitsMode::Manual {
+        let a = lo.abs().max(hi.abs());
+        (lo, hi) = (-a, a);
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        (lo, hi) = (0.0, 1.0);
+    }
+    if lo == hi {
+        let d = if lo == 0.0 { 1.0 } else { lo.abs() * 0.01 };
+        (lo, hi) = (lo - d, hi + d);
+    }
+    m.range = (lo, hi);
+    if m.color.limits != LimitsMode::Manual {
+        m.color.manual = (lo, hi);
+    }
+}
+
+fn status_badge(ui: &Ui, rect: Rect, m: &MapPane, loading_overview: bool) {
+    let painter = ui.painter_at(rect);
+    let dark = ui.visuals().dark_mode;
+    if loading_overview || m.tiles_missing > 0 {
+        let text = if loading_overview && m.shown_plane.is_none() {
+            "Loading overview…".to_string()
+        } else if loading_overview {
+            "Loading step…".to_string()
+        } else {
+            format!("Refining · {} tiles", m.tiles_missing)
+        };
+        let r = Rect::from_min_size(rect.right_top() + vec2(-170.0, 10.0), vec2(160.0, 24.0));
+        painter.rect_filled(r, 6.0, crate::theme::card_fill(dark));
+        let t = ui.input(|i| i.time) as f32;
+        let c = pos2(r.left() + 14.0, r.center().y);
+        for k in 0..8 {
+            let a = k as f32 / 8.0 * std::f32::consts::TAU + t * 6.0;
+            let alpha = ((k as f32 / 8.0) * 220.0) as u8;
+            let col = if dark {
+                Color32::from_white_alpha(alpha)
+            } else {
+                Color32::from_black_alpha(alpha)
+            };
+            painter.circle_filled(c + vec2(a.cos(), a.sin()) * 6.0, 1.6, col);
+        }
+        painter.text(
+            pos2(r.left() + 28.0, r.center().y),
+            egui::Align2::LEFT_CENTER,
+            text,
+            egui::FontId::proportional(12.0),
+            ui.visuals().text_color(),
+        );
+        ui.ctx().request_repaint();
+    }
+    if let Some(e) = &m.error {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("Could not read this field:\n{e}"),
+            egui::FontId::proportional(14.0),
+            Color32::from_rgb(0xE0, 0x6C, 0x6C),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiles_cover_range() {
+        assert_eq!(
+            tiles_in(1000, 600, 0, (0.0, 1000.0), (0.0, 600.0)).len(),
+            4 * 3
+        );
+        assert_eq!(
+            tiles_in(1000, 600, 0, (300.0, 400.0), (10.0, 20.0)),
+            vec![(1, 0)]
+        );
+        assert_eq!(
+            tiles_in(1000, 600, 0, (-50.0, 10.0), (-5.0, 3.0)),
+            vec![(0, 0)]
+        );
+        assert!(tiles_in(1000, 600, 0, (2000.0, 3000.0), (0.0, 10.0)).is_empty());
+        assert_eq!(
+            tiles_in(1000, 600, 3, (0.0, 1000.0), (0.0, 600.0)),
+            vec![(0, 0)]
+        );
+    }
+}

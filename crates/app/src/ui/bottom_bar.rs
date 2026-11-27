@@ -1,7 +1,8 @@
-//! Bottom bar: the animation-dimension timeline (Octant-style) and status.
+//! Bottom bar: the focused pane's timeline (Octant-style) and status.
 
-use crate::FirstLookApp;
 use crate::icons::{self, Icon};
+use crate::panes::Pane;
+use crate::{Action, FirstLookApp};
 use egui::{RichText, Ui};
 
 pub fn show(app: &mut FirstLookApp, root: &mut Ui) {
@@ -34,81 +35,112 @@ pub fn show(app: &mut FirstLookApp, root: &mut Ui) {
 }
 
 fn timeline(app: &mut FirstLookApp, ui: &mut Ui) {
-    let Some(p) = &app.plot else {
-        ui.label(RichText::new("No plot").weak());
+    let Some(id) = app.focused else { return };
+    let info = match app.panes.get(&id).map(|e| &e.pane) {
+        Some(Pane::Map(m)) => m
+            .animation_dim()
+            .map(|d| (d, m.indices[d], m.coords[d].clone())),
+        Some(Pane::Line(l)) => l.primary().and_then(|s| {
+            let free = s.free_dims();
+            crate::panes::animation_dim(&s.cf, &free).map(|d| (d, s.fixed[d], s.coords[d].clone()))
+        }),
+        _ => None,
+    };
+    let Some((d, idx, coord)) = info else {
+        let title = app
+            .panes
+            .get(&id)
+            .map(|e| e.pane.title())
+            .unwrap_or_default();
+        ui.label(RichText::new(title).weak());
         return;
     };
-    let Some(d) = p.animation_dim() else {
-        ui.label(RichText::new(p.title()).weak());
-        return;
-    };
-    let n = p.var.dims[d].len;
-    let idx = p.indices[d];
-    let coord = &p.coords[d];
-    let label = coord.format_index(idx, true);
-    let first = coord.format_index(0, false);
-    let last = coord.format_index(n - 1, false);
-    let dim = coord.dim.dim.clone();
-    let mut step = 0i64;
+    let n = coord.len();
     let mut set = None;
-    if icons::small(ui, Icon::ChevronLeft, "Previous step (Left arrow)").clicked() {
-        step = -1;
+    if icons::small(ui, Icon::ChevronLeft, "Previous step (Left arrow)").clicked() && idx > 0 {
+        set = Some(idx - 1);
     }
-    if icons::small(ui, Icon::ChevronRight, "Next step (Right arrow)").clicked() {
-        step = 1;
+    if icons::small(ui, Icon::ChevronRight, "Next step (Right arrow)").clicked() && idx + 1 < n {
+        set = Some(idx + 1);
     }
-    ui.label(RichText::new(&dim).weak());
-    ui.label(RichText::new(label).monospace().strong());
-    ui.label(RichText::new(format!("[{first}]")).weak().small());
-    let w = (ui.available_width() - 330.0).max(80.0);
+    ui.label(RichText::new(&coord.dim.dim).weak());
+    ui.label(
+        RichText::new(coord.format_index(idx, true))
+            .monospace()
+            .strong(),
+    );
+    ui.label(
+        RichText::new(format!("[{}]", coord.format_index(0, false)))
+            .weak()
+            .small(),
+    );
+    let w = (ui.available_width() - 360.0).max(80.0);
     let mut v = idx;
     ui.spacing_mut().slider_width = w;
     let r = ui.add(egui::Slider::new(&mut v, 0..=n.saturating_sub(1)).show_value(false));
     r.on_hover_text(format!(
-        "Step through {dim} (playback arrives in milestone 5)"
+        "Step through {} (linked panes follow; playback arrives in milestone 5)",
+        coord.dim.dim
     ));
     if v != idx {
         set = Some(v);
     }
-    ui.label(RichText::new(format!("[{last}]")).weak().small());
+    ui.label(
+        RichText::new(format!(
+            "[{}]",
+            coord.format_index(n.saturating_sub(1), false)
+        ))
+        .weak()
+        .small(),
+    );
     ui.label(RichText::new(format!("{}/{n}", idx + 1)).weak().small());
-    if step != 0 {
-        app.step_dim(d, step);
-    }
-    if let (Some(v), Some(p)) = (set, &mut app.plot) {
-        p.indices[d] = v;
+    if let Some(i) = set {
+        app.actions.push(Action::SetIndex {
+            pane: id,
+            dim: d,
+            index: i,
+        });
     }
 }
 
 fn status(app: &mut FirstLookApp, ui: &mut Ui) {
-    let Some(p) = &mut app.plot else {
-        if !app.opening.is_empty() {
-            ui.spinner();
-            ui.label("Opening…");
-        }
-        return;
-    };
-    if let Some(pd) = &p.pending {
-        if ui
-            .small_button("Cancel")
-            .on_hover_text("Stop reading this slice")
-            .clicked()
-        {
-            pd.cancel.cancel();
-            p.pending = None;
-            return;
-        }
-        ui.label(format!(
-            "Reading {}… {:.1} s",
-            p.var.name,
-            pd.started.elapsed().as_secs_f32()
-        ));
+    let tiles = app.store.pending.len();
+    let series: usize = app
+        .panes
+        .values()
+        .map(|e| match &e.pane {
+            Pane::Line(l) => l
+                .series
+                .iter()
+                .filter(|s| s.state.as_ref().and_then(|st| st.progress()).is_some())
+                .count(),
+            _ => 0,
+        })
+        .sum();
+    if !app.opening.is_empty() {
         ui.spinner();
-    } else if let Some(l) = &p.loaded {
+        ui.label("Opening…");
+    }
+    if tiles > 0 || series > 0 {
+        ui.spinner();
+        let mut parts = vec![];
+        if tiles > 0 {
+            parts.push(format!("{tiles} tiles"));
+        }
+        if series > 0 {
+            parts.push(format!("{series} series"));
+        }
+        ui.label(RichText::new(format!("Reading {}", parts.join(", "))).small());
+    } else if app.store.tiles_loaded > 0 {
         ui.label(
-            RichText::new(format!("{} · read in {:.0} ms", p.var.name, l.read_ms))
-                .weak()
-                .small(),
-        );
+            RichText::new(format!(
+                "{} tiles · {:.0} ms each",
+                app.store.tiles_loaded,
+                app.store.mean_tile_ms()
+            ))
+            .weak()
+            .small(),
+        )
+        .on_hover_text("Tiles read so far and their mean read time");
     }
 }

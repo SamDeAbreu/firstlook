@@ -1,65 +1,78 @@
-//! Right panel: context-sensitive controls for the current plot.
+//! Right panel: controls for the focused pane.
 
 use super::colorbar::{colormap_picker, paint_gradient};
-use super::widgets::section;
-use crate::FirstLookApp;
+use super::widgets::{kv, section};
 use crate::icons::{self, Icon};
-use crate::state::{LimitsMode, PlotKind, SliceData};
+use crate::panes::{LinePane, MapPane, Pane, PaneId, SeriesState};
+use crate::state::{ColorSettings, LimitsMode};
+use crate::{Action, FirstLookApp};
 use egui::{RichText, Ui};
 use firstlook_core::cf::AxisKind;
-use firstlook_core::coords::format_data_value;
-use firstlook_render::NormKind;
+use firstlook_core::coords::{Coord, format_data_value};
+use firstlook_render::{ColormapRegistry, NormKind};
 
 pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
-    let Some(plot) = &app.plot else { return };
-    let title = plot.var.display_name().to_string();
-    let path = plot.var.path.clone();
-    ui.label(RichText::new(title).strong().size(14.5));
-    ui.label(RichText::new(path).weak().small());
-    ui.add_space(4.0);
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            plot_type(app, ui);
-            axes(app, ui);
-            dimensions(app, ui);
-            color(app, ui);
-            view(app, ui);
-            info(app, ui);
-        });
+    let Some(id) = app.focused else { return };
+    let registry = app.colormaps.clone();
+    let mut actions: Vec<Action> = Vec::new();
+    let mut to_line = false;
+    let Some(entry) = app.panes.get_mut(&id) else {
+        return;
+    };
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match &mut entry.pane {
+        Pane::Map(m) => {
+            ui.label(RichText::new(m.var.display_name()).strong().size(14.5));
+            ui.label(RichText::new(&m.var.path).weak().small());
+            ui.add_space(4.0);
+            to_line = plot_type_map(ui);
+            axes(m, ui);
+            dims(ui, id, &m.cf.dims.iter().map(|d| d.dim.clone()).collect::<Vec<_>>(), &m.coords, &m.free_dims(), &m.indices, &mut actions);
+            color(ui, &registry, &mut m.color, m.range);
+            view(m, &mut app.settings, ui);
+            map_info(m, ui);
+        }
+        Pane::Line(l) => line_controls(ui, id, l, &mut actions),
+        Pane::Empty => {
+            ui.label(RichText::new("Empty pane").strong());
+            ui.label(RichText::new("Click a variable in the Data panel to show it here. Right-click a variable to open it in a new pane.").weak());
+        }
+    });
+    if to_line && let Some(Pane::Map(m)) = app.panes.get(&id).map(|e| &e.pane) {
+        let (d, p) = (m.dataset, m.var.path.clone());
+        app.close_map_into_line(id, d, &p);
+    }
+    for a in actions {
+        match a {
+            Action::SetIndex { pane, dim, index } => app.set_index(pane, dim, index),
+            other => app.actions.push(other),
+        }
+    }
 }
 
-fn plot_type(app: &mut FirstLookApp, ui: &mut Ui) {
-    let Some(p) = &mut app.plot else { return };
+fn plot_type_map(ui: &mut Ui) -> bool {
+    let mut to_line = false;
     section(ui, "Plot type", true, |ui| {
         egui::Grid::new("plot_types")
             .num_columns(3)
             .spacing([4.0, 4.0])
             .show(ui, |ui| {
-                let can2d = p.can_heatmap();
-                let r = ui.add_enabled_ui(can2d, |ui| {
-                    icons::button(
-                        ui,
-                        Icon::Heatmap,
-                        Some("Heatmap"),
-                        p.kind == PlotKind::Heatmap,
-                        "2-D slice colored by value",
-                    )
-                });
-                if r.inner.clicked() && p.kind != PlotKind::Heatmap {
-                    p.kind = PlotKind::Heatmap;
-                    p.needs_fit = true;
-                }
+                icons::button(
+                    ui,
+                    Icon::Heatmap,
+                    Some("Heatmap"),
+                    true,
+                    "2-D slice colored by value",
+                );
                 if icons::button(
                     ui,
                     Icon::Line,
                     Some("Line"),
-                    p.kind == PlotKind::Line,
-                    "1-D profile along one dimension",
+                    false,
+                    "Show this variable as a 1-D profile in this pane",
                 )
                 .clicked()
                 {
-                    p.kind = PlotKind::Line;
+                    to_line = true;
                 }
                 for (k, (icon, label, when)) in [
                     (Icon::Globe, "Globe", "milestone 5"),
@@ -79,120 +92,107 @@ fn plot_type(app: &mut FirstLookApp, ui: &mut Ui) {
                 }
             });
     });
+    to_line
 }
 
-fn dim_label(p: &crate::state::Plot, d: usize) -> String {
-    let dc = &p.cf.dims[d];
-    let tag = dc.kind.letter();
+fn dim_label(c: &Coord) -> String {
+    let tag = c.dim.kind.letter();
     if tag.is_empty() {
-        format!("{} ({})", dc.dim, dc.len)
+        format!("{} ({})", c.dim.dim, c.dim.len)
     } else {
-        format!("{} ({}) · {tag}", dc.dim, dc.len)
+        format!("{} ({}) · {tag}", c.dim.dim, c.dim.len)
     }
 }
 
-fn axes(app: &mut FirstLookApp, ui: &mut Ui) {
-    let Some(p) = &mut app.plot else { return };
-    let n = p.var.ndim();
+fn axes(m: &mut MapPane, ui: &mut Ui) {
+    let n = m.var.ndim();
     section(ui, "Axes", true, |ui| {
-        let candidates: Vec<usize> = (0..n).filter(|&d| p.var.dims[d].len > 1).collect();
-        match p.kind {
-            PlotKind::Heatmap => {
-                egui::Grid::new("axes_grid")
-                    .num_columns(2)
-                    .spacing([8.0, 4.0])
-                    .show(ui, |ui| {
-                        for (label, which) in [("X (horizontal)", 0), ("Y (vertical)", 1)] {
-                            ui.label(label);
-                            let cur = if which == 0 { p.x_dim } else { p.y_dim };
-                            let mut pick = cur;
-                            egui::ComboBox::from_id_salt(("axis", which))
-                                .selected_text(dim_label(p, cur))
-                                .width(170.0)
-                                .show_ui(ui, |ui| {
-                                    for &d in &candidates {
-                                        ui.selectable_value(&mut pick, d, dim_label(p, d));
-                                    }
-                                })
-                                .response
-                                .on_hover_text("Dimension drawn along this screen axis");
-                            if pick != cur {
-                                let other = if which == 0 {
-                                    &mut p.y_dim
-                                } else {
-                                    &mut p.x_dim
-                                };
-                                if *other == pick {
-                                    *other = cur;
-                                }
-                                if which == 0 {
-                                    p.x_dim = pick;
-                                } else {
-                                    p.y_dim = pick;
-                                }
-                                p.lock_aspect = p.cf.dims[p.x_dim].kind == AxisKind::Longitude
-                                    && p.cf.dims[p.y_dim].kind == AxisKind::Latitude;
-                                p.needs_fit = true;
-                            }
-                            ui.end_row();
-                        }
-                    });
-                if icons::button(
-                    ui,
-                    Icon::Swap,
-                    Some("Swap X and Y"),
-                    false,
-                    "Transpose the view",
-                )
-                .clicked()
-                {
-                    std::mem::swap(&mut p.x_dim, &mut p.y_dim);
-                    p.needs_fit = true;
-                }
-            }
-            PlotKind::Line => {
-                ui.horizontal(|ui| {
-                    ui.label("Along");
-                    let cur = p.line_dim;
+        let candidates: Vec<usize> = (0..n).filter(|&d| m.var.dims[d].len > 1).collect();
+        egui::Grid::new("axes_grid")
+            .num_columns(2)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                for (label, which) in [("X (horizontal)", 0), ("Y (vertical)", 1)] {
+                    ui.label(label);
+                    let cur = if which == 0 { m.x_dim } else { m.y_dim };
                     let mut pick = cur;
-                    egui::ComboBox::from_id_salt("line_dim")
-                        .selected_text(dim_label(p, cur))
+                    egui::ComboBox::from_id_salt(("axis", which))
+                        .selected_text(dim_label(&m.coords[cur]))
                         .width(170.0)
                         .show_ui(ui, |ui| {
-                            for d in 0..n {
-                                ui.selectable_value(&mut pick, d, dim_label(p, d));
+                            for &d in &candidates {
+                                ui.selectable_value(&mut pick, d, dim_label(&m.coords[d]));
                             }
                         })
                         .response
-                        .on_hover_text("Dimension along the line's horizontal axis");
-                    p.line_dim = pick;
-                });
-            }
+                        .on_hover_text("Dimension drawn along this screen axis");
+                    if pick != cur {
+                        let other = if which == 0 {
+                            &mut m.y_dim
+                        } else {
+                            &mut m.x_dim
+                        };
+                        if *other == pick {
+                            *other = cur;
+                        }
+                        if which == 0 {
+                            m.x_dim = pick;
+                        } else {
+                            m.y_dim = pick;
+                        }
+                        m.lock_aspect = m.cf.dims[m.x_dim].kind == AxisKind::Longitude
+                            && m.cf.dims[m.y_dim].kind == AxisKind::Latitude;
+                        m.needs_fit = true;
+                        m.shown_plane = None;
+                        m.markers.clear();
+                        m.areas.clear();
+                    }
+                    ui.end_row();
+                }
+            });
+        if icons::button(
+            ui,
+            Icon::Swap,
+            Some("Swap X and Y"),
+            false,
+            "Transpose the view",
+        )
+        .clicked()
+        {
+            std::mem::swap(&mut m.x_dim, &mut m.y_dim);
+            m.needs_fit = true;
+            m.shown_plane = None;
+            m.markers.clear();
+            m.areas.clear();
         }
     });
 }
 
-fn dimensions(app: &mut FirstLookApp, ui: &mut Ui) {
-    let Some(p) = &app.plot else { return };
-    let free: Vec<usize> = p.free_dims();
+/// Sliders for free dimensions; changes go through linking.
+fn dims(
+    ui: &mut Ui,
+    pane: PaneId,
+    names: &[String],
+    coords: &[Coord],
+    free: &[usize],
+    indices: &[usize],
+    actions: &mut Vec<Action>,
+) {
     if free.is_empty() {
         return;
     }
-    let mut steps: Vec<(usize, i64)> = Vec::new();
-    let mut sets: Vec<(usize, usize)> = Vec::new();
     section(ui, "Dimensions", true, |ui| {
-        for &d in &free {
-            let dc = &p.cf.dims[d];
-            let coord = &p.coords[d];
-            let n = dc.len;
-            let idx = p.indices[d];
+        for &d in free {
+            let c = &coords[d];
+            let n = c.len();
+            let idx = indices[d];
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&dc.dim).strong());
-                if !dc.kind.letter().is_empty() {
+                ui.label(RichText::new(&names[d]).strong());
+                if !c.dim.kind.letter().is_empty() {
                     super::widgets::badge(
                         ui,
-                        dc.kind.letter(),
-                        match dc.kind {
+                        c.dim.kind.letter(),
+                        match c.dim.kind {
                             AxisKind::Time => "Time axis",
                             AxisKind::Vertical { .. } => "Vertical axis",
                             _ => "Horizontal axis",
@@ -204,62 +204,47 @@ fn dimensions(app: &mut FirstLookApp, ui: &mut Ui) {
                 });
             });
             if n <= 1 {
-                ui.label(RichText::new(coord.format_index(0, true)).weak());
+                ui.label(RichText::new(c.format_index(0, true)).weak());
                 continue;
             }
             ui.horizontal(|ui| {
-                if icons::small(
-                    ui,
-                    Icon::ChevronLeft,
-                    "Previous (Left arrow for the animation dimension)",
-                )
-                .clicked()
-                {
-                    steps.push((d, -1));
+                if icons::small(ui, Icon::ChevronLeft, "Previous").clicked() && idx > 0 {
+                    actions.push(Action::SetIndex {
+                        pane,
+                        dim: d,
+                        index: idx - 1,
+                    });
                 }
                 let mut v = idx;
                 ui.spacing_mut().slider_width = (ui.available_width() - 30.0).max(60.0);
                 let r = ui.add(egui::Slider::new(&mut v, 0..=n - 1).show_value(false));
-                r.on_hover_text(format!("{} (index {idx})", coord.format_index(idx, true)));
+                r.on_hover_text(format!("{} (index {idx})", c.format_index(idx, true)));
                 if v != idx {
-                    sets.push((d, v));
+                    actions.push(Action::SetIndex {
+                        pane,
+                        dim: d,
+                        index: v,
+                    });
                 }
-                if icons::small(
-                    ui,
-                    Icon::ChevronRight,
-                    "Next (Right arrow for the animation dimension)",
-                )
-                .clicked()
-                {
-                    steps.push((d, 1));
+                if icons::small(ui, Icon::ChevronRight, "Next").clicked() && idx + 1 < n {
+                    actions.push(Action::SetIndex {
+                        pane,
+                        dim: d,
+                        index: idx + 1,
+                    });
                 }
             });
             ui.label(
-                RichText::new(coord.format_index(idx, true))
-                    .color(ui.visuals().strong_text_color()),
+                RichText::new(c.format_index(idx, true)).color(ui.visuals().strong_text_color()),
             )
-            .on_hover_text(dc.label());
+            .on_hover_text(c.dim.label());
             ui.add_space(4.0);
         }
     });
-    for (d, s) in steps {
-        app.step_dim(d, s);
-    }
-    if let Some(p) = &mut app.plot {
-        for (d, v) in sets {
-            p.indices[d] = v;
-        }
-    }
 }
 
-fn color(app: &mut FirstLookApp, ui: &mut Ui) {
-    let registry = app.colormaps.clone();
-    let Some(p) = &mut app.plot else { return };
-    if p.kind != PlotKind::Heatmap {
-        return;
-    }
-    let range = p.range;
-    let c = &mut p.color;
+fn color(ui: &mut Ui, registry: &ColormapRegistry, c: &mut ColorSettings, range: (f64, f64)) {
+    let registry = registry.clone();
     section(ui, "Color", true, |ui| {
         ui.horizontal(|ui| {
             ui.label("Colormap");
@@ -387,21 +372,16 @@ fn color(app: &mut FirstLookApp, ui: &mut Ui) {
     });
 }
 
-fn view(app: &mut FirstLookApp, ui: &mut Ui) {
-    let Some(p) = &mut app.plot else { return };
-    if p.kind != PlotKind::Heatmap {
-        return;
-    }
-    let s = &mut app.settings;
+fn view(m: &mut MapPane, s: &mut crate::Settings, ui: &mut Ui) {
     section(ui, "View", true, |ui| {
         if ui
-            .checkbox(&mut p.lock_aspect, "Keep aspect ratio")
+            .checkbox(&mut m.lock_aspect, "Keep aspect ratio")
             .on_hover_text(
                 "Draw cells with their true coordinate proportions (on for lon/lat grids)",
             )
             .changed()
         {
-            p.needs_fit = true;
+            m.needs_fit = true;
         }
         ui.checkbox(&mut s.show_grid, "Grid lines")
             .on_hover_text("Faint lines at the axis ticks");
@@ -416,60 +396,166 @@ fn view(app: &mut FirstLookApp, ui: &mut Ui) {
         )
         .clicked()
         {
-            p.needs_fit = true;
+            m.needs_fit = true;
+        }
+        ui.label(
+            RichText::new(
+                "Click the map (once it has focus) for a time series at that point; Shift+drag to average an area.",
+            )
+            .weak()
+            .small(),
+        );
+        if (!m.markers.is_empty() || !m.areas.is_empty())
+            && ui
+                .small_button("Clear markers")
+                .on_hover_text("Remove point and area markers from this map (their series stay)")
+                .clicked()
+        {
+            m.markers.clear();
+            m.areas.clear();
         }
     });
 }
 
-fn info(app: &mut FirstLookApp, ui: &mut Ui) {
-    let Some(p) = &app.plot else { return };
-    let Some(l) = &p.loaded else { return };
-    section(ui, "Slice statistics", false, |ui| {
-        let st = l.data.stats();
+fn map_info(m: &MapPane, ui: &mut Ui) {
+    section(ui, "Data and resolution", false, |ui| {
         egui::Grid::new("stats")
             .num_columns(2)
             .spacing([10.0, 2.0])
             .show(ui, |ui| {
-                let units = p.var.units().unwrap_or("");
-                super::widgets::kv(
-                    ui,
-                    "Minimum",
-                    format!("{} {units}", format_data_value(st.min)),
-                );
-                super::widgets::kv(
-                    ui,
-                    "Maximum",
-                    format!("{} {units}", format_data_value(st.max)),
-                );
-                super::widgets::kv(
-                    ui,
-                    "Mean",
-                    format!("{} {units}", format_data_value(st.mean)),
-                );
-                super::widgets::kv(ui, "Std. dev.", format_data_value(st.std));
-                let pct = if st.total > 0 {
-                    100.0 * st.valid as f64 / st.total as f64
-                } else {
-                    0.0
-                };
-                super::widgets::kv(
-                    ui,
-                    "Valid",
-                    format!("{} of {} ({pct:.1} %)", st.valid, st.total),
-                );
-                if let SliceData::D2(s) = &l.data {
-                    let stride = if s.xs.stride > 1 || s.ys.stride > 1 {
-                        format!(" (every {}×{} cell)", s.xs.stride, s.ys.stride)
-                    } else {
-                        String::new()
-                    };
-                    super::widgets::kv(
+                let units = m.var.units().unwrap_or("");
+                if let Some(st) = &m.stats {
+                    kv(
                         ui,
-                        "Resolution",
-                        format!("{} × {}{stride}", s.grid.width, s.grid.height),
+                        "Minimum",
+                        format!("{} {units}", format_data_value(st.min as f64)),
                     );
+                    kv(
+                        ui,
+                        "Maximum",
+                        format!("{} {units}", format_data_value(st.max as f64)),
+                    );
+                    kv(
+                        ui,
+                        "Mean",
+                        format!("{} {units}", format_data_value(st.mean())),
+                    );
+                    let pct = if st.total > 0 {
+                        100.0 * st.valid as f64 / st.total as f64
+                    } else {
+                        0.0
+                    };
+                    kv(
+                        ui,
+                        "Valid",
+                        format!("{} of {} ({pct:.1} %)", st.valid, st.total),
+                    );
+                } else {
+                    kv(ui, "Statistics", "loading…");
                 }
-                super::widgets::kv(ui, "Read time", format!("{:.1} ms", l.read_ms));
+                let (nx, ny) = m.extent();
+                kv(ui, "Plane", format!("{nx} × {ny} cells"));
+                let f = 1usize << m.level;
+                kv(
+                    ui,
+                    "Detail",
+                    if f == 1 {
+                        "full resolution".to_string()
+                    } else {
+                        format!("level {} (1 pixel ≈ {f}×{f} cells)", m.level)
+                    },
+                );
+                kv(ui, "Overview", format!("level {}", m.overview_level));
             });
     });
+}
+
+fn line_controls(ui: &mut Ui, id: PaneId, l: &mut LinePane, actions: &mut Vec<Action>) {
+    ui.label(RichText::new("Line plot").strong().size(14.5));
+    ui.add_space(4.0);
+    section(ui, "Series", true, |ui| {
+        if l.series.is_empty() {
+            ui.label(RichText::new("Click a map to add the time series at a point, Shift+drag for an area mean, or right-click a variable → Add as a line series.").weak());
+        }
+        for s in &mut l.series {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                ui.painter().rect_filled(r.shrink(1.0), 3.0, s.color);
+                ui.checkbox(&mut s.visible, "")
+                    .on_hover_text("Show or hide");
+                ui.add(egui::Label::new(&s.label).truncate())
+                    .on_hover_text(format!("{} ({})", s.label, s.var.path));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icons::small(ui, Icon::Close, "Remove this series").clicked() {
+                        actions.push(Action::RemoveSeries {
+                            pane: id,
+                            series: s.id,
+                        });
+                    }
+                    match &s.state {
+                        Some(SeriesState::Loading {
+                            cancel, progress, ..
+                        }) => {
+                            let f =
+                                f32::from_bits(progress.load(std::sync::atomic::Ordering::Relaxed));
+                            if ui.small_button("Cancel").clicked() {
+                                cancel.cancel();
+                            }
+                            ui.add(
+                                egui::ProgressBar::new(f)
+                                    .desired_width(60.0)
+                                    .show_percentage(),
+                            );
+                            ui.ctx().request_repaint();
+                        }
+                        Some(SeriesState::Ready { ms, .. }) => {
+                            ui.label(RichText::new(format!("{ms:.0} ms")).weak().small())
+                                .on_hover_text("Read time");
+                        }
+                        Some(SeriesState::Failed { error, .. }) => {
+                            ui.colored_label(egui::Color32::from_rgb(0xE0, 0x6C, 0x6C), "failed")
+                                .on_hover_text(error);
+                        }
+                        None => {}
+                    }
+                });
+            });
+        }
+        if l.series.len() > 1 && ui.small_button("Remove all").clicked() {
+            for s in &l.series {
+                actions.push(Action::RemoveSeries {
+                    pane: id,
+                    series: s.id,
+                });
+            }
+        }
+    });
+    // The profile series' "along" dimension and sliders.
+    let Some(idx) = l.series.iter().position(|s| s.follows_steps()) else {
+        return;
+    };
+    let s = &mut l.series[idx];
+    section(ui, "Profile", true, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Along");
+            let mut pick = s.along;
+            egui::ComboBox::from_id_salt("line_along")
+                .selected_text(dim_label(&s.coords[s.along]))
+                .width(170.0)
+                .show_ui(ui, |ui| {
+                    for d in 0..s.var.ndim() {
+                        ui.selectable_value(&mut pick, d, dim_label(&s.coords[d]));
+                    }
+                })
+                .response
+                .on_hover_text("Dimension along the horizontal axis");
+            if pick != s.along {
+                s.along = pick;
+                l.x_range = None;
+            }
+        });
+    });
+    let s = &l.series[idx];
+    let names: Vec<String> = s.cf.dims.iter().map(|d| d.dim.clone()).collect();
+    dims(ui, id, &names, &s.coords, &s.free_dims(), &s.fixed, actions);
 }

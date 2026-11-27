@@ -36,6 +36,10 @@ pub fn show(app: &mut FirstLookApp, ctx: &egui::Context) {
                             ("R or double-click", "Reset the view"),
                             ("Scroll / pinch", "Zoom at the pointer"),
                             ("Drag", "Pan"),
+                            ("Click a map", "Time series at that point (click once to focus a pane)"),
+                            ("Shift+drag on a map", "Area-mean time series"),
+                            ("Click a line plot", "Move linked maps to that date"),
+                            ("Right-click a variable", "Open in a new pane, or add as a line series"),
                         ] {
                             ui.label(RichText::new(k).monospace());
                             ui.label(v);
@@ -61,6 +65,7 @@ pub fn show(app: &mut FirstLookApp, ctx: &egui::Context) {
                     ui.label("netCDF-C: © University Corporation for Atmospheric Research/Unidata, BSD-3-Clause.");
                     ui.label("HDF5: © The HDF Group, BSD-3-Clause.");
                     ui.label("zlib: © Jean-loup Gailly and Mark Adler, zlib license.");
+                    ui.label("egui_tiles (pane layout): © Rerun Technologies AB, MIT OR Apache-2.0.");
                 });
                 super::widgets::section(ui, "Colormaps", false, |ui| {
                     egui::Grid::new("cmaps").num_columns(3).striped(true).show(ui, |ui| {

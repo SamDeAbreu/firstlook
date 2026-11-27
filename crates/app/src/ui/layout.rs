@@ -1,0 +1,328 @@
+//! The tiled pane layout (egui_tiles). Every pane sits under a tab bar that
+//! doubles as its header: drag a tab to move the pane, drop it beside or
+//! into another pane; the buttons on the right link, split and close it.
+
+use super::{line_view, map_view};
+use crate::panes::{Pane, PaneEntry, PaneId};
+use crate::tilestore::{TileRequest, TileStore};
+use crate::{Action, HoverReadout, Settings, icons};
+use egui::{RichText, Ui, WidgetText};
+use egui_tiles::{Behavior, LinearDir, SimplificationOptions, TileId, Tiles, UiResponse};
+use firstlook_render::ColormapRegistry;
+use std::collections::HashMap;
+
+/// What a pane's view may touch while it draws.
+pub struct PaneCtx<'a> {
+    pub id: PaneId,
+    pub store: &'a mut TileStore,
+    pub colormaps: &'a ColormapRegistry,
+    pub settings: &'a Settings,
+    pub requests: &'a mut Vec<TileRequest>,
+    pub actions: &'a mut Vec<Action>,
+    pub hover: &'a mut Option<HoverReadout>,
+    pub picker_open: bool,
+    /// The pane has focus (clicks on an unfocused pane only focus it).
+    pub focused: bool,
+}
+
+pub struct Shell<'a> {
+    pub panes: &'a mut HashMap<PaneId, PaneEntry>,
+    pub store: &'a mut TileStore,
+    pub colormaps: &'a ColormapRegistry,
+    pub settings: &'a Settings,
+    pub requests: &'a mut Vec<TileRequest>,
+    pub actions: &'a mut Vec<Action>,
+    pub hover: &'a mut Option<HoverReadout>,
+    pub picker: &'a mut Option<PaneId>,
+    pub focused: Option<PaneId>,
+    pub has_data: bool,
+}
+
+impl Behavior<PaneId> for Shell<'_> {
+    fn pane_ui(&mut self, ui: &mut Ui, _tile: TileId, id: &mut PaneId) -> UiResponse {
+        let id = *id;
+        let single = self.panes.len() == 1;
+        let Some(entry) = self.panes.get_mut(&id) else {
+            return UiResponse::None;
+        };
+        let mut ctx = PaneCtx {
+            id,
+            store: self.store,
+            colormaps: self.colormaps,
+            settings: self.settings,
+            requests: self.requests,
+            actions: self.actions,
+            hover: self.hover,
+            picker_open: *self.picker == Some(id),
+            focused: self.focused == Some(id) || single,
+        };
+        let bg = crate::theme::canvas_bg(ui.visuals().dark_mode);
+        ui.painter().rect_filled(ui.max_rect(), 0.0, bg);
+        match &mut entry.pane {
+            Pane::Map(m) => map_view::show(&mut ctx, m, ui),
+            Pane::Line(l) => line_view::show(&mut ctx, l, ui),
+            Pane::Empty => {
+                let rect = ui.available_rect_before_wrap();
+                let resp = ui.allocate_rect(rect, egui::Sense::click());
+                if resp.clicked() {
+                    ctx.actions.push(Action::Focus(id));
+                }
+                let msg = if self.has_data {
+                    "Empty pane\nClick a variable in the Data panel to show it here."
+                } else {
+                    "Empty pane\nOpen a file to start."
+                };
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    msg,
+                    egui::FontId::proportional(14.0),
+                    ui.visuals().weak_text_color(),
+                );
+            }
+        }
+        let open = ctx.picker_open;
+        if open {
+            *self.picker = Some(id);
+        } else if *self.picker == Some(id) {
+            *self.picker = None;
+        }
+        // Outline the focused pane when there is more than one.
+        if self.focused == Some(id) && self.panes.len() > 1 {
+            ui.painter().rect_stroke(
+                ui.max_rect().shrink(1.0),
+                0.0,
+                egui::Stroke::new(1.5, crate::theme::ACCENT_LIGHT.gamma_multiply(0.8)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        UiResponse::None
+    }
+
+    fn tab_title_for_pane(&mut self, id: &PaneId) -> WidgetText {
+        let title = self
+            .panes
+            .get(id)
+            .map(|e| e.pane.title())
+            .unwrap_or_default();
+        let linked = self.panes.get(id).is_some_and(|e| e.linked) && self.panes.len() > 1;
+        let text = if linked {
+            format!("{title}  ·  linked")
+        } else {
+            title
+        };
+        RichText::new(text).size(12.5).into()
+    }
+
+    fn on_tab_button(
+        &mut self,
+        tiles: &mut Tiles<PaneId>,
+        tile_id: TileId,
+        resp: egui::Response,
+    ) -> egui::Response {
+        if (resp.clicked() || resp.drag_started())
+            && let Some(id) = tiles.get_pane(&tile_id)
+        {
+            self.actions.push(Action::Focus(*id));
+        }
+        resp
+    }
+
+    fn top_bar_right_ui(
+        &mut self,
+        tiles: &Tiles<PaneId>,
+        ui: &mut Ui,
+        _tile: TileId,
+        tabs: &egui_tiles::Tabs,
+        _scroll: &mut f32,
+    ) {
+        let Some(active) = tabs.active.and_then(|t| tiles.get_pane(&t)).copied() else {
+            return;
+        };
+        ui.add_space(4.0);
+        if icons::small(ui, icons::Icon::Close, "Close this pane").clicked() {
+            self.actions.push(Action::Close(active));
+        }
+        if icons::small(ui, icons::Icon::SplitDown, "Split: new pane below").clicked() {
+            self.actions.push(Action::Split {
+                pane: active,
+                dir: LinearDir::Vertical,
+            });
+        }
+        if icons::small(ui, icons::Icon::SplitRight, "Split: new pane to the right").clicked() {
+            self.actions.push(Action::Split {
+                pane: active,
+                dir: LinearDir::Horizontal,
+            });
+        }
+        let linked = self.panes.get(&active).is_some_and(|e| e.linked);
+        let r = icons::small(
+            ui,
+            icons::Icon::Link,
+            if linked {
+                "Linked: stepping time or level here steps every linked pane (click to unlink)"
+            } else {
+                "Not linked: this pane steps on its own (click to link)"
+            },
+        );
+        if linked {
+            ui.painter().rect_stroke(
+                r.rect,
+                4.0,
+                egui::Stroke::new(1.0, crate::theme::ACCENT_LIGHT),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if r.clicked() {
+            self.actions.push(Action::ToggleLink(active));
+        }
+    }
+
+    fn is_tab_closable(&self, _tiles: &Tiles<PaneId>, _tile: TileId) -> bool {
+        false
+    }
+
+    fn tab_bar_height(&self, _style: &egui::Style) -> f32 {
+        26.0
+    }
+
+    fn gap_width(&self, _style: &egui::Style) -> f32 {
+        3.0
+    }
+
+    fn min_size(&self) -> f32 {
+        120.0
+    }
+
+    fn simplification_options(&self) -> SimplificationOptions {
+        SimplificationOptions {
+            all_panes_must_have_tabs: true,
+            ..SimplificationOptions::default()
+        }
+    }
+}
+
+/// Put `new` beside `target` (a pane tile or its tab group) in direction `dir`.
+pub fn split(
+    tree: &mut egui_tiles::Tree<PaneId>,
+    target_pane: PaneId,
+    new: PaneId,
+    dir: LinearDir,
+    fraction: f32,
+) {
+    let Some(pane_tile) = tree.tiles.find_pane(&target_pane) else {
+        // No anchor: put the pane beside the whole layout (or make it the root).
+        let id = tree.tiles.insert_pane(new);
+        tree.root = Some(match tree.root {
+            Some(old) => tree.tiles.insert_container(egui_tiles::Linear::new_binary(
+                dir,
+                [old, id],
+                fraction,
+            )),
+            None => id,
+        });
+        return;
+    };
+    // Split next to the tab group holding the pane, not inside it.
+    let target = match tree.tiles.parent_of(pane_tile) {
+        Some(p)
+            if matches!(
+                tree.tiles.get(p),
+                Some(egui_tiles::Tile::Container(egui_tiles::Container::Tabs(_)))
+            ) =>
+        {
+            p
+        }
+        _ => pane_tile,
+    };
+    let new_tile = tree.tiles.insert_pane(new);
+    let parent = tree.tiles.parent_of(target);
+    let lin = tree.tiles.insert_container(egui_tiles::Linear::new_binary(
+        dir,
+        [target, new_tile],
+        fraction,
+    ));
+    match parent {
+        None => tree.root = Some(lin),
+        Some(p) => {
+            if let Some(egui_tiles::Tile::Container(c)) = tree.tiles.get_mut(p) {
+                match c {
+                    egui_tiles::Container::Linear(l) => {
+                        for ch in l.children.iter_mut() {
+                            if *ch == target {
+                                *ch = lin;
+                            }
+                        }
+                        l.shares.replace_with(target, lin);
+                    }
+                    egui_tiles::Container::Tabs(t) => {
+                        for ch in t.children.iter_mut() {
+                            if *ch == target {
+                                *ch = lin;
+                            }
+                        }
+                        if t.active == Some(target) {
+                            t.active = Some(lin);
+                        }
+                    }
+                    other => {
+                        other.retain(|ch| ch != target);
+                        other.add_child(lin);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Remove a pane's tile from the layout.
+pub fn remove(tree: &mut egui_tiles::Tree<PaneId>, pane: PaneId) {
+    if let Some(t) = tree.tiles.find_pane(&pane) {
+        tree.remove_recursively(t);
+    }
+}
+
+/// Show `pane` as the active tab of its group (after focusing it elsewhere).
+pub fn activate(tree: &mut egui_tiles::Tree<PaneId>, pane: PaneId) {
+    let Some(t) = tree.tiles.find_pane(&pane) else {
+        return;
+    };
+    if let Some(p) = tree.tiles.parent_of(t)
+        && let Some(egui_tiles::Tile::Container(egui_tiles::Container::Tabs(tabs))) =
+            tree.tiles.get_mut(p)
+    {
+        tabs.active = Some(t);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn panes_in(tree: &egui_tiles::Tree<PaneId>) -> Vec<PaneId> {
+        let mut v: Vec<PaneId> = tree
+            .tiles
+            .tiles()
+            .filter_map(|t| match t {
+                egui_tiles::Tile::Pane(p) => Some(*p),
+                _ => None,
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn split_keeps_every_pane() {
+        let mut tree = egui_tiles::Tree::empty(egui::Id::unique("t"));
+        tree.root = Some(tree.tiles.insert_pane(1));
+        split(&mut tree, 1, 2, LinearDir::Horizontal, 0.5);
+        split(&mut tree, 2, 3, LinearDir::Vertical, 0.5);
+        // An anchor that is not in the tree puts the pane beside everything.
+        split(&mut tree, 99, 4, LinearDir::Horizontal, 0.5);
+        assert_eq!(panes_in(&tree), vec![1, 2, 3, 4]);
+        remove(&mut tree, 2);
+        assert_eq!(panes_in(&tree), vec![1, 3, 4]);
+        assert!(tree.tiles.find_pane(&3).is_some());
+    }
+}

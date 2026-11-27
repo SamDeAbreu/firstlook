@@ -68,6 +68,7 @@ struct VarHandle {
 /// An open netCDF/HDF5 file.
 pub struct NetcdfSource {
     location: Location,
+    uid: u64,
     ncid: c_int,
     meta: Arc<DatasetMeta>,
     handles: HashMap<String, VarHandle>,
@@ -105,6 +106,7 @@ impl NetcdfSource {
         }
         let mut src = NetcdfSource {
             location: Location::Local(path.to_path_buf()),
+            uid: crate::source::next_uid(),
             ncid,
             meta: Arc::new(DatasetMeta {
                 title: String::new(),
@@ -354,6 +356,10 @@ impl NetcdfSource {
 impl DataSource for NetcdfSource {
     fn location(&self) -> &Location {
         &self.location
+    }
+
+    fn uid(&self) -> u64 {
+        self.uid
     }
 
     fn metadata(&self) -> Arc<DatasetMeta> {

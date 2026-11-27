@@ -106,6 +106,9 @@ impl Location {
 pub trait DataSource: Send + Sync {
     fn location(&self) -> &Location;
 
+    /// Identity of this open dataset for cache keys (unique per process).
+    fn uid(&self) -> u64;
+
     /// Metadata gathered at open time. Must be cheap to call.
     fn metadata(&self) -> Arc<DatasetMeta>;
 
@@ -123,3 +126,65 @@ pub trait DataSource: Send + Sync {
 }
 
 pub type SharedSource = Arc<dyn DataSource>;
+
+static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A fresh process-unique id for a newly opened source.
+pub fn next_uid() -> u64 {
+    NEXT_UID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Wraps a source and delays every read, to test and benchmark remote-like
+/// conditions without a network: `latency` per call plus transfer time at
+/// `bytes_per_sec` for the returned data.
+pub struct LatencySource {
+    pub inner: SharedSource,
+    pub latency: std::time::Duration,
+    pub bytes_per_sec: f64,
+}
+
+impl LatencySource {
+    fn wait(&self, bytes: usize, cancel: &CancelToken) -> Result<()> {
+        let transfer = if self.bytes_per_sec > 0.0 {
+            bytes as f64 / self.bytes_per_sec
+        } else {
+            0.0
+        };
+        let total = self.latency + std::time::Duration::from_secs_f64(transfer);
+        // Sleep in small steps so cancellation stays responsive.
+        let end = std::time::Instant::now() + total;
+        while std::time::Instant::now() < end {
+            cancel.check()?;
+            std::thread::sleep(
+                (end - std::time::Instant::now()).min(std::time::Duration::from_millis(5)),
+            );
+        }
+        Ok(())
+    }
+}
+
+impl DataSource for LatencySource {
+    fn location(&self) -> &Location {
+        self.inner.location()
+    }
+    fn uid(&self) -> u64 {
+        self.inner.uid()
+    }
+    fn metadata(&self) -> Arc<DatasetMeta> {
+        self.inner.metadata()
+    }
+    fn read_f32(&self, var: &str, slab: &Hyperslab, cancel: &CancelToken) -> Result<NdArray<f32>> {
+        let out = self.inner.read_f32(var, slab, cancel)?;
+        self.wait(out.len() * 4, cancel)?;
+        Ok(out)
+    }
+    fn read_f64(&self, var: &str, slab: &Hyperslab, cancel: &CancelToken) -> Result<NdArray<f64>> {
+        let out = self.inner.read_f64(var, slab, cancel)?;
+        self.wait(out.len() * 8, cancel)?;
+        Ok(out)
+    }
+    fn read_strings(&self, var: &str) -> Result<Vec<String>> {
+        self.wait(0, &CancelToken::new())?;
+        self.inner.read_strings(var)
+    }
+}

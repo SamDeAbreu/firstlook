@@ -4,11 +4,11 @@ A fast, GPU-rendered viewer for NetCDF and HDF5 data: climate and ocean model ou
 
 FirstLook's features, layout and visual design are modeled on [Octant](https://github.com/ndvis/octant) (see [NOTICE](NOTICE)). It is written in Rust with [egui](https://github.com/emilk/egui) and [wgpu](https://wgpu.rs/), and statically links netCDF-C and HDF5, so the binaries need no separately installed libraries.
 
-> **Status: milestone 1 of 9.** Opening and browsing local files, CF decoding, and GPU heatmaps with a hover readout all work. See the [roadmap](#roadmap).
+> **Status: milestone 2 of 9.** Local files open and browse instantly, large fields load progressively at screen resolution through a bounded cache, and several plots share one window: maps, time series picked from them, and area means. See the [roadmap](#roadmap).
 
-![FirstLook: sea surface temperature with a land mask, hover card and colorbar](docs/screenshots/m1-heatmap-dark.png)
+![FirstLook: two linked maps, a picked point and an area mean, with their time series](docs/screenshots/m2-multipane.png)
 
-## What works now (milestone 1)
+## What works now
 
 - **Files**: NetCDF-3 (classic, 64-bit offset, CDF5), NetCDF-4, and plain HDF5. Open them from the command line, with **Open** (Ctrl+O), by dragging them onto the window, by pasting a path into the top bar, or from **Recent**. You can have several files open at once.
 - **Data tree** (left panel): groups, data variables and coordinates, with a search box that also matches attributes. The details pane lists dimensions, shape, dtype, chunk shape, compression filters, uncompressed size, and every variable and global attribute.
@@ -18,8 +18,11 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
 - **Navigation**: scroll or pinch to zoom at the pointer, drag to pan, double-click or **R** for an animated reset. **Left/Right** step time and **Up/Down** step the next dimension (such as level).
 - **Hover card**: the value with units and a color swatch, plus every coordinate (decoded dates, °N/°S, °E/°W, pressure levels with units).
 - **Colorbar**: a floating colorbar with editable limits. Click the bar for the colormap picker (16 colormaps from matplotlib, cmocean and ColorBrewer for now; more than 200 arrive in milestone 5).
-- **Line plot** for 1-D variables, or along any dimension (milestone 2 adds point picking and multiple series).
-- **Non-blocking**: all I/O runs on background threads. Large reads are split into blocks that can be cancelled, stale reads are cancelled when you move on, and a slice larger than the GPU's texture limit is read with a stride (lazy multi-resolution arrives in milestone 2).
+- **Several plots in one window**: panes tile freely. Split a pane right or below, drag a pane by its tab to move it beside, above or into another pane (as a tab), resize by dragging the gaps, and close it with its × button. Right-click a variable in the Data panel to open it in a new pane or add it to a line plot.
+- **Linked panes**: stepping time or level in one pane steps every linked pane. Panes match dimensions by name or kind and translate by coordinate value, so a daily file and an hourly file stay on the same date. The chain button in each pane's tab bar links or unlinks it.
+- **Line plots**: any number of series on one axis, with time series from different files lined up by date. Click a map to plot the time series at that point; Shift+drag to plot an area mean (weighted by cos(latitude) on lon/lat grids). Markers on the map match the series colors. Hover shows every series' value at that date, and a click on the line plot moves linked maps to that date. Scroll zooms, drag pans, double-click resets. Long series are drawn as a per-pixel min/max envelope. 1-D variables plot as profiles with sliders for their other dimensions.
+- **Lazy, multi-resolution reading**: a map never reads a whole variable. It asks for 256×256 tiles of the plane it shows, at the level whose cells match the screen's pixels: a coarse overview first (instant), then finer tiles for what is on screen as you zoom, then the neighbours and the next time step in the background. Tiles are built from chunk-aligned blocks, decoded once into a bounded LRU cache (1 GB by default; **Cache** in the top bar, or `--cache-mb`), so each compressed chunk is decompressed once however many tiles and zoom levels use it. While a new step loads, the previous one stays on screen.
+- **Non-blocking**: all I/O runs on background threads. Requests nobody needs any more (after a pan, zoom or step) are cancelled, and long series reads show progress and can be cancelled.
 - Dark (default) and light themes, an About dialog with licenses and shortcuts, and `firstlook info FILE` for an `ncdump -h`-style listing.
 
 ## Install
@@ -52,6 +55,7 @@ The first build compiles netCDF-C and HDF5 and takes a few minutes. Later builds
 
 ```bash
 firstlook                         # start empty: Open, drop files, or pick from Recent
+firstlook --cache-mb 4096 big.nc  # allow 4 GB of decoded data in memory
 firstlook a.nc b.nc data.h5       # open several files
 firstlook info file.nc            # print the structure (like ncdump -h) and exit
 firstlook agent --stdio           # remote data agent (milestone 3)
@@ -66,6 +70,11 @@ firstlook agent --stdio           # remote data agent (milestone 3)
 | Step time / level | Left/Right, Home/End / Up/Down, or the bottom timeline and the sliders in **Dimensions** |
 | Change colormap | Click the colorbar, or **Color → Colormap** |
 | Fix color limits | Type or drag the numbers at the colorbar's ends |
+| Time series at a point | Click the map (a line pane opens beside it) |
+| Area-mean time series | Shift+drag a box on the map |
+| Jump maps to a date | Click that date on a line plot (linked panes) |
+| New pane | The split buttons in a pane's tab bar, or right-click a variable → Open in a new pane |
+| Rearrange panes | Drag a pane's tab; drag the gaps between panes to resize |
 
 ## Use FirstLook on Bouchet from Windows
 
@@ -75,12 +84,14 @@ Remote mode (milestone 3) will let the desktop app on your laptop connect to Yal
 
 ```text
 crates/
-  core/      data model, CF decoding, DataSource trait, netCDF/HDF5 reader (netCDF-C, static)
+  core/      data model, CF decoding, DataSource trait, netCDF/HDF5 reader (netCDF-C, static),
+             block cache, multi-resolution tiles, series reads
   protocol/  versioned binary data protocol (milestone 3)
   render/    wgpu renderers (heatmap), colormaps, normalization
   app/       egui UI shared by desktop and browser
   agent/     `firstlook agent --stdio` (milestone 3)
   desktop/   the `firstlook` binary
+  bench/     `firstlook-bench`: synthetic multi-GB files and performance measurements
 scripts/     fixture, colormap and sample-download scripts
 tests/data/  small committed sample files (made by scripts/make_fixtures.py)
 ```
@@ -94,12 +105,24 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 ```
 
+### Benchmarks
+
+`firstlook-bench` writes synthetic chunked, compressed NetCDF-4 files (about 6 GB uncompressed; `--scale 2` doubles that) and measures them the way the app reads data. It reports open time (cold and warm OS cache), the time to a screen-sized overview, a time step, a full-resolution window, a point time series and an area mean, and the GPU frame time while panning. `--latency-ms`/`--mbps` emulate a remote link per tile request; milestone 3 adds the same run through the real agent.
+
+```bash
+cargo run --release -p firstlook-bench -- gen --dir bench-data
+cargo run --release -p firstlook-bench -- run --dir bench-data
+cargo run --release -p firstlook-bench -- run --dir bench-data --latency-ms 40 --mbps 100
+```
+
+See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for results.
+
 CI (GitHub Actions) builds and tests on Linux and Windows, checks formatting and clippy, checks that the shared crates compile for `wasm32`, and attaches release binaries to `v*` tags.
 
 ## Roadmap
 
 1. ✅ Workspace, NetCDF/HDF5 reading with CF decoding, variable browser, heatmap with hover readout
-2. Lazy chunked I/O with a bounded LRU cache, multi-resolution downsampling, a benchmark suite with multi-GB synthetic files, line plots with point picking, and **multi-panel views**: several plots of different data in one window (for example a heatmap with line plots beside it), in freely tiled panels (split, resize and drag, like an IDE), with time/level steps linked by default and cursor, pan/zoom and color-limit links available per panel
+2. ✅ Lazy chunked I/O with a bounded LRU cache, multi-resolution downsampling, a benchmark suite with multi-GB synthetic files, line plots with point picking, and **multi-panel views**: several plots of different data in one window (for example a heatmap with line plots beside it), in freely tiled panels (split, resize and drag, like an IDE), with time/level steps linked by default and cursor, pan/zoom and color-limit links available per panel
 3. Protocol crate, `firstlook agent`, and remote mode over SSH (connect dialog, Slurm launch, Duo/2FA, binary upload, remote file browser)
 4. **Analysis**: anomaly, differences, unit conversion, and **nth-order spatial and temporal derivatives (including mixed partials), gradient, divergence, vertical vorticity and full 3-D curl, in physical units on the sphere** (finite differences by default, spectral where valid; see [docs/DERIVATIVES.md](docs/DERIVATIVES.md)), computed on the agent for remote data
 5. Globe and map projections, coastlines, more than 200 colormaps, animation with remote prefetch

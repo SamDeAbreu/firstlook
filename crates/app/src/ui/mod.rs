@@ -2,14 +2,15 @@
 //! (center), status and stepping bar (bottom).
 
 mod about;
-mod axes;
+pub(crate) mod axes;
 mod bottom_bar;
-mod canvas;
 mod colorbar;
 mod controls;
 mod empty;
 mod hover;
-mod line;
+pub(crate) mod layout;
+pub(crate) mod line_view;
+mod map_view;
 mod notices;
 mod top_bar;
 mod tree;
@@ -27,7 +28,11 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
         .size_range(200.0..=600.0)
         .frame(widgets::side_frame(ui))
         .show(ui, |ui| tree::show(app, ui));
-    if app.plot.is_some() {
+    let has_content = !matches!(
+        app.focused_pane().map(|e| &e.pane),
+        None | Some(crate::panes::Pane::Empty)
+    ) || app.panes.len() > 1;
+    if has_content {
         egui::Panel::right("firstlook_controls")
             .resizable(true)
             .default_size(300.0)
@@ -38,10 +43,26 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(crate::theme::canvas_bg(ui.visuals().dark_mode)))
         .show(ui, |ui| {
-            if app.plot.is_some() {
-                canvas::show(app, ui);
-            } else {
+            let all_empty = app
+                .panes
+                .values()
+                .all(|e| matches!(e.pane, crate::panes::Pane::Empty));
+            if app.datasets.is_empty() && all_empty && app.panes.len() <= 1 {
                 empty::show(app, ui);
+            } else {
+                let mut shell = layout::Shell {
+                    panes: &mut app.panes,
+                    store: &mut app.store,
+                    colormaps: &app.colormaps,
+                    settings: &app.settings,
+                    requests: &mut app.requests,
+                    actions: &mut app.actions,
+                    hover: &mut app.hover,
+                    picker: &mut app.picker,
+                    focused: app.focused,
+                    has_data: !app.datasets.is_empty(),
+                };
+                app.tree.ui(&mut shell, ui);
             }
             notices::show(app, ui);
         });

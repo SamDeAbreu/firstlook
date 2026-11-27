@@ -7,14 +7,17 @@
 //! - [`backends`]: format readers (netCDF-C/HDF5 on native targets).
 
 pub mod backends;
+pub mod cache;
 pub mod cf;
 pub mod coords;
 pub mod error;
 pub mod model;
 pub mod open;
 pub mod selection;
+pub mod series;
 pub mod source;
 pub mod stats;
+pub mod tiles;
 
 pub use error::{Error, Result};
 pub use model::{AttrValue, Attribute, DType, DatasetMeta, Dimension, Group, Storage, Variable};

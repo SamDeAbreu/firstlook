@@ -68,6 +68,7 @@ pub fn show(app: &mut FirstLookApp, root: &mut Ui) {
                     {
                         app.show_about = !app.show_about;
                     }
+                    cache_menu(app, ui);
                     let dark = ui.visuals().dark_mode;
                     let (icon, label) = if dark {
                         (Icon::Moon, "Dark")
@@ -144,4 +145,41 @@ fn path_field(app: &mut FirstLookApp, ui: &mut Ui) {
             app.path_input.clear();
         }
     }
+}
+
+fn cache_menu(app: &mut FirstLookApp, ui: &mut Ui) {
+    let resp = icons::button(
+        ui,
+        Icon::Database,
+        Some("Cache"),
+        false,
+        "Memory used for decoded data, and its limit",
+    );
+    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.set_min_width(300.0);
+        let st = app.store.blocks.stats();
+        ui.label(RichText::new("Block cache").strong());
+        ui.label(firstlook_core::tiles::describe(&st));
+        ui.label(RichText::new(format!("{:.1} GB read from files so far", st.bytes_read as f64 / 1e9)).weak().small());
+        ui.add_space(4.0);
+        let mut mb = app.settings.cache_mb as f64;
+        let r = ui.add(
+            egui::Slider::new(&mut mb, 128.0..=65536.0)
+                .logarithmic(true)
+                .text("MB limit")
+                .custom_formatter(|v, _| format!("{:.0}", v)),
+        );
+        r.on_hover_text("Decoded chunks are kept up to this size and evicted least-recently-used first. Saved for next time.");
+        if (mb as usize) != app.settings.cache_mb {
+            app.set_cache_budget(mb as usize);
+        }
+        ui.add_space(4.0);
+        let (tb, tn) = app.store.tile_bytes();
+        ui.label(RichText::new("Tile cache").strong());
+        ui.label(format!("{:.0} MB in {tn} tiles · {:.0} ms per tile on average", tb as f64 / 1048576.0, app.store.mean_tile_ms()));
+        ui.add_space(6.0);
+        if ui.button("Clear caches").on_hover_text("Free all cached data; visible tiles are read again").clicked() {
+            app.store.clear();
+        }
+    });
 }

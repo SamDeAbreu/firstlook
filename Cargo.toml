@@ -7,6 +7,7 @@ members = [
     "crates/agent",
     "crates/app",
     "crates/desktop",
+    "crates/bench",
 ]
 default-members = ["crates/desktop"]
 

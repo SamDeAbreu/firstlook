@@ -28,6 +28,10 @@ pub enum Icon {
     Swap,
     Folder,
     Logo,
+    Link,
+    SplitRight,
+    SplitDown,
+    Database,
 }
 
 pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -233,6 +237,50 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(&[(10.5, 2.0), (13.5, 5.0), (10.5, 8.0)]);
             line(&[(13.5, 11.0), (2.5, 11.0)]);
             line(&[(5.5, 8.0), (2.5, 11.0), (5.5, 14.0)]);
+        }
+        Icon::Link => {
+            // Two interlocking chain links, diagonal.
+            let ring = |cx: f32, cy: f32| {
+                let n = 20;
+                let pts: Vec<Pos2> = (0..=n)
+                    .map(|i| {
+                        let t = i as f32 / n as f32 * TAU;
+                        let (x, y) = (3.6 * t.cos(), 2.0 * t.sin());
+                        let (c, s) = (0.785f32.cos(), 0.785f32.sin());
+                        at(cx + x * c - y * s, cy + x * s + y * c)
+                    })
+                    .collect();
+                p.add(Shape::line(pts, st));
+            };
+            ring(5.8, 10.2);
+            ring(10.2, 5.8);
+        }
+        Icon::SplitRight => {
+            let r = Rect::from_min_max(at(2.0, 3.0), at(14.0, 13.0));
+            p.rect_stroke(r, 1.5 * u, st, egui::StrokeKind::Middle);
+            line(&[(8.0, 3.0), (8.0, 13.0)]);
+            line(&[(10.2, 8.0), (12.8, 8.0)]);
+            line(&[(11.5, 6.7), (11.5, 9.3)]);
+        }
+        Icon::SplitDown => {
+            let r = Rect::from_min_max(at(2.0, 3.0), at(14.0, 13.0));
+            p.rect_stroke(r, 1.5 * u, st, egui::StrokeKind::Middle);
+            line(&[(2.0, 8.0), (14.0, 8.0)]);
+            line(&[(6.7, 10.8), (9.3, 10.8)]);
+            line(&[(8.0, 9.5), (8.0, 12.1)]);
+        }
+        Icon::Database => {
+            p.rect_stroke(
+                Rect::from_min_max(at(2.5, 3.0), at(13.5, 13.0)),
+                1.5 * u,
+                st,
+                egui::StrokeKind::Middle,
+            );
+            line(&[(2.5, 6.5), (13.5, 6.5)]);
+            line(&[(2.5, 9.8), (13.5, 9.8)]);
+            p.circle_filled(at(4.6, 4.8), 0.8 * u, color);
+            p.circle_filled(at(4.6, 8.1), 0.8 * u, color);
+            p.circle_filled(at(4.6, 11.4), 0.8 * u, color);
         }
         Icon::Logo => {
             // A tilted grid "lens": the FirstLook mark.

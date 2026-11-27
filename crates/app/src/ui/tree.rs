@@ -10,7 +10,7 @@ use firstlook_core::DatasetMeta;
 use firstlook_core::model::{Attribute, Group, Variable};
 
 enum Action {
-    Plot(DatasetId, String),
+    Plot(DatasetId, String, crate::Target),
     Select(DatasetId, String),
     Close(DatasetId),
 }
@@ -83,7 +83,13 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
                         });
                     }
                     let query = app.search.trim().to_lowercase();
-                    let plotted = app.plot.as_ref().map(|p| (p.dataset, p.var.path.clone()));
+                    let plotted = match app.focused_pane().map(|e| &e.pane) {
+                        Some(crate::panes::Pane::Map(m)) => Some((m.dataset, m.var.path.clone())),
+                        Some(crate::panes::Pane::Line(l)) => {
+                            l.primary().map(|s| (s.dataset, s.var.path.clone()))
+                        }
+                        _ => None,
+                    };
                     for ds in &app.datasets {
                         dataset_node(
                             ui,
@@ -100,7 +106,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
         });
 
     match action {
-        Some(Action::Plot(d, v)) => app.plot_variable(d, &v),
+        Some(Action::Plot(d, v, t)) => app.plot_variable(d, &v, t),
         Some(Action::Select(d, v)) => app.selected = Some((d, v)),
         Some(Action::Close(d)) => app.close_dataset(d),
         None => {}
@@ -269,11 +275,39 @@ fn variable_row(
     );
     if resp.clicked() {
         *action = Some(if v.dtype.is_numeric() && v.ndim() > 0 {
-            Action::Plot(id, v.path.clone())
+            Action::Plot(id, v.path.clone(), crate::Target::Focused)
         } else {
             Action::Select(id, v.path.clone())
         });
     }
+    let plottable = v.dtype.is_numeric() && v.ndim() > 0;
+    resp.context_menu(|ui| {
+        if !plottable {
+            ui.label(RichText::new("Not plottable").weak());
+            return;
+        }
+        let path = v.path.clone();
+        if ui.button("Show in the focused pane").clicked() {
+            *action = Some(Action::Plot(id, path.clone(), crate::Target::Focused));
+        }
+        if ui.button("Open in a new pane to the right").clicked() {
+            *action = Some(Action::Plot(
+                id,
+                path.clone(),
+                crate::Target::NewPane(egui_tiles::LinearDir::Horizontal),
+            ));
+        }
+        if ui.button("Open in a new pane below").clicked() {
+            *action = Some(Action::Plot(
+                id,
+                path.clone(),
+                crate::Target::NewPane(egui_tiles::LinearDir::Vertical),
+            ));
+        }
+        if ui.button("Add as a line series").clicked() {
+            *action = Some(Action::Plot(id, path, crate::Target::AddSeries));
+        }
+    });
     resp.on_hover_ui(|ui| {
         ui.label(RichText::new(v.display_name()).strong());
         ui.label(format!(
@@ -287,7 +321,7 @@ fn variable_row(
                 .join(" × ")
         ));
         if v.dtype.is_numeric() && v.ndim() > 0 {
-            ui.label(RichText::new("Click to plot").weak());
+            ui.label(RichText::new("Click to plot · right-click for more").weak());
         }
     });
 }

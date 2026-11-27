@@ -6,5 +6,5 @@ pub mod heatmap;
 pub mod norm;
 
 pub use colormap::{Colormap, ColormapKind, ColormapRegistry};
-pub use heatmap::{Grid2D, HeatmapPaint, HeatmapRenderer, HeatmapStyle};
+pub use heatmap::{Grid2D, HeatmapPaint, HeatmapRenderer, HeatmapStyle, TileDraw};
 pub use norm::{Norm, NormKind};

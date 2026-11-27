@@ -171,6 +171,8 @@ pub fn format_time(t: &CfTime, x: f64, res: TimeResolution) -> String {
 /// Format a number with precision suited to `step` (the spacing between
 /// neighbouring values).
 pub fn format_number(x: f64, step: f64) -> String {
+    // Never print "-0".
+    let x = if x == 0.0 { 0.0 } else { x };
     if x.is_nan() {
         return "NaN".into();
     }
@@ -196,11 +198,12 @@ pub fn format_number(x: f64, step: f64) -> String {
         decimals += 1;
     }
     let s = format!("{x:.decimals$}");
-    if s.contains('.') {
+    let s = if s.contains('.') {
         s.trim_end_matches('0').trim_end_matches('.').to_string()
     } else {
         s
-    }
+    };
+    if s == "-0" { "0".into() } else { s }
 }
 
 /// Format a data value for readouts: 4 significant digits.
@@ -327,6 +330,7 @@ mod tests {
         assert_eq!(format_number(12.30000001, 0.5), "12.3");
         assert_eq!(format_number(-89.5, 1.0), "-89.5");
         assert_eq!(format_number(100.0, 10.0), "100");
+        assert_eq!(format_number(-0.0, 1.0), "0");
         assert_eq!(format_data_value(273.1534), "273.2");
         assert_eq!(format_data_value(0.012345), "0.01235");
         assert_eq!(format_data_value(f64::NAN), "missing");

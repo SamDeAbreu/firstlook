@@ -18,12 +18,15 @@ struct Uniforms {
     levels: u32,    // 0 continuous
     flags: u32,     // bit0 reversed, bit1 sRGB target, bit2 smooth
     _pad: u32,
+    // Where the plane ends, in tile cells (partial coarse cells at the edge).
+    clip_max: vec2<f32>,
+    _pad2: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
-@group(0) @binding(1) var data_tex: texture_2d<f32>;
-@group(0) @binding(2) var cmap_tex: texture_2d<f32>;
-@group(0) @binding(3) var cmap_sampler: sampler;
+@group(0) @binding(1) var cmap_tex: texture_2d<f32>;
+@group(0) @binding(2) var cmap_sampler: sampler;
+@group(1) @binding(0) var data_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -110,7 +113,8 @@ fn sample_smooth(idx: vec2<f32>) -> f32 {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let idx = mix(u.view_min, u.view_max, in.uv);
-    if (idx.x < 0.0 || idx.y < 0.0 || idx.x >= u.data_size.x || idx.y >= u.data_size.y) {
+    if (idx.x < 0.0 || idx.y < 0.0 || idx.x >= u.data_size.x || idx.y >= u.data_size.y
+        || idx.x >= u.clip_max.x || idx.y >= u.clip_max.y) {
         discard;
     }
     var v: f32;

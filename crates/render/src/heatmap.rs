@@ -1,6 +1,11 @@
-//! GPU heatmap: values live in an `R32Float` texture; normalization and the
-//! colormap lookup run in the fragment shader, so changing color limits or
-//! colormaps costs no upload.
+//! GPU heatmap: values live in `R32Float` tile textures; normalization and
+//! the colormap lookup run in the fragment shader, so changing color limits
+//! or colormaps costs no upload.
+//!
+//! A paint draws any number of tiles (coarse levels first, finer on top),
+//! each with its own texture. Per-draw uniforms go into a ring buffer bound
+//! with dynamic offsets, so several panes can draw the same tile with
+//! different styles in one frame. Textures unused for a while are evicted.
 
 use crate::colormap::ColormapRegistry;
 use crate::norm::{Norm, NormKind};
@@ -9,14 +14,13 @@ use egui_wgpu::wgpu;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// A 2-D field ready for upload: `data[row * width + col]`, row 0 drawn at
-/// the top of the texture.
+/// A 2-D field ready for upload: `data[row * width + col]`.
 #[derive(Debug, Clone)]
 pub struct Grid2D {
     pub width: u32,
     pub height: u32,
     pub data: Arc<[f32]>,
-    /// Changes whenever `data` does; the renderer re-uploads on change.
+    /// Identifies the contents; a tile with the same id is never re-uploaded.
     pub version: u64,
 }
 
@@ -48,37 +52,59 @@ struct Uniforms {
     levels: u32,
     flags: u32,
     _pad: u32,
+    clip_max: [f32; 2],
+    _pad2: [f32; 2],
 }
 
-/// One heatmap draw, handed to egui as a paint callback.
-pub struct HeatmapPaint {
-    pub layer: u64,
+/// One tile to draw: its data (uploaded once per `grid.version`) and the
+/// window of the tile, in tile cells, that the callback rect shows.
+#[derive(Debug, Clone)]
+pub struct TileDraw {
     pub grid: Grid2D,
-    /// Visible window in index space (x: columns, y: rows from the top).
     pub view_min: [f32; 2],
     pub view_max: [f32; 2],
+    /// Plane edge in tile cells; cells beyond it are not drawn.
+    pub clip_max: [f32; 2],
+}
+
+/// One heatmap paint, handed to egui as a paint callback.
+pub struct HeatmapPaint {
+    /// Unique per paint in a frame (e.g. the pane id).
+    pub paint_id: u64,
+    /// Drawn in order: coarse first, finer on top.
+    pub tiles: Vec<TileDraw>,
     pub style: HeatmapStyle,
 }
 
-struct Layer {
-    version: u64,
-    size: (u32, u32),
+struct TileTex {
     texture: wgpu::Texture,
-    uniforms: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    bytes: u64,
+    last_used: u64,
 }
 
-/// Pipeline, colormap atlas and per-layer textures. Lives in egui-wgpu's
+/// Uniform ring: 256-byte slots (the dynamic-offset alignment).
+const SLOT: u64 = 256;
+const SLOTS: u64 = 4096;
+/// GPU memory kept for tile textures before least-recently-used eviction.
+const TEXTURE_BUDGET: u64 = 512 << 20;
+
+/// Pipeline, colormap atlas and tile textures. Lives in egui-wgpu's
 /// `CallbackResources`.
 pub struct HeatmapRenderer {
     pipeline: wgpu::RenderPipeline,
-    bind_layout: wgpu::BindGroupLayout,
-    cmap_view: wgpu::TextureView,
-    sampler: wgpu::Sampler,
+    tile_layout: wgpu::BindGroupLayout,
+    shared_bind: wgpu::BindGroup,
+    uniforms: wgpu::Buffer,
     cmap_rows: u32,
     srgb_target: bool,
     max_texture: u32,
-    layers: HashMap<u64, Layer>,
+    tiles: HashMap<u64, TileTex>,
+    tex_bytes: u64,
+    frame: u64,
+    new_frame: bool,
+    next_slot: u64,
+    slots: HashMap<(u64, usize), u32>,
 }
 
 impl HeatmapRenderer {
@@ -98,31 +124,23 @@ impl HeatmapRenderer {
             label: Some("heatmap.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/heatmap.wgsl").into()),
         });
-        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("heatmap"),
+        let shared_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("heatmap shared"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<Uniforms>() as u64
+                        ),
                     },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
@@ -132,16 +150,29 @@ impl HeatmapRenderer {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 3,
+                    binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
         });
+        let tile_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("heatmap tile"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("heatmap"),
-            bind_group_layouts: &[Some(&bind_layout)],
+            bind_group_layouts: &[Some(&shared_layout), Some(&tile_layout)],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -212,15 +243,49 @@ impl HeatmapRenderer {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
         });
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("heatmap uniform ring"),
+            size: SLOT * SLOTS,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let cmap_view = cmap_tex.create_view(&Default::default());
+        let shared_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("heatmap shared"),
+            layout: &shared_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &uniforms,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(std::mem::size_of::<Uniforms>() as u64),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&cmap_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
         HeatmapRenderer {
             pipeline,
-            bind_layout,
-            cmap_view: cmap_tex.create_view(&Default::default()),
-            sampler,
+            tile_layout,
+            shared_bind,
+            uniforms,
             cmap_rows: rows,
             srgb_target: target.is_srgb(),
             max_texture: device.limits().max_texture_dimension_2d,
-            layers: HashMap::new(),
+            tiles: HashMap::new(),
+            tex_bytes: 0,
+            frame: 0,
+            new_frame: true,
+            next_slot: 0,
+            slots: HashMap::new(),
         }
     }
 
@@ -229,80 +294,40 @@ impl HeatmapRenderer {
         self.max_texture
     }
 
-    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layer: u64, grid: &Grid2D) {
+    /// Tile textures resident on the GPU and their bytes.
+    pub fn resident(&self) -> (usize, u64) {
+        (self.tiles.len(), self.tex_bytes)
+    }
+
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &Grid2D) {
         let (w, h) = (grid.width.max(1), grid.height.max(1));
         if (w as usize) * (h as usize) != grid.data.len()
             || w > self.max_texture
             || h > self.max_texture
         {
             log::error!(
-                "heatmap grid {w}x{h} does not fit ({} values)",
+                "heatmap tile {w}x{h} does not fit ({} values)",
                 grid.data.len()
             );
             return;
         }
-        let needs_new = self.layers.get(&layer).is_none_or(|l| l.size != (w, h));
-        if needs_new {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("heatmap data"),
-                size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("heatmap uniforms"),
-                size: std::mem::size_of::<Uniforms>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let view = texture.create_view(&Default::default());
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("heatmap"),
-                layout: &self.bind_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniforms.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&self.cmap_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                ],
-            });
-            self.layers.insert(
-                layer,
-                Layer {
-                    version: u64::MAX,
-                    size: (w, h),
-                    texture,
-                    uniforms,
-                    bind_group,
-                },
-            );
-        }
-        let Some(l) = self.layers.get_mut(&layer) else {
-            return;
-        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("heatmap tile"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &l.texture,
+                texture: &texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -319,18 +344,54 @@ impl HeatmapRenderer {
                 depth_or_array_layers: 1,
             },
         );
-        l.version = grid.version;
+        let view = texture.create_view(&Default::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("heatmap tile"),
+            layout: &self.tile_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            }],
+        });
+        let bytes = w as u64 * h as u64 * 4;
+        self.tex_bytes += bytes;
+        self.tiles.insert(
+            grid.version,
+            TileTex {
+                texture,
+                bind_group,
+                bytes,
+                last_used: self.frame,
+            },
+        );
     }
 
-    /// Drop GPU resources of layers no longer drawn.
-    pub fn retain_layers(&mut self, keep: impl Fn(u64) -> bool) {
-        self.layers.retain(|id, _| keep(*id));
+    /// Evict least-recently-drawn tiles beyond the budget (never ones drawn
+    /// this frame).
+    fn evict(&mut self) {
+        if self.tex_bytes <= TEXTURE_BUDGET {
+            return;
+        }
+        let mut by_age: Vec<(u64, u64)> = self
+            .tiles
+            .iter()
+            .map(|(id, t)| (t.last_used, *id))
+            .collect();
+        by_age.sort_unstable();
+        for (used, id) in by_age {
+            if self.tex_bytes <= TEXTURE_BUDGET * 3 / 4 || used >= self.frame {
+                break;
+            }
+            if let Some(t) = self.tiles.remove(&id) {
+                self.tex_bytes -= t.bytes;
+                t.texture.destroy();
+            }
+        }
     }
 }
 
-fn uniforms_for(p: &HeatmapPaint, rows: u32, srgb: bool) -> Uniforms {
-    let s = &p.style;
-    let n = &s.norm;
+fn uniforms_for(style: &HeatmapStyle, t: &TileDraw, rows: u32, srgb: bool) -> Uniforms {
+    let n = &style.norm;
     let fwd = |v: f64| -> f32 {
         (match n.kind {
             NormKind::Linear => v,
@@ -339,29 +400,31 @@ fn uniforms_for(p: &HeatmapPaint, rows: u32, srgb: bool) -> Uniforms {
         }) as f32
     };
     let mut flags = 0;
-    if s.reversed {
+    if style.reversed {
         flags |= 1;
     }
     if srgb {
         flags |= 2;
     }
-    if s.smooth {
+    if style.smooth {
         flags |= 4;
     }
     Uniforms {
-        view_min: p.view_min,
-        view_max: p.view_max,
-        data_size: [p.grid.width as f32, p.grid.height as f32],
+        view_min: t.view_min,
+        view_max: t.view_max,
+        data_size: [t.grid.width as f32, t.grid.height as f32],
         frange: [fwd(n.effective_vmin()), fwd(n.vmax)],
-        nan_color: s.nan_color,
-        cmap_row: s.cmap_row.min(rows - 1) as f32,
+        nan_color: style.nan_color,
+        cmap_row: style.cmap_row.min(rows - 1) as f32,
         cmap_rows: rows as f32,
-        opacity: s.opacity.clamp(0.0, 1.0),
+        opacity: style.opacity.clamp(0.0, 1.0),
         linthresh: n.linthresh.max(1e-30) as f32,
         scale: n.kind.as_u32(),
         levels: n.levels,
         flags,
         _pad: 0,
+        clip_max: t.clip_max,
+        _pad2: [0.0; 2],
     }
 }
 
@@ -377,16 +440,44 @@ impl egui_wgpu::CallbackTrait for HeatmapPaint {
         let Some(r) = resources.get_mut::<HeatmapRenderer>() else {
             return vec![];
         };
-        let stale = r
-            .layers
-            .get(&self.layer)
-            .is_none_or(|l| l.version != self.grid.version);
-        if stale {
-            r.upload(device, queue, self.layer, &self.grid);
+        if r.new_frame {
+            r.new_frame = false;
+            r.frame += 1;
+            r.next_slot = 0;
+            r.slots.clear();
         }
-        let u = uniforms_for(self, r.cmap_rows, r.srgb_target);
-        if let Some(l) = r.layers.get(&self.layer) {
-            queue.write_buffer(&l.uniforms, 0, bytemuck::bytes_of(&u));
+        for (i, t) in self.tiles.iter().enumerate() {
+            if !r.tiles.contains_key(&t.grid.version) {
+                r.upload(device, queue, &t.grid);
+            }
+            let frame = r.frame;
+            let Some(tex) = r.tiles.get_mut(&t.grid.version) else {
+                continue;
+            };
+            tex.last_used = frame;
+            if r.next_slot >= SLOTS {
+                log::warn!("heatmap: more than {SLOTS} tile draws in one frame");
+                break;
+            }
+            let slot = r.next_slot;
+            r.next_slot += 1;
+            let u = uniforms_for(&self.style, t, r.cmap_rows, r.srgb_target);
+            queue.write_buffer(&r.uniforms, slot * SLOT, bytemuck::bytes_of(&u));
+            r.slots.insert((self.paint_id, i), slot as u32);
+        }
+        r.evict();
+        vec![]
+    }
+
+    fn finish_prepare(
+        &self,
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        _encoder: &mut wgpu::CommandEncoder,
+        resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if let Some(r) = resources.get_mut::<HeatmapRenderer>() {
+            r.new_frame = true;
         }
         vec![]
     }
@@ -400,15 +491,18 @@ impl egui_wgpu::CallbackTrait for HeatmapPaint {
         let Some(r) = resources.get::<HeatmapRenderer>() else {
             return;
         };
-        let Some(l) = r.layers.get(&self.layer) else {
-            return;
-        };
-        if l.version != self.grid.version {
-            return;
-        }
         pass.set_pipeline(&r.pipeline);
-        pass.set_bind_group(0, &l.bind_group, &[]);
-        pass.draw(0..3, 0..1);
+        for (i, t) in self.tiles.iter().enumerate() {
+            let (Some(slot), Some(tex)) = (
+                r.slots.get(&(self.paint_id, i)),
+                r.tiles.get(&t.grid.version),
+            ) else {
+                continue;
+            };
+            pass.set_bind_group(0, &r.shared_bind, &[slot * SLOT as u32]);
+            pass.set_bind_group(1, &tex.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
     }
 }
 
@@ -416,8 +510,9 @@ impl egui_wgpu::CallbackTrait for HeatmapPaint {
 mod tests {
     #[test]
     fn uniform_layout_is_std140_sized() {
-        // 4 vec2 (32) + vec4 (16) + 8 scalars (32) = 80, a multiple of 16.
-        assert_eq!(std::mem::size_of::<super::Uniforms>(), 80);
+        // 4 vec2 (32) + vec4 (16) + 8 scalars (32) + 2 vec2 (16) = 96.
+        assert_eq!(std::mem::size_of::<super::Uniforms>(), 96);
+        const { assert!(96 <= super::SLOT) };
     }
 
     #[test]
