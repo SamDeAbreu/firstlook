@@ -2,6 +2,7 @@
 //! machine (replaced on reconnect); a [`RemoteSource`] is a file there.
 
 use crate::session::Session;
+use firstlook_core::analysis::DerivedSpec;
 use firstlook_core::model::{DatasetMeta, Variable};
 use firstlook_core::selection::Hyperslab;
 use firstlook_core::source::next_uid;
@@ -91,9 +92,10 @@ impl RemoteHost {
                 host: self.name.clone(),
                 path: path.to_string(),
             },
-            meta: Arc::new(meta),
+            meta: RwLock::new(Arc::new(meta)),
             uid: next_uid(),
             handle: Mutex::new((self.generation(), handle)),
+            defined: Mutex::new(Vec::new()),
         }))
     }
 }
@@ -119,10 +121,13 @@ pub struct RemoteSource {
     pub host: Arc<RemoteHost>,
     pub path: String,
     location: Location,
-    meta: Arc<DatasetMeta>,
+    meta: RwLock<Arc<DatasetMeta>>,
     uid: u64,
     /// (connection generation, server handle).
     handle: Mutex<(u64, Handle)>,
+    /// Derived variables defined on the agent, in order, with their final
+    /// names, so a reconnect can define them again.
+    defined: Mutex<Vec<DerivedSpec>>,
 }
 
 impl RemoteSource {
@@ -135,6 +140,19 @@ impl RemoteSource {
         if h.0 != generation {
             let (handle, _) = open_on(&s, &self.path)?;
             *h = (generation, handle);
+            // A new agent knows nothing of our derived variables.
+            for spec in self.defined.lock().iter() {
+                let r = s.call(
+                    Request::Define {
+                        handle,
+                        spec: spec.clone(),
+                    },
+                    &CancelToken::new(),
+                );
+                if let Err(e) = r {
+                    log::warn!("could not re-create {} after reconnecting: {e}", spec.name);
+                }
+            }
         }
         Ok((s, h.1))
     }
@@ -170,7 +188,43 @@ impl DataSource for RemoteSource {
     }
 
     fn metadata(&self) -> Arc<DatasetMeta> {
-        self.meta.clone()
+        self.meta.read().clone()
+    }
+
+    fn define(&self, spec: &DerivedSpec) -> Result<Variable> {
+        let var = match self.call(
+            |handle| Request::Define {
+                handle,
+                spec: spec.clone(),
+            },
+            &CancelToken::new(),
+        )? {
+            Response::Defined(v) => v,
+            _ => return Err(Error::Other("unexpected reply".into())),
+        };
+        let mut meta = (**self.meta.read()).clone();
+        meta.insert_variable(var.clone());
+        *self.meta.write() = Arc::new(meta);
+        let mut spec = spec.clone();
+        spec.name = var.name.clone();
+        self.defined.lock().push(spec);
+        Ok(var)
+    }
+
+    fn remove_derived(&self, path: &str) -> Result<()> {
+        self.call(
+            |handle| Request::Undefine {
+                handle,
+                path: path.to_string(),
+            },
+            &CancelToken::new(),
+        )?;
+        let mut meta = (**self.meta.read()).clone();
+        meta.remove_variable(path);
+        *self.meta.write() = Arc::new(meta);
+        let name = path.rsplit('/').next().unwrap_or(path);
+        self.defined.lock().retain(|s| s.name != name);
+        Ok(())
     }
 
     fn read_f32(&self, var: &str, slab: &Hyperslab, cancel: &CancelToken) -> Result<NdArray<f32>> {

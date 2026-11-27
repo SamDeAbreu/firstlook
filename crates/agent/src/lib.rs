@@ -5,6 +5,7 @@
 //! Requests run concurrently on a worker pool; each can be cancelled by id.
 //! Nothing but protocol frames is ever written to stdout (logs go to stderr).
 
+use firstlook_core::analysis::{DerivedSource, Resolver};
 use firstlook_core::coords::read_decoded_f32;
 use firstlook_core::open::open_path;
 use firstlook_core::series::{area_mean_series, point_series};
@@ -149,7 +150,12 @@ impl State {
             Request::ListDir { path } => list_dir(&expand(&path))?,
             Request::Open { path } => {
                 let p = expand(&path);
-                let src = open_path(&p).map_err(from_core)?;
+                let base = open_path(&p).map_err(from_core)?;
+                // Derived variables are computed here, next to the data;
+                // differences against other files open them on this machine.
+                let resolver: Resolver = Arc::new(|file: &str| open_path(&expand(file)));
+                let src: SharedSource =
+                    Arc::new(DerivedSource::new(base, self.cache.clone(), Some(resolver)));
                 let meta = (*src.metadata()).clone();
                 let mut next = self.next.lock();
                 *next += 1;
@@ -247,6 +253,15 @@ impl State {
                 let v = self.var(&src, &var)?;
                 let a = read_decoded_f32(src.as_ref(), &v, &slab, cancel).map_err(from_core)?;
                 Response::Stats(Stats::of(&a.data))
+            }
+            Request::Define { handle, spec } => {
+                let src = self.source(handle)?;
+                Response::Defined(src.define(&spec).map_err(from_core)?)
+            }
+            Request::Undefine { handle, path } => {
+                let src = self.source(handle)?;
+                src.remove_derived(&path).map_err(from_core)?;
+                Response::Ok
             }
             Request::SetCache { bytes } => {
                 self.cache.set_budget(bytes as usize);

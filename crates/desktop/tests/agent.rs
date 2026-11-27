@@ -294,3 +294,119 @@ fn reconnect_reopens_files() {
         .unwrap();
     assert_eq!(a.data.len(), 18);
 }
+
+#[test]
+fn derived_variables_are_computed_on_the_agent() {
+    use firstlook_core::analysis::{DerivedSource, DerivedSpec, Method, Op, Step};
+    let (s, mut t) = connect(true);
+    let host = RemoteHost::new("test");
+    host.set_session(s);
+    let path = format!("{}/cf_basic.nc", data_dir());
+    let remote = host.open(&path).unwrap();
+    let local = DerivedSource::new(
+        open_path(std::path::Path::new(&path)).unwrap(),
+        new_block_cache(64 << 20),
+        None,
+    );
+    let spec = DerivedSpec {
+        name: String::new(),
+        op: Op::Derivative {
+            var: "/sst".into(),
+            steps: vec![Step {
+                dim: "lon".into(),
+                order: 1,
+            }],
+            method: Method::FiniteDifference,
+            accuracy: 4,
+        },
+    };
+    let rv = remote.define(&spec).unwrap();
+    let lv = local.define(&spec).unwrap();
+    assert_eq!(rv, lv);
+    assert_eq!(rv.units(), Some("degC m-1"));
+    assert!(remote.metadata().variable(&rv.path).is_some());
+
+    // Tiles of the derived variable, computed remotely, equal local ones.
+    let key = TileKey {
+        plane: PlaneKey {
+            source: remote.uid(),
+            var: rv.path.clone(),
+            x_dim: 2,
+            y_dim: 1,
+            fixed: vec![2, 0, 0],
+        },
+        level: 0,
+        tx: 0,
+        ty: 0,
+    };
+    let rt = remote
+        .server_ops()
+        .unwrap()
+        .tile(&rv, &key, &CancelToken::new())
+        .unwrap();
+    let mut lkey = key.clone();
+    lkey.plane.source = local.uid();
+    let lt = get_tile(
+        &local,
+        &new_block_cache(16 << 20),
+        &lv,
+        &lkey,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert!(
+        rt.data
+            .iter()
+            .zip(lt.data.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+    assert!(rt.data.iter().any(|v| v.is_finite() && *v != 0.0));
+
+    // Errors come back as errors.
+    let bad = DerivedSpec {
+        name: String::new(),
+        op: Op::Derivative {
+            var: "/sst".into(),
+            steps: vec![Step {
+                dim: "lat".into(),
+                order: 1,
+            }],
+            method: Method::Spectral { filter: false },
+            accuracy: 2,
+        },
+    };
+    assert!(
+        remote
+            .define(&bad)
+            .unwrap_err()
+            .to_string()
+            .contains("periodic")
+    );
+
+    // After a reconnect the variable is defined again on the new agent.
+    t.child.kill().unwrap();
+    let _ = t.child.wait();
+    std::thread::sleep(Duration::from_millis(200));
+    let (s2, _t2) = connect(false);
+    host.set_session(s2);
+    let slab = Hyperslab(vec![
+        DimSlice::index(0),
+        DimSlice::full(18),
+        DimSlice::full(36),
+    ]);
+    let a = remote
+        .read_f32(&rv.path, &slab, &CancelToken::new())
+        .unwrap();
+    let b = local
+        .read_f32(&lv.path, &slab, &CancelToken::new())
+        .unwrap();
+    assert!(
+        a.data
+            .iter()
+            .zip(b.data.iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits())
+    );
+
+    remote.remove_derived(&rv.path).unwrap();
+    assert!(remote.metadata().variable(&rv.path).is_none());
+}

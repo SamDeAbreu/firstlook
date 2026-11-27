@@ -347,6 +347,28 @@ impl DatasetMeta {
     pub fn total_variables(&self) -> usize {
         self.all_variables().count()
     }
+
+    /// Add (or replace) `var` in the group its path names.
+    pub fn insert_variable(&mut self, var: Variable) {
+        let group = parent_path(&var.path);
+        if let Some(g) = find_group_mut(&mut self.root, &group) {
+            g.variables.retain(|v| v.path != var.path);
+            g.variables.push(var);
+        }
+    }
+
+    pub fn remove_variable(&mut self, path: &str) {
+        if let Some(g) = find_group_mut(&mut self.root, &parent_path(path)) {
+            g.variables.retain(|v| v.path != path);
+        }
+    }
+}
+
+fn find_group_mut<'a>(g: &'a mut Group, path: &str) -> Option<&'a mut Group> {
+    if g.path == path {
+        return Some(g);
+    }
+    g.groups.iter_mut().find_map(|c| find_group_mut(c, path))
 }
 
 /// `/a/b/c` -> `/a/b`; `/c` -> `/`.

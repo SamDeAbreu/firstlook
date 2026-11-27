@@ -2,7 +2,9 @@
 
 use crate::Floats;
 use crate::frame::{FrameError, read_frame, write_frame};
+use firstlook_core::analysis::DerivedSpec;
 use firstlook_core::model::DatasetMeta;
+use firstlook_core::model::Variable;
 use firstlook_core::selection::Hyperslab;
 use firstlook_core::stats::Stats;
 use firstlook_core::tiles::{TileKey, TileStats};
@@ -83,6 +85,16 @@ pub enum Request {
     SetCache {
         bytes: u64,
     },
+    /// Add a derived variable to an open dataset (computed on the agent).
+    Define {
+        handle: Handle,
+        spec: DerivedSpec,
+    },
+    /// Remove a derived variable.
+    Undefine {
+        handle: Handle,
+        path: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -152,6 +164,8 @@ pub enum Response {
     Tile(WireTile),
     Series(Floats),
     Stats(Stats),
+    /// Metadata of a newly defined derived variable.
+    Defined(Variable),
     Ok,
     Error {
         kind: ErrorKind,

@@ -18,8 +18,7 @@ use super::units::{self, Units};
 use super::{Component, DERIVED_ATTR, DerivedSpec, Field, Method, Op, Step};
 use crate::error::{Error, Result};
 use crate::model::{
-    AttrValue, Attribute, DType, DatasetMeta, Dimension, Group, Storage, Variable, join_path,
-    parent_path,
+    AttrValue, Attribute, DType, DatasetMeta, Dimension, Storage, Variable, join_path, parent_path,
 };
 use crate::selection::Hyperslab;
 use crate::source::{CancelToken, DataSource, Location, NdArray, SharedSource};
@@ -1155,24 +1154,11 @@ fn gather(
 }
 
 fn insert_var(meta: &mut DatasetMeta, var: Variable) {
-    let group = parent_path(&var.path);
-    if let Some(g) = find_group(&mut meta.root, &group) {
-        g.variables.retain(|v| v.path != var.path);
-        g.variables.push(var);
-    }
+    meta.insert_variable(var);
 }
 
 fn remove_var(meta: &mut DatasetMeta, path: &str) {
-    if let Some(g) = find_group(&mut meta.root, &parent_path(path)) {
-        g.variables.retain(|v| v.path != path);
-    }
-}
-
-fn find_group<'a>(g: &'a mut Group, path: &str) -> Option<&'a mut Group> {
-    if g.path == path {
-        return Some(g);
-    }
-    g.groups.iter_mut().find_map(|c| find_group(c, path))
+    meta.remove_variable(path);
 }
 
 fn unique_name(meta: &DatasetMeta, group: &str, name: &str) -> String {
