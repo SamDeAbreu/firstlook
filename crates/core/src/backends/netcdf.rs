@@ -537,7 +537,8 @@ impl DataSource for NetcdfSource {
 
 fn path_to_cstring(path: &Path) -> Result<CString> {
     // netCDF-C expects UTF-8 paths on every platform (it converts to wide
-    // strings on Windows itself).
+    // strings on Windows itself). It cannot open `\\?\` verbatim paths.
+    let path = &crate::open::simplify_path(path);
     let s = path.to_str().ok_or_else(|| Error::Open {
         path: path.display().to_string(),
         reason: "path is not valid UTF-8".into(),

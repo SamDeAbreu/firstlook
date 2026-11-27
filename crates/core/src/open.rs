@@ -90,3 +90,46 @@ fn open_netcdf(path: &Path) -> Result<SharedSource> {
         path.display()
     )))
 }
+
+/// `path` without Windows' `\\?\` "verbatim" prefix (which
+/// `std::fs::canonicalize` adds and netCDF-C cannot open): `\\?\C:\x`
+/// becomes `C:\x` and `\\?\UNC\server\share` becomes `\\server\share`.
+/// Other paths are returned unchanged.
+pub fn simplify_path(path: &std::path::Path) -> std::path::PathBuf {
+    let Some(s) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}").into();
+    }
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.into(),
+        _ => path.to_path_buf(),
+    }
+}
+
+#[cfg(test)]
+mod simplify_tests {
+    use super::simplify_path;
+    use std::path::Path;
+
+    #[test]
+    fn strips_verbatim_prefixes() {
+        assert_eq!(
+            simplify_path(Path::new(r"\\?\D:\a\b.nc")),
+            Path::new(r"D:\a\b.nc")
+        );
+        assert_eq!(
+            simplify_path(Path::new(r"\\?\UNC\srv\share\x")),
+            Path::new(r"\\srv\share\x")
+        );
+        assert_eq!(
+            simplify_path(Path::new("/home/u/x.nc")),
+            Path::new("/home/u/x.nc")
+        );
+        assert_eq!(
+            simplify_path(Path::new(r"\\?\GLOBALROOT\x")),
+            Path::new(r"\\?\GLOBALROOT\x")
+        );
+    }
+}

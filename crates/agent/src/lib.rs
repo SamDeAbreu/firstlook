@@ -293,7 +293,9 @@ fn list_dir(path: &Path) -> Result<Response, Fail> {
             .cmp(&a.is_dir)
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical = std::fs::canonicalize(path)
+        .map(|p| firstlook_core::open::simplify_path(&p))
+        .unwrap_or_else(|_| path.to_path_buf());
     Ok(Response::Dir {
         path: canonical.to_string_lossy().into_owned(),
         entries,

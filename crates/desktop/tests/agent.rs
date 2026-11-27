@@ -17,6 +17,7 @@ fn data_dir() -> String {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/data")
         .canonicalize()
+        .map(|p| firstlook_core::open::simplify_path(&p))
         .unwrap()
         .to_string_lossy()
         .into_owned()
@@ -71,7 +72,7 @@ fn handshake_list_and_ping() {
     let host = RemoteHost::new("test");
     host.set_session(s.clone());
     let (path, entries) = host.list_dir(&data_dir()).unwrap();
-    assert!(path.ends_with("tests/data"));
+    assert!(path.replace('\\', "/").ends_with("tests/data"), "{path}");
     let nc = entries
         .iter()
         .find(|e| e.name == "cf_basic.nc")

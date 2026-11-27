@@ -36,7 +36,7 @@ jobs:
         shell: bash
         run: scripts/fetch_samples.sh
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
       - name: Remote mode over real SSH (local cluster-like sshd)
         if: runner.os == 'Linux'
         run: |
