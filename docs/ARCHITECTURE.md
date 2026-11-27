@@ -63,6 +63,25 @@ Panes report what they want as `Action`s, and the app applies them after drawing
 
 The canvas works in *source index space*: cell `i` spans `[i, i+1)`. A `Mapping` converts between screen points and indices with per-axis signs, so that coordinates always grow rightward and upward whatever their storage order. Tick labels are computed in coordinate space (calendar-aware for time, degree-friendly for lon/lat) and placed through `Coord::index_of`.
 
+## Derived variables
+
+```text
+FirstLookApp ── Derive dialog ── DerivedSpec (serde) ── DataSource::define(spec) ──▶ Variable
+   local file:  DerivedSource(NetcdfSource)  ── evaluates here
+   remote file: RemoteSource ── Request::Define ──▶ agent: DerivedSource(NetcdfSource) ── evaluates there
+```
+
+`analysis::DerivedSource` wraps any source. Its metadata lists the stored variables plus the derived ones, placed in the group of their input with the same dimensions and chunk shape. To the rest of the app (tiles, series, the block cache, the agent) a derived variable is just another variable.
+
+`read_f32` on a derived variable evaluates its operator for exactly the requested region:
+1. Each operator asks its inputs for the region it needs. A derivative along a dimension extends the region by its stencil halo, wrapping around periodic longitude and clipped at other edges.
+2. Inputs, stored or derived, are gathered from the shared `BlockCache`. A derivative block re-uses its neighbours' decoded blocks, and derived blocks are cached like stored ones.
+3. Finite differences (`fd.rs`) or FFTs (`spectral.rs`) run on the region in f64, then metric factors are applied (`1/(a cos φ)`, `1/a`) and the result is cropped to the request.
+
+Evaluating per block gives the same values as evaluating the whole field. The coordinates behind each dimension (`geometry.rs`) are read once per variable: radians on the sphere, metres, pascals, or calendar-aware time.
+
+`RemoteSource::define` sends the spec to the agent, adds the returned `Variable` to its metadata, and records the spec. After a reconnect it defines everything again on the new agent before the next read. Differences between files open the second file through a `Resolver`: `open_path` on the machine holding the data.
+
 ## Remote mode
 
 ```text

@@ -30,3 +30,55 @@ Both methods get unit tests against analytic fields (e.g. sin λ cos φ on the s
 ## Agreed scope
 
 The full set: nth-order derivatives along any spatial or time axis, mixed partials (such as ∂²/∂x∂t), gradient, divergence, vertical vorticity from (u, v), and full 3-D curl when a vertical component exists. All are in physical units on the sphere.
+
+## As built (milestone 4)
+
+Everything below is in `crates/core/src/analysis/`. The tests are in `crates/core/tests/derived.rs` and the unit tests of `fd.rs`, `spectral.rs` and `units.rs`.
+
+### Operators
+
+| Operator | Formula on a longitude/latitude grid | Units (example) |
+|---|---|---|
+| Derivative, any order along any axis | ∂ⁿf/∂xⁿ = (a cos φ)⁻ⁿ ∂ⁿf/∂λⁿ, ∂ⁿf/∂yⁿ = a⁻ⁿ ∂ⁿf/∂φⁿ, ∂ⁿf/∂tⁿ in the file's calendar | K m-1, K m-2, K day-1 |
+| Mixed partials (up to four steps, e.g. ∂²/∂x∂t) | the steps applied in turn, each to the previous result | K m-1 h-1 |
+| Gradient component, gradient magnitude | ∂f/∂x, ∂f/∂y, √((∂f/∂x)² + (∂f/∂y)²) | K m-1 |
+| Divergence | (∂u/∂λ + ∂(v cos φ)/∂φ) / (a cos φ) | s-1 |
+| Vertical vorticity | (∂v/∂λ − ∂(u cos φ)/∂φ) / (a cos φ) | s-1 |
+| 3-D curl, one component | (∂w/∂y − ∂v/∂z, ∂u/∂z − ∂w/∂x, ζ), with the shallow-atmosphere approximation (no 1/r terms) | s-1, or m s-1 Pa-1 on pressure levels |
+| Mean along a dimension | NaN-skipping mean; the dimension keeps length 1 | as input |
+| Anomaly | f − mean along a dimension (the mean is cached as a hidden variable) | as input |
+| Difference | a − b, b from the same file or another open file on the same machine | as a |
+| Unit conversion | scale · f + offset, with presets (K → °C, Pa → hPa, kg m-2 s-1 → mm day-1, …) | chosen |
+
+On other grids (projected x/y, model levels, depth) the same operators use the coordinate values: lengths are converted to metres (m, km, cm, mm) and pressures to pascals (Pa, hPa, mbar, dbar, bar). Other coordinates are used in their own units, and dimensions without a coordinate variable use the index. Every operator composes with every other: a derived variable can be the input of the next one, such as the anomaly of a vorticity or a conversion of a gradient.
+
+### Finite differences
+
+- Weights come from Fornberg's algorithm on the actual coordinate values, so non-uniform grids (Gaussian latitudes, stretched levels, calendar months) are handled exactly. On uniform axes one set of weights is shared.
+- A derivative of order n at accuracy p (2, 4 or 6) uses the centred stencil of 2⌊(n+1)/2⌋ − 1 + p points.
+- Near an edge or a missing value the stencil slides to one side, keeping its size. If no window fits, an (n+1)-point stencil is tried, and otherwise the result is missing. Missing values therefore stay local: only points whose every possible stencil touches a gap become missing.
+- The choice of stencil for a point depends only on data within `halo = stencil − 1` points of it. Each block is computed from its input plus that halo, so tiles match a whole-field computation (`blocks_and_sub_windows_agree_with_whole_reads`).
+- On a global, uniformly spaced longitude axis the halo wraps around the date line, so there is no seam (`periodic_longitude_has_no_seam`).
+- Time positions are seconds since the epoch counted in the file's calendar (`noleap`, `360_day`, …), so monthly means in a 365-day calendar are spaced by their real lengths. The time unit of the result is per day for daily or coarser data, per hour for hourly data, and per second otherwise.
+
+### Spectral
+
+Offered only when every differentiated axis is periodic and uniformly spaced; the dialog greys it out otherwise and says why. The whole axis is read and transformed with an FFT (`rustfft`). Lines containing missing values become missing: they are never filled. For odd orders on even-length lines the Nyquist mode is dropped. The optional filter is σ(η) = exp(−36 η³⁶), η = |k|/k_max.
+
+### Accuracy and precision
+
+Tests compare against analytic fields:
+- sin λ cos φ and its first and second derivatives on a 2° sphere;
+- solid-body rotation (ζ = 2U sin φ / a, zero divergence) and a divergent wind;
+- the Rossby–Haurwitz wave of Williamson et al. (1992), test case 6;
+- linear-in-time fields on `noleap` monthly axes;
+- 3-D curl of rotations in a Cartesian box;
+- fields with masked "continents".
+
+The observed order of accuracy is checked to be 2, 4 and 6 (±0.3) on smooth fields.
+
+Inputs pass through the block cache as 32-bit floats, as most files store them. Rounding (about 6·10⁻⁸ relative) is amplified by 1/hⁿ for an n-th derivative. On a 2° grid a second derivative carries about 10⁻⁴ relative error from rounding alone, which is below what plots show.
+
+### Performance
+
+Derived variables are computed block by block on the tile workers. Each block reads its input blocks, plus halo blocks, through the shared block cache. On the benchmark machine, the cold overview of ∂/∂x of the 800 MB-per-step plane takes 2.8 s (first tile 0.28 s), against 1.2 s for the field itself (see [BENCHMARKS.md](BENCHMARKS.md)). For remote files the agent computes derived variables next to the data, so only tiles cross the network.

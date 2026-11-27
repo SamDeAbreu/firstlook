@@ -1,0 +1,725 @@
+//! The Derive dialog: build a derived variable (derivative, vector
+//! operator, mean, anomaly, difference, unit conversion) from a variable.
+//! The variable is computed where the data is: locally, or on the agent for
+//! remote files.
+
+use crate::state::DatasetId;
+use crate::{FirstLookApp, Msg, Target};
+use egui::RichText;
+use firstlook_core::analysis::units::conversions_for;
+use firstlook_core::analysis::{
+    Axes, Component, DerivedSpec, Field, Method, Op, Step, axes_for, guess_vector,
+};
+use firstlook_core::cf::{AxisKind, VarCf};
+use firstlook_core::{Location, Variable};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Derivative,
+    GradX,
+    GradY,
+    GradMag,
+    Divergence,
+    Vorticity,
+    Curl,
+    Mean,
+    Anomaly,
+    Difference,
+    Convert,
+}
+
+impl Kind {
+    const ALL: [Kind; 11] = [
+        Kind::Derivative,
+        Kind::GradX,
+        Kind::GradY,
+        Kind::GradMag,
+        Kind::Divergence,
+        Kind::Vorticity,
+        Kind::Curl,
+        Kind::Mean,
+        Kind::Anomaly,
+        Kind::Difference,
+        Kind::Convert,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Kind::Derivative => "Derivative ∂/∂… (any order and axis, mixed partials)",
+            Kind::GradX => "Gradient: ∂/∂x",
+            Kind::GradY => "Gradient: ∂/∂y",
+            Kind::GradMag => "Gradient magnitude |∇f|",
+            Kind::Divergence => "Divergence ∇·(u, v)",
+            Kind::Vorticity => "Vorticity ζ = ∂v/∂x − ∂u/∂y",
+            Kind::Curl => "3-D curl ∇×(u, v, w), one component",
+            Kind::Mean => "Mean along a dimension",
+            Kind::Anomaly => "Anomaly (minus the mean along a dimension)",
+            Kind::Difference => "Difference a − b (also between files)",
+            Kind::Convert => "Unit conversion",
+        }
+    }
+
+    fn vector(self) -> bool {
+        matches!(self, Kind::Divergence | Kind::Vorticity | Kind::Curl)
+    }
+}
+
+pub struct DeriveForm {
+    pub dataset: DatasetId,
+    pub var: String,
+    pub kind: Kind,
+    pub steps: Vec<(String, u8)>,
+    pub spectral: bool,
+    pub filter: bool,
+    pub accuracy: u8,
+    pub u: String,
+    pub v: String,
+    pub w: String,
+    pub x: String,
+    pub y: String,
+    pub z: String,
+    pub component: Component,
+    pub dim: String,
+    /// Second operand of a difference: dataset and variable path.
+    pub other: Option<(DatasetId, String)>,
+    pub scale: f64,
+    pub offset: f64,
+    pub units: String,
+    pub name: String,
+    /// Dimensions where spectral derivatives are valid (periodic, uniform);
+    /// `None` while the coordinates load.
+    pub spectral_ok: Option<Vec<String>>,
+    pub error: Option<String>,
+    pub busy: bool,
+}
+
+impl DeriveForm {
+    fn new(app: &FirstLookApp, dataset: DatasetId, var: &str) -> Option<DeriveForm> {
+        let ds = app.dataset(dataset)?;
+        let v = ds.meta.variable(var)?;
+        let cf = VarCf::analyze(&ds.meta, v);
+        let dims: Vec<String> = v.dims.iter().map(|d| d.name.clone()).collect();
+        let (x, y) = cf
+            .suggest_xy()
+            .map(|(x, y)| (dims[x].clone(), dims[y].clone()))
+            .unwrap_or_else(|| {
+                let n = dims.len();
+                (dims[n - 1].clone(), dims[n.saturating_sub(2)].clone())
+            });
+        let z = cf
+            .dims
+            .iter()
+            .find(|d| matches!(d.kind, AxisKind::Vertical { .. }))
+            .map(|d| d.dim.clone())
+            .unwrap_or_default();
+        let time = cf
+            .dims
+            .iter()
+            .find(|d| d.kind == AxisKind::Time)
+            .map(|d| d.dim.clone())
+            .unwrap_or_else(|| dims[0].clone());
+        let (u, vv, w) =
+            guess_vector(&ds.meta, var).unwrap_or((var.to_string(), var.to_string(), None));
+        let conv = conversions_for(v.units());
+        Some(DeriveForm {
+            dataset,
+            var: var.to_string(),
+            kind: if guess_vector(&ds.meta, var).is_some() {
+                Kind::Vorticity
+            } else {
+                Kind::Derivative
+            },
+            steps: vec![(x.clone(), 1)],
+            spectral: false,
+            filter: false,
+            accuracy: 2,
+            u,
+            v: vv,
+            w: w.unwrap_or_else(|| var.to_string()),
+            x,
+            y,
+            z,
+            component: Component::Z,
+            dim: time,
+            other: None,
+            scale: conv.first().map(|c| c.1).unwrap_or(1.0),
+            offset: conv.first().map(|c| c.2).unwrap_or(0.0),
+            units: conv.first().map(|c| c.0.to_string()).unwrap_or_default(),
+            name: String::new(),
+            spectral_ok: None,
+            error: None,
+            busy: false,
+        })
+    }
+
+    fn spec(&self, app: &FirstLookApp) -> Result<DerivedSpec, String> {
+        let axes = Axes {
+            x: self.x.clone(),
+            y: self.y.clone(),
+            z: (!self.z.is_empty()).then(|| self.z.clone()),
+        };
+        let var = self.var.clone();
+        let acc = self.accuracy;
+        let op = match self.kind {
+            Kind::Derivative => Op::Derivative {
+                var,
+                steps: self
+                    .steps
+                    .iter()
+                    .map(|(d, o)| Step {
+                        dim: d.clone(),
+                        order: *o,
+                    })
+                    .collect(),
+                method: if self.spectral {
+                    Method::Spectral {
+                        filter: self.filter,
+                    }
+                } else {
+                    Method::FiniteDifference
+                },
+                accuracy: acc,
+            },
+            Kind::GradX | Kind::GradY => Op::Gradient {
+                var,
+                axes,
+                y: self.kind == Kind::GradY,
+                accuracy: acc,
+            },
+            Kind::GradMag => Op::GradientMagnitude {
+                var,
+                axes,
+                accuracy: acc,
+            },
+            Kind::Divergence => Op::Divergence {
+                u: self.u.clone(),
+                v: self.v.clone(),
+                axes,
+                accuracy: acc,
+            },
+            Kind::Vorticity => Op::Vorticity {
+                u: self.u.clone(),
+                v: self.v.clone(),
+                axes,
+                accuracy: acc,
+            },
+            Kind::Curl => {
+                if self.z.is_empty() {
+                    return Err("choose a vertical dimension".into());
+                }
+                Op::Curl {
+                    u: self.u.clone(),
+                    v: self.v.clone(),
+                    w: self.w.clone(),
+                    axes,
+                    component: self.component,
+                    accuracy: acc,
+                }
+            }
+            Kind::Mean => Op::Mean {
+                var,
+                dim: self.dim.clone(),
+            },
+            Kind::Anomaly => Op::Anomaly {
+                var,
+                dim: self.dim.clone(),
+            },
+            Kind::Difference => {
+                let (od, ov) = self
+                    .other
+                    .clone()
+                    .ok_or("choose the variable to subtract")?;
+                let b = if od == self.dataset {
+                    Field::here(ov)
+                } else {
+                    let ods = app.dataset(od).ok_or("that file is closed")?;
+                    Field {
+                        file: Some(file_path(ods.source.location())),
+                        var: ov,
+                    }
+                };
+                Op::Difference {
+                    a: Field::here(var),
+                    b,
+                }
+            }
+            Kind::Convert => {
+                if self.units.trim().is_empty() {
+                    return Err("enter the new units".into());
+                }
+                Op::Convert {
+                    var,
+                    scale: self.scale,
+                    offset: self.offset,
+                    units: self.units.trim().to_string(),
+                }
+            }
+        };
+        Ok(DerivedSpec {
+            name: self.name.trim().to_string(),
+            op,
+        })
+    }
+}
+
+/// Path of a file on the machine that holds it.
+fn file_path(loc: &Location) -> String {
+    match loc {
+        Location::Local(p) => p.to_string_lossy().into_owned(),
+        Location::Remote { path, .. } => path.clone(),
+    }
+}
+
+/// Whether `b` can be read where `a` is computed (same machine).
+fn same_machine(a: &Location, b: &Location) -> bool {
+    match (a, b) {
+        (Location::Local(_), Location::Local(_)) => true,
+        (Location::Remote { host: h1, .. }, Location::Remote { host: h2, .. }) => h1 == h2,
+        _ => false,
+    }
+}
+
+impl FirstLookApp {
+    /// Open the Derive dialog for a variable.
+    pub(crate) fn open_derive(&mut self, dataset: DatasetId, var: &str) {
+        let Some(form) = DeriveForm::new(self, dataset, var) else {
+            return;
+        };
+        self.derive = Some(form);
+        // Which axes allow spectral derivatives needs the coordinates.
+        let Some(ds) = self.dataset(dataset) else {
+            return;
+        };
+        let (src, meta) = (ds.source.clone(), ds.meta.clone());
+        let Some(v) = meta.variable(var).cloned() else {
+            return;
+        };
+        self.jobs.spawn(move || {
+            let result = axes_for(src.as_ref(), &meta, &v)
+                .map(|g| {
+                    g.into_iter()
+                        .filter(|a| a.period.is_some() && a.uniform)
+                        .map(|a| a.dim)
+                        .collect()
+                })
+                .map_err(|e| e.to_string());
+            Some(Msg::DeriveAxes {
+                dataset,
+                var: v.path,
+                result,
+            })
+        });
+    }
+
+    fn submit_derive(&mut self) {
+        let Some(form) = &self.derive else { return };
+        let spec = match form.spec(self) {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(f) = &mut self.derive {
+                    f.error = Some(e);
+                }
+                return;
+            }
+        };
+        let dataset = form.dataset;
+        let Some(ds) = self.dataset(dataset) else {
+            return;
+        };
+        let src = ds.source.clone();
+        if let Some(f) = &mut self.derive {
+            f.busy = true;
+            f.error = None;
+        }
+        self.jobs.spawn(move || {
+            Some(Msg::Defined {
+                dataset,
+                result: src.define(&spec).map_err(|e| e.to_string()),
+            })
+        });
+    }
+
+    pub(crate) fn on_defined(&mut self, dataset: DatasetId, result: Result<Variable, String>) {
+        match result {
+            Ok(var) => {
+                self.refresh_meta(dataset);
+                self.derive = None;
+                self.plot_variable(
+                    dataset,
+                    &var.path,
+                    Target::NewPane(egui_tiles::LinearDir::Horizontal),
+                );
+            }
+            Err(e) => {
+                if let Some(f) = &mut self.derive {
+                    f.busy = false;
+                    f.error = Some(e);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn on_derive_axes(
+        &mut self,
+        dataset: DatasetId,
+        var: &str,
+        result: Result<Vec<String>, String>,
+    ) {
+        if let Some(f) = &mut self.derive
+            && f.dataset == dataset
+            && f.var == var
+        {
+            f.spectral_ok = Some(result.unwrap_or_default());
+        }
+    }
+
+    /// Remove a derived variable (and close the map panes showing it).
+    pub(crate) fn remove_derived(&mut self, dataset: DatasetId, path: &str) {
+        let Some(ds) = self.dataset(dataset) else {
+            return;
+        };
+        let src = ds.source.clone();
+        let path = path.to_string();
+        self.jobs.spawn(move || {
+            let result = src.remove_derived(&path).map_err(|e| e.to_string());
+            Some(Msg::Removed {
+                dataset,
+                path,
+                result,
+            })
+        });
+    }
+
+    pub(crate) fn on_removed(
+        &mut self,
+        dataset: DatasetId,
+        path: &str,
+        result: Result<(), String>,
+    ) {
+        match result {
+            Ok(()) => {
+                self.refresh_meta(dataset);
+                let showing: Vec<_> = self
+                    .panes
+                    .iter()
+                    .filter(|(_, e)| {
+                        matches!(&e.pane, crate::panes::Pane::Map(m) if m.dataset == dataset && m.var.path == path)
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                for p in showing {
+                    self.close_pane(p);
+                }
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|(d, p)| *d == dataset && p == path)
+                {
+                    self.selected = Some((dataset, String::new()));
+                }
+            }
+            Err(e) => self.notify(crate::NoticeKind::Error, e),
+        }
+    }
+
+    fn refresh_meta(&mut self, dataset: DatasetId) {
+        if let Some(ds) = self.datasets.iter_mut().find(|d| d.id == dataset) {
+            ds.meta = ds.source.metadata();
+        }
+    }
+}
+
+/// Draw the dialog (when open).
+pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
+    let Some(form) = app.derive.as_ref() else {
+        return;
+    };
+    let Some(ds) = app.dataset(form.dataset) else {
+        app.derive = None;
+        return;
+    };
+    let meta = ds.meta.clone();
+    let location = ds.source.location().clone();
+    let file = ds.display_name();
+    let Some(var) = meta.variable(&form.var).cloned() else {
+        app.derive = None;
+        return;
+    };
+    let dims: Vec<String> = var.dims.iter().map(|d| d.name.clone()).collect();
+    let same_shape: Vec<String> = meta
+        .all_variables()
+        .filter(|v| v.shape() == var.shape() && v.dtype.is_numeric())
+        .map(|v| v.path.clone())
+        .collect();
+    // Candidates for the second operand of a difference.
+    let others: Vec<(DatasetId, String, String)> = app
+        .datasets
+        .iter()
+        .filter(|d| same_machine(&location, d.source.location()))
+        .flat_map(|d| {
+            let name = d.display_name();
+            d.meta
+                .all_variables()
+                .filter(|v| v.shape() == var.shape() && v.dtype.is_numeric())
+                .filter(|v| !(d.id == form.dataset && v.path == form.var))
+                .map(|v| {
+                    (
+                        d.id,
+                        v.path.clone(),
+                        format!("{} — {name}", v.path.trim_start_matches('/')),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let conversions = conversions_for(var.units());
+
+    let mut open = true;
+    let mut submit = false;
+    let mut cancel = false;
+    let Some(f) = app.derive.as_mut() else { return };
+    egui::Window::new("Derive a variable")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(460.0)
+        .anchor(egui::Align2::CENTER_TOP, [0.0, 60.0])
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new(format!("From {} in {file}", var.display_name()))
+                    .strong(),
+            );
+            if matches!(location, Location::Remote { .. }) {
+                ui.label(RichText::new("Computed on the remote machine; only results cross the network.").weak().small());
+            }
+            ui.add_space(6.0);
+            egui::ComboBox::from_id_salt("derive_kind")
+                .width(420.0)
+                .selected_text(f.kind.label())
+                .show_ui(ui, |ui| {
+                    for k in Kind::ALL {
+                        ui.selectable_value(&mut f.kind, k, k.label());
+                    }
+                });
+            ui.add_space(6.0);
+            let dim_combo = |ui: &mut egui::Ui, id: &str, value: &mut String, allow_none: bool| {
+                egui::ComboBox::from_id_salt(id)
+                    .width(120.0)
+                    .selected_text(if value.is_empty() { "—".to_string() } else { value.clone() })
+                    .show_ui(ui, |ui| {
+                        if allow_none {
+                            ui.selectable_value(value, String::new(), "—");
+                        }
+                        for d in &dims {
+                            ui.selectable_value(value, d.clone(), d);
+                        }
+                    });
+            };
+            let var_combo = |ui: &mut egui::Ui, id: &str, value: &mut String| {
+                egui::ComboBox::from_id_salt(id)
+                    .width(220.0)
+                    .selected_text(value.trim_start_matches('/').to_string())
+                    .show_ui(ui, |ui| {
+                        for p in &same_shape {
+                            ui.selectable_value(value, p.clone(), p.trim_start_matches('/'));
+                        }
+                    });
+            };
+            let needs_acc = match f.kind {
+                Kind::Derivative => {
+                    let mut remove = None;
+                    let n = f.steps.len();
+                    for (i, (d, o)) in f.steps.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(if i == 0 { "∂ along" } else { "then ∂ along" });
+                            dim_combo(ui, &format!("step_dim_{i}"), d, false);
+                            ui.label("order");
+                            ui.add(egui::DragValue::new(o).range(1..=8));
+                            if n > 1 && crate::icons::small(ui, crate::icons::Icon::Close, "Remove this step").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = remove {
+                        f.steps.remove(i);
+                    }
+                    if f.steps.len() < 4
+                        && ui
+                            .small_button("+ another axis (mixed partial)")
+                            .on_hover_text("e.g. ∂²/∂x∂t: one step along x, one along time")
+                            .clicked()
+                    {
+                        let next = dims.iter().find(|d| !f.steps.iter().any(|s| &s.0 == *d)).cloned();
+                        f.steps.push((next.unwrap_or_else(|| dims[0].clone()), 1));
+                    }
+                    ui.add_space(4.0);
+                    let spectral_valid = f
+                        .spectral_ok
+                        .as_ref()
+                        .map(|ok| f.steps.iter().all(|(d, _)| ok.contains(d)));
+                    if spectral_valid == Some(false) {
+                        f.spectral = false;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Method");
+                        ui.radio_value(&mut f.spectral, false, "Finite differences");
+                        let why = match spectral_valid {
+                            None => "Checking the coordinates…",
+                            Some(false) => "Spectral derivatives need a periodic, uniformly spaced axis (such as global longitude on a regular grid) for every step",
+                            Some(true) => "FFT along the periodic axis: very accurate on smooth, gap-free fields. Lines with missing values become missing.",
+                        };
+                        ui.add_enabled_ui(spectral_valid == Some(true), |ui| {
+                            ui.radio_value(&mut f.spectral, true, "Spectral").on_hover_text(why).on_disabled_hover_text(why);
+                        });
+                    });
+                    if f.spectral {
+                        ui.checkbox(&mut f.filter, "Damp the highest wavenumbers (exponential filter)");
+                    }
+                    !f.spectral
+                }
+                Kind::GradX | Kind::GradY | Kind::GradMag => {
+                    ui.horizontal(|ui| {
+                        ui.label("x");
+                        dim_combo(ui, "gx", &mut f.x, false);
+                        ui.label("y");
+                        dim_combo(ui, "gy", &mut f.y, false);
+                    });
+                    true
+                }
+                Kind::Divergence | Kind::Vorticity | Kind::Curl => {
+                    egui::Grid::new("vec_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                        ui.label("u (eastward / x)");
+                        var_combo(ui, "vu", &mut f.u);
+                        ui.end_row();
+                        ui.label("v (northward / y)");
+                        var_combo(ui, "vv", &mut f.v);
+                        ui.end_row();
+                        if f.kind == Kind::Curl {
+                            ui.label("w (vertical)");
+                            var_combo(ui, "vw", &mut f.w);
+                            ui.end_row();
+                        }
+                        ui.label("x, y dimensions");
+                        ui.horizontal(|ui| {
+                            dim_combo(ui, "vx", &mut f.x, false);
+                            dim_combo(ui, "vy", &mut f.y, false);
+                        });
+                        ui.end_row();
+                        if f.kind == Kind::Curl {
+                            ui.label("Vertical dimension");
+                            dim_combo(ui, "vz", &mut f.z, true);
+                            ui.end_row();
+                            ui.label("Component");
+                            ui.horizontal(|ui| {
+                                ui.radio_value(&mut f.component, Component::X, "x: ∂w/∂y − ∂v/∂z");
+                                ui.radio_value(&mut f.component, Component::Y, "y: ∂u/∂z − ∂w/∂x");
+                                ui.radio_value(&mut f.component, Component::Z, "z: ζ");
+                            });
+                            ui.end_row();
+                        }
+                    });
+                    if f.kind == Kind::Curl {
+                        ui.label(RichText::new("Shallow-atmosphere approximation on the sphere. The vertical derivative is taken in the vertical coordinate's units (Pa on pressure levels).").weak().small());
+                    } else {
+                        ui.label(RichText::new("On longitude/latitude grids the spherical metric terms are included.").weak().small());
+                    }
+                    true
+                }
+                Kind::Mean | Kind::Anomaly => {
+                    ui.horizontal(|ui| {
+                        ui.label(if f.kind == Kind::Mean { "Mean along" } else { "Minus the mean along" });
+                        dim_combo(ui, "mean_dim", &mut f.dim, false);
+                    });
+                    ui.label(RichText::new("Missing values are skipped. The mean reads every step once and is cached.").weak().small());
+                    false
+                }
+                Kind::Difference => {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{} −", var.name));
+                        let current = f
+                            .other
+                            .as_ref()
+                            .and_then(|(d, p)| others.iter().find(|o| o.0 == *d && &o.1 == p))
+                            .map(|o| o.2.clone())
+                            .unwrap_or_else(|| "choose…".into());
+                        egui::ComboBox::from_id_salt("diff_b")
+                            .width(320.0)
+                            .selected_text(current)
+                            .show_ui(ui, |ui| {
+                                for (d, p, label) in &others {
+                                    let sel = f.other.as_ref() == Some(&(*d, p.clone()));
+                                    if ui.selectable_label(sel, label).clicked() {
+                                        f.other = Some((*d, p.clone()));
+                                    }
+                                }
+                            });
+                    });
+                    if others.is_empty() {
+                        ui.label(RichText::new("No variable of the same shape is open on this machine. Open another run to compare against.").weak().small());
+                    }
+                    false
+                }
+                Kind::Convert => {
+                    if !conversions.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Presets");
+                            for (to, s, o) in &conversions {
+                                if ui.selectable_label(f.units == *to, *to).clicked() {
+                                    f.units = to.to_string();
+                                    f.scale = *s;
+                                    f.offset = *o;
+                                }
+                            }
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("new =");
+                        ui.add(egui::DragValue::new(&mut f.scale).speed(0.01).max_decimals(8));
+                        ui.label("× value +");
+                        ui.add(egui::DragValue::new(&mut f.offset).speed(0.1).max_decimals(6));
+                        ui.label("units");
+                        ui.add(egui::TextEdit::singleline(&mut f.units).desired_width(90.0));
+                    });
+                    false
+                }
+            };
+            if needs_acc {
+                ui.horizontal(|ui| {
+                    ui.label("Accuracy");
+                    for a in [2u8, 4, 6] {
+                        ui.radio_value(&mut f.accuracy, a, format!("{a}th order").replace("2th", "2nd"));
+                    }
+                }).response.on_hover_text("Order of the finite-difference stencil on the true grid spacing. Stencils become one-sided at edges and next to missing values.");
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Name");
+                ui.add(egui::TextEdit::singleline(&mut f.name).hint_text("automatic").desired_width(200.0));
+            });
+            if let Some(e) = &f.error {
+                ui.add_space(4.0);
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let label = if f.busy { "Computing…" } else { "Create and plot" };
+                if ui
+                    .add_enabled(!f.busy, egui::Button::new(RichText::new(label).strong()))
+                    .clicked()
+                {
+                    submit = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+                if f.kind.vector() && f.u == f.v {
+                    ui.label(RichText::new("u and v are the same variable").weak().small());
+                }
+            });
+        });
+    if !open || cancel {
+        app.derive = None;
+    } else if submit {
+        app.submit_derive();
+    }
+}

@@ -42,6 +42,7 @@ pub fn show(app: &mut FirstLookApp, root: &mut Ui) {
                 recent_menu(app, ui);
                 #[cfg(not(target_arch = "wasm32"))]
                 super::remote_ui::remote_menu(app, ui);
+                derive_button(app, ui);
                 ui.add_space(6.0);
                 path_field(app, ui);
 
@@ -171,4 +172,41 @@ fn cache_menu(app: &mut FirstLookApp, ui: &mut Ui) {
             app.store.clear();
         }
     });
+}
+
+/// "Derive" for the selected variable, or the one in the focused map pane.
+fn derive_button(app: &mut FirstLookApp, ui: &mut Ui) {
+    let target = app
+        .selected
+        .clone()
+        .filter(|(_, p)| !p.is_empty())
+        .or_else(|| match app.focused_pane().map(|e| &e.pane) {
+            Some(crate::panes::Pane::Map(m)) => Some((m.dataset, m.var.path.clone())),
+            _ => None,
+        })
+        .filter(|(d, p)| {
+            app.dataset(*d)
+                .and_then(|ds| {
+                    ds.meta
+                        .variable(p)
+                        .map(|v| v.dtype.is_numeric() && v.ndim() > 0)
+                })
+                .unwrap_or(false)
+        });
+    let tip = match &target {
+        Some((_, p)) => format!(
+            "Derive a variable from {}: derivatives, gradient, divergence, vorticity, curl, mean, anomaly, difference, unit conversion",
+            p.trim_start_matches('/')
+        ),
+        None => "Select a variable to derive from".to_string(),
+    };
+    let resp = ui.add_enabled_ui(target.is_some(), |ui| {
+        icons::button(ui, Icon::Derive, Some("Derive"), app.derive.is_some(), &tip)
+    });
+    if resp.inner.clicked()
+        && let Some((d, p)) = target
+    {
+        app.open_derive(d, &p);
+    }
+    resp.response.on_disabled_hover_text(tip);
 }

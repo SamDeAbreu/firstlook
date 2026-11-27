@@ -13,6 +13,8 @@ enum Action {
     Plot(DatasetId, String, crate::Target),
     Select(DatasetId, String),
     Close(DatasetId),
+    Derive(DatasetId, String),
+    RemoveDerived(DatasetId, String),
 }
 
 pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
@@ -113,6 +115,8 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
     match action {
         Some(Action::Plot(d, v, t)) => app.plot_variable(d, &v, t),
         Some(Action::Select(d, v)) => app.selected = Some((d, v)),
+        Some(Action::Derive(d, v)) => app.open_derive(d, &v),
+        Some(Action::RemoveDerived(d, v)) => app.remove_derived(d, &v),
         Some(Action::Close(d)) => app.close_dataset(d),
         None => {}
     }
@@ -252,11 +256,26 @@ fn variable_row(
     } else {
         v.name.clone()
     };
+    let derived = v.attr_str(firstlook_core::analysis::DERIVED_ATTR).is_some();
     let mut job = egui::text::LayoutJob::default();
     let strong = ui.visuals().strong_text_color();
     let weak = ui.visuals().weak_text_color();
     let font = egui::TextStyle::Body.resolve(ui.style());
     let small = egui::FontId::proportional(font.size - 1.5);
+    if derived {
+        job.append(
+            "∂ ",
+            0.0,
+            egui::TextFormat::simple(
+                font.clone(),
+                if ui.visuals().dark_mode {
+                    crate::theme::ACCENT_LIGHT
+                } else {
+                    crate::theme::ACCENT
+                },
+            ),
+        );
+    }
     job.append(
         &name,
         0.0,
@@ -315,7 +334,18 @@ fn variable_row(
             ));
         }
         if ui.button("Add as a line series").clicked() {
-            *action = Some(Action::Plot(id, path, crate::Target::AddSeries));
+            *action = Some(Action::Plot(id, path.clone(), crate::Target::AddSeries));
+        }
+        ui.separator();
+        if ui
+            .button("Derive…")
+            .on_hover_text("Derivatives, gradient, divergence, vorticity, curl, mean, anomaly, difference, units")
+            .clicked()
+        {
+            *action = Some(Action::Derive(id, path.clone()));
+        }
+        if derived && ui.button("Remove this derived variable").clicked() {
+            *action = Some(Action::RemoveDerived(id, path));
         }
     });
     resp.on_hover_ui(|ui| {
@@ -330,8 +360,11 @@ fn variable_row(
                 .collect::<Vec<_>>()
                 .join(" × ")
         ));
+        if let Some(d) = v.attr_str(firstlook_core::analysis::DERIVED_ATTR) {
+            ui.label(format!("Derived: {d}"));
+        }
         if v.dtype.is_numeric() && v.ndim() > 0 {
-            ui.label(RichText::new("Click to plot · right-click for more").weak());
+            ui.label(RichText::new("Click to plot · right-click to derive and more").weak());
         }
     });
 }

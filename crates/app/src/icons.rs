@@ -32,6 +32,7 @@ pub enum Icon {
     SplitRight,
     SplitDown,
     Database,
+    Derive,
 }
 
 pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -212,6 +213,15 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             ] {
                 p.circle_filled(at(x, y), 1.3 * u, color);
             }
+        }
+        Icon::Derive => {
+            p.text(
+                c,
+                egui::Align2::CENTER_CENTER,
+                "∂",
+                egui::FontId::proportional(15.0 * u),
+                color,
+            );
         }
         Icon::Remote => {
             let r1 = Rect::from_min_max(at(2.0, 2.5), at(14.0, 7.0));

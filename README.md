@@ -4,11 +4,13 @@ A fast, GPU-rendered viewer for NetCDF and HDF5 data: climate and ocean model ou
 
 FirstLook's features, layout and visual design are modeled on [Octant](https://github.com/ndvis/octant) (see [NOTICE](NOTICE)). It is written in Rust with [egui](https://github.com/emilk/egui) and [wgpu](https://wgpu.rs/), and statically links netCDF-C and HDF5, so the binaries need no separately installed libraries.
 
-> **Status: milestone 3 of 9.** Local files open and browse instantly, large fields load progressively at screen resolution through a bounded cache, and several plots share one window: maps, time series picked from them, and area means. **Remote mode** connects to a cluster over SSH, starts a data agent on a compute node through Slurm, and plots files that never leave the cluster. See the [roadmap](#roadmap).
+> **Status: milestone 4 of 9.** Local files open and browse instantly, large fields load progressively at screen resolution through a bounded cache, and several plots share one window: maps, time series picked from them, and area means. **Remote mode** connects to a cluster over SSH, starts a data agent on a compute node through Slurm, and plots files that never leave the cluster. **Analysis** derives new variables on the fly: derivatives of any order along any axis, mixed partials, gradient, divergence, vorticity and 3-D curl on the sphere, means, anomalies, differences between runs, and unit conversions. See the [roadmap](#roadmap).
 
 ![FirstLook: two linked maps, a picked point and an area mean, with their time series](docs/screenshots/m2-multipane.png)
 
 ![Remote mode: a file on the cluster, with the connection status in the bottom bar](docs/screenshots/m3-remote.png)
+
+![Relative vorticity derived from u and v, beside v](docs/screenshots/m4-vorticity.png)
 
 ## What works now
 
@@ -32,6 +34,23 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
   - A remote file browser opens on your home directory. Remote files carry a host badge in the Data panel. Open `ssh://host/path/file.nc` from the path bar, or reopen from **Recent**.
   - Only tiles and series cross the network, compressed (LZ4 with float byte-shuffling, typically half the raw size). The agent builds tiles with its own block cache next to the data, and the data is never copied to your machine.
   - The bottom bar shows the host and round-trip time; the **Remote** menu shows the compute node and Slurm job. The app pings every 5 s and reconnects automatically (with backoff) after a dropped connection or a restarted job. Open files re-attach, and a job that hit its time limit or was preempted is reported as such.
+- **Derived variables** (right-click a variable → **Derive…**, or **Derive** in the top bar):
+
+  ![The Derive dialog](docs/screenshots/m4-derive-dialog.png)
+
+  | Operation | Details |
+  |---|---|
+  | Derivatives | nth-order ∂ⁿ/∂xⁿ along any dimension (longitude, latitude, time, level, …), and mixed partials such as ∂²/∂x∂t |
+  | Vector calculus | gradient components and magnitude, divergence, vertical vorticity, and any component of the 3-D curl |
+  | Statistics | mean along a dimension; anomaly from that mean |
+  | Comparisons | difference between two variables, also from another open file (another run) |
+  | Units | conversions with presets (K → °C, Pa → hPa, kg m⁻² s⁻¹ → mm day⁻¹, m s⁻¹ → knot, …) |
+
+  - **Units and geometry.** Results are in physical units on the sphere: per metre with the spherical metric terms, and per day or per hour along time, counted in the file's calendar. Units are worked out from the inputs, so vorticity from winds in m s⁻¹ is in s⁻¹.
+  - **Method.** Finite differences use the true grid spacing (2nd, 4th or 6th order) and step around missing values and edges. Spectral (FFT) derivatives are offered only along periodic, uniform axes. See [docs/DERIVATIVES.md](docs/DERIVATIVES.md).
+  - **Vector components** are paired automatically from `standard_name` (`eastward_wind`/`northward_wind`, …) or names (`u`/`v`, `u10`/`v10`, `uo`/`vo`).
+  - **Behaves like a stored variable.** A derived variable appears in the Data panel with a ∂ mark and can be mapped, picked, averaged, linked and derived again. It is computed block by block as you look, so it works on multi-GB files. For remote files it is computed on the cluster.
+  - **Plots.** Signed results open in a new pane with a diverging colormap centred on zero.
 - **Non-blocking**: all I/O runs on background threads. Requests nobody needs any more (after a pan, zoom or step) are cancelled, and long series reads show progress and can be cancelled.
 - Dark (default) and light themes, an About dialog with licenses and shortcuts, and `firstlook info FILE` for an `ncdump -h`-style listing.
 
@@ -86,6 +105,8 @@ firstlook ssh://bouchet/~/data/run1.nc   # open a remote file (connects first)
 | Jump maps to a date | Click that date on a line plot (linked panes) |
 | New pane | The split buttons in a pane's tab bar, or right-click a variable → Open in a new pane |
 | Rearrange panes | Drag a pane's tab; drag the gaps between panes to resize |
+| Derive a variable | Right-click it → **Derive…**, or **Derive** in the top bar |
+| Remove a derived variable | Right-click it → **Remove this derived variable** |
 | Connect to a cluster | **Remote** in the top bar → **Connect to remote…** |
 | Browse remote files | **Remote → Browse files** (opens by itself after connecting) |
 
@@ -161,7 +182,7 @@ Running the agent on a login node (*On the login node*) is meant only for quick 
 ```text
 crates/
   core/      data model, CF decoding, DataSource trait, netCDF/HDF5 reader (netCDF-C, static),
-             block cache, multi-resolution tiles, series reads
+             block cache, multi-resolution tiles, series reads, analysis (derived variables)
   protocol/  versioned binary protocol between the app and the agent: framing, LZ4, float shuffling
   render/    wgpu renderers (heatmap), colormaps, normalization
   app/       egui UI shared by desktop and browser
@@ -205,7 +226,7 @@ CI (GitHub Actions) builds and tests on Linux and Windows, runs remote mode end 
 1. ✅ Workspace, NetCDF/HDF5 reading with CF decoding, variable browser, heatmap with hover readout
 2. ✅ Lazy chunked I/O with a bounded LRU cache, multi-resolution downsampling, a benchmark suite with multi-GB synthetic files, line plots with point picking, and **multi-panel views**: several plots of different data in one window (for example a heatmap with line plots beside it), in freely tiled panels (split, resize and drag, like an IDE), with time/level steps linked by default and cursor, pan/zoom and color-limit links available per panel
 3. ✅ Protocol crate, `firstlook agent`, and remote mode over SSH (connect dialog, Slurm launch, Duo/2FA, binary upload, remote file browser, automatic reconnect), and parallel chunk decompression
-4. **Analysis**: anomaly, differences, unit conversion, and **nth-order spatial and temporal derivatives (including mixed partials), gradient, divergence, vertical vorticity and full 3-D curl, in physical units on the sphere** (finite differences by default, spectral where valid; see [docs/DERIVATIVES.md](docs/DERIVATIVES.md)), computed on the agent for remote data
+4. ✅ **Analysis**: anomaly, differences, unit conversion, and **nth-order spatial and temporal derivatives (including mixed partials), gradient, divergence, vertical vorticity and full 3-D curl, in physical units on the sphere** (finite differences by default, spectral where valid; see [docs/DERIVATIVES.md](docs/DERIVATIVES.md)), computed on the agent for remote data
 5. Globe and map projections, coastlines, more than 200 colormaps, animation with remote prefetch
 6. Volume rendering, surfaces, point clouds, overlays
 7. Curvilinear and unstructured grids (UGRID, MPAS, ICON, cubed-sphere), including derivatives on them

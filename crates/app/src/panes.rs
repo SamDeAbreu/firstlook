@@ -99,9 +99,13 @@ impl MapPane {
             && cf.dims[x].kind == AxisKind::Longitude
             && cf.dims[y].kind == AxisKind::Latitude;
         let mut color = ColorSettings::default();
-        if let Some(sn) = var.attr_str("standard_name")
-            && (sn.contains("anomaly") || sn.contains("velocity") || sn.contains("wind"))
-        {
+        let signed = var
+            .attr_str(firstlook_core::analysis::SIGNED_ATTR)
+            .is_some()
+            || var.attr_str("standard_name").is_some_and(|sn| {
+                sn.contains("anomaly") || sn.contains("velocity") || sn.contains("wind")
+            });
+        if signed {
             color.cmap = "balance".into();
             color.symmetric = true;
         }

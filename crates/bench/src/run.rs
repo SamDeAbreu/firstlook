@@ -54,6 +54,9 @@ pub struct FileReport {
     pub point_series_len: usize,
     pub point_series_ms: f64,
     pub area_series_ms: f64,
+    /// Overview of ∂/∂x of the variable, cold.
+    pub derived_overview_ms: f64,
+    pub derived_first_tile_ms: f64,
     pub remote_overview_ms: Option<f64>,
     pub remote_zoom_ms: Option<f64>,
     pub remote_step_ms: Option<f64>,
@@ -308,6 +311,37 @@ pub fn bench_file(
     )
     .map_err(|e| e.to_string())?;
     r.area_series_ms = ms(t.elapsed());
+
+    // A derived variable: ∂/∂x of the same field, cold (block reads with
+    // halos through a fresh cache, finite differences on every block).
+    {
+        use firstlook_core::analysis::{DerivedSource, DerivedSpec, Method, Op, Step};
+        let dcache = new_block_cache(opts.cache_bytes);
+        let dsrc: Arc<dyn DataSource> =
+            Arc::new(DerivedSource::new(src.clone(), dcache.clone(), None));
+        let dvar = dsrc
+            .define(&DerivedSpec {
+                name: String::new(),
+                op: Op::Derivative {
+                    var: var.path.clone(),
+                    steps: vec![Step {
+                        dim: var.dims[n - 1].name.clone(),
+                        order: 1,
+                    }],
+                    method: Method::FiniteDifference,
+                    accuracy: 2,
+                },
+            })
+            .map_err(|e| e.to_string())?;
+        let mut dkeys = ov0.clone();
+        for k in &mut dkeys {
+            k.plane.var = dvar.path.clone();
+        }
+        drop_os_cache(path);
+        let (total, first, _) = fetch_timed(&dsrc, &dcache, &dvar, &dkeys, opts.workers, None);
+        r.derived_overview_ms = total;
+        r.derived_first_tile_ms = first;
+    }
 
     // Remote emulation: same requests with per-tile latency and bandwidth.
     if let Some(rem) = opts.remote {

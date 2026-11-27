@@ -69,6 +69,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
             notices::show(app, ui);
         });
     about::show(app, &ctx);
+    crate::derive::dialog(app, &ctx);
     #[cfg(not(target_arch = "wasm32"))]
     {
         remote_ui::connect_dialog(app, &ctx);

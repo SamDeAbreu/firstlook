@@ -171,3 +171,115 @@ impl Op {
 /// Attribute set on every derived variable (a human description of how it
 /// was computed).
 pub const DERIVED_ATTR: &str = "firstlook_derived";
+
+/// Set on derived variables whose values change sign around zero
+/// (derivatives, anomalies, differences), so plots centre their colormap.
+pub const SIGNED_ATTR: &str = "firstlook_signed";
+
+/// Guess the vector a variable belongs to: `(u, v, w)` paths with the same
+/// shape, from `standard_name` (`eastward_*`/`northward_*`/`upward_*`) or
+/// from names (`u`/`v`/`w`, `u10`/`v10`, `uas`/`vas`, `uo`/`vo`/`wo`,
+/// `ugrd`/`vgrd`, `U`/`V`/`W`, `omega` for pressure velocity).
+pub fn guess_vector(
+    meta: &crate::model::DatasetMeta,
+    var_path: &str,
+) -> Option<(String, String, Option<String>)> {
+    let var = meta.variable(var_path)?;
+    let group = meta.group_of(var_path)?;
+    let same = |v: &&crate::model::Variable| v.shape() == var.shape() && v.dtype.is_numeric();
+    let find_std = |sn: &str| {
+        group
+            .variables
+            .iter()
+            .filter(same)
+            .find(|v| v.attr_str("standard_name") == Some(sn))
+            .map(|v| v.path.clone())
+    };
+    if let Some(sn) = var.attr_str("standard_name") {
+        let stem = sn
+            .strip_prefix("eastward_")
+            .or_else(|| sn.strip_prefix("northward_"))
+            .or_else(|| sn.strip_prefix("upward_"));
+        if let Some(stem) = stem {
+            let u = find_std(&format!("eastward_{stem}"));
+            let v = find_std(&format!("northward_{stem}"));
+            if let (Some(u), Some(v)) = (u, v) {
+                let w = find_std(&format!("upward_{stem}"))
+                    .or_else(|| {
+                        (stem == "wind")
+                            .then(|| find_std("upward_air_velocity"))
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        (stem == "wind")
+                            .then(|| find_std("lagrangian_tendency_of_air_pressure"))
+                            .flatten()
+                    });
+                return Some((u, v, w));
+            }
+        }
+    }
+    // Names: swap the component letter.
+    let name = var.name.as_str();
+    let by_name = |n: &str| {
+        group
+            .variables
+            .iter()
+            .filter(same)
+            .find(|v| v.name == n)
+            .map(|v| v.path.clone())
+    };
+    let first = name.chars().next()?;
+    let rest = &name[first.len_utf8()..];
+    let swap = |c: char| -> String {
+        let c = if first.is_uppercase() {
+            c.to_ascii_uppercase()
+        } else {
+            c
+        };
+        format!("{c}{rest}")
+    };
+    if matches!(first.to_ascii_lowercase(), 'u' | 'v' | 'w') {
+        let (u, v) = (by_name(&swap('u')), by_name(&swap('v')));
+        if let (Some(u), Some(v)) = (u, v) {
+            let w = by_name(&swap('w')).or_else(|| by_name("omega"));
+            return Some((u, v, w));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::AttrValue;
+    use crate::source::{DataSource, MemSource};
+
+    #[test]
+    fn pairs_vectors() {
+        let d = || vec![("lat", 2), ("lon", 3)];
+        let sn = |s: &str| vec![("standard_name", AttrValue::Str(s.into()))];
+        let z = || vec![0.0; 6];
+        let m = MemSource::new(
+            "t",
+            vec![
+                ("ua", d(), sn("eastward_wind"), z()),
+                ("va", d(), sn("northward_wind"), z()),
+                ("wap", d(), sn("lagrangian_tendency_of_air_pressure"), z()),
+                ("u10", d(), vec![], z()),
+                ("v10", d(), vec![], z()),
+                ("uo", d(), vec![], z()),
+            ],
+        );
+        let meta = m.metadata();
+        assert_eq!(
+            guess_vector(&meta, "/va"),
+            Some(("/ua".into(), "/va".into(), Some("/wap".into())))
+        );
+        assert_eq!(
+            guess_vector(&meta, "/v10"),
+            Some(("/u10".into(), "/v10".into(), None))
+        );
+        assert_eq!(guess_vector(&meta, "/uo"), None);
+    }
+}

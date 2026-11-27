@@ -2,6 +2,7 @@
 //! [`firstlook_core::DataSource`], so local files, remote agents and the
 //! browser all look the same from here.
 
+mod derive;
 pub mod icons;
 pub mod jobs;
 pub mod panes;
@@ -87,6 +88,22 @@ pub enum Msg {
     Tile {
         key: TileKey,
         result: Result<(Tile, f64), String>,
+    },
+    /// A derived variable was defined (or failed to be).
+    Defined {
+        dataset: DatasetId,
+        result: Result<firstlook_core::Variable, String>,
+    },
+    Removed {
+        dataset: DatasetId,
+        path: String,
+        result: Result<(), String>,
+    },
+    /// Dimensions of `var` that allow spectral derivatives.
+    DeriveAxes {
+        dataset: DatasetId,
+        var: String,
+        result: Result<Vec<String>, String>,
     },
     Series {
         pane: PaneId,
@@ -184,6 +201,8 @@ pub struct FirstLookApp {
     pub(crate) search: String,
     pub(crate) path_input: String,
     pub(crate) show_about: bool,
+    /// The Derive dialog, when open.
+    pub(crate) derive: Option<derive::DeriveForm>,
     pub(crate) picker: Option<PaneId>,
     pub(crate) hover: Option<HoverReadout>,
     pub(crate) opening: Vec<PathBuf>,
@@ -280,6 +299,7 @@ impl FirstLookApp {
             search: String::new(),
             path_input: String::new(),
             show_about: false,
+            derive: None,
             picker: None,
             hover: None,
             opening: Vec::new(),
@@ -367,9 +387,21 @@ impl FirstLookApp {
             return;
         }
         self.opening.push(path.clone());
+        let blocks = self.store.blocks.clone();
         self.jobs.spawn(move || {
             let t0 = Instant::now();
+            // Derived variables are added on top of the file; differences
+            // against other files open them by path.
+            let resolver: firstlook_core::analysis::Resolver =
+                Arc::new(|p: &str| firstlook_core::open::open_path(std::path::Path::new(p)));
             let result = firstlook_core::open::open_path(&path)
+                .map(|s| -> SharedSource {
+                    Arc::new(firstlook_core::analysis::DerivedSource::new(
+                        s,
+                        blocks,
+                        Some(resolver),
+                    ))
+                })
                 .map(|s| (s, t0.elapsed().as_secs_f64() * 1000.0))
                 .map_err(|e| e.to_string());
             Some(Msg::Opened { path, result })
@@ -872,6 +904,17 @@ impl FirstLookApp {
                         Err(e) => self.notify(NoticeKind::Error, e),
                     }
                 }
+                Msg::Defined { dataset, result } => self.on_defined(dataset, result),
+                Msg::Removed {
+                    dataset,
+                    path,
+                    result,
+                } => self.on_removed(dataset, &path, result),
+                Msg::DeriveAxes {
+                    dataset,
+                    var,
+                    result,
+                } => self.on_derive_axes(dataset, &var, result),
                 Msg::Coords { pane, var, coords } => {
                     if let Some(Pane::Map(m)) = self.panes.get_mut(&pane).map(|e| &mut e.pane)
                         && m.var.path == var

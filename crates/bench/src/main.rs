@@ -185,6 +185,10 @@ fn print_report(r: &run::FileReport, o: &run::Opts) {
         r.point_series_ms, r.point_series_len
     );
     println!("  32×32 area mean    {:8.1} ms", r.area_series_ms);
+    println!(
+        "  ∂/∂x overview      {:8.1} ms, first tile after {:.1} ms (derived, cold)",
+        r.derived_overview_ms, r.derived_first_tile_ms
+    );
     if let (Some(a), Some(b), Some(c), Some(rem)) = (
         r.remote_overview_ms,
         r.remote_zoom_ms,

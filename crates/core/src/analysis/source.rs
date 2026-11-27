@@ -352,13 +352,13 @@ impl DerivedSource {
                 let (c, lname, base, per) = match component {
                     Component::X => (
                         "x",
-                        format!("(∇×V)ₓ = ∂{w}/∂y − ∂{v}/∂z"),
+                        format!("(∇×V)_x = ∂{w}/∂y − ∂{v}/∂z"),
                         inputs[2].units(),
                         g[x].unit.clone().inverse(),
                     ),
                     Component::Y => (
                         "y",
-                        format!("(∇×V)ᵧ = ∂{u}/∂z − ∂{w}/∂x"),
+                        format!("(∇×V)_y = ∂{u}/∂z − ∂{w}/∂x"),
                         inputs[0].units(),
                         g[z].unit.clone().inverse(),
                     ),
@@ -470,6 +470,22 @@ impl DerivedSource {
             attrs.push(Attribute {
                 name: "units".into(),
                 value: AttrValue::Str(units),
+            });
+        }
+        // Fields that change sign around zero get a diverging colormap.
+        if matches!(
+            spec.op,
+            Op::Derivative { .. }
+                | Op::Gradient { .. }
+                | Op::Divergence { .. }
+                | Op::Vorticity { .. }
+                | Op::Curl { .. }
+                | Op::Anomaly { .. }
+                | Op::Difference { .. }
+        ) {
+            attrs.push(Attribute {
+                name: super::SIGNED_ATTR.into(),
+                value: AttrValue::Str("true".into()),
             });
         }
         for keep in ["coordinates", "grid_mapping", "standard_name_of_input"] {

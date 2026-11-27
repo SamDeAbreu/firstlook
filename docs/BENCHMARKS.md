@@ -38,6 +38,18 @@ The big plane shows about 3× faster on 4 cores, and series over many chunks 3�
 
 A few cells look worse, and they all have the same cause. The cold *full-resolution window* starts with an empty block cache, but netCDF-C's own decoded-chunk cache still holds the few chunks under the window from the overview, so the netCDF-C path gets them for free. The M3 path decodes them again. The huge-plane area mean is the same case: it reads the chunks the point series just decoded. In the app, the block cache already holds those blocks (3–5 ms either way).
 
+### Derived variables (milestone 4)
+
+`firstlook-bench run` also measures the cold overview of ∂/∂x of each benchmark variable (2nd order). It uses a fresh block cache and drops the OS cache first. Each block reads its input blocks plus the halo blocks beside it, then runs the finite-difference pass.
+
+| | global 0.1° | huge plane | ocean 3-D |
+|---|---|---|---|
+| Overview of the variable (cold) | 277 ms | 1.23 s | 19 ms |
+| Overview of ∂/∂x (cold) | 335 ms | 2.79 s | 44 ms |
+| …first tile on screen | 64 ms | 0.28 s | 25 ms |
+
+A derivative costs one to two overviews: decoding plus the stencil arithmetic, spread over the tile workers. Panning and zooming afterwards reuse cached derived blocks like any other variable.
+
 ### Through the agent
 
 `--latency-ms 40 --mbps 100 --agent` starts the real `firstlook agent --stdio` as a child process. It sits behind a simulated link with 20 ms each way and a 100 Mbit/s bandwidth cap, and the requests are the app's (`ServerOps::tile` and the series calls), 8 tile requests in flight. The agent's caches start empty and the file's OS page cache is dropped first.
