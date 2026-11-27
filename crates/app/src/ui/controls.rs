@@ -62,10 +62,10 @@ fn plot_type(app: &mut FirstLookApp, ui: &mut Ui) {
                     p.kind = PlotKind::Line;
                 }
                 for (k, (icon, label, when)) in [
-                    (Icon::Globe, "Globe", "milestone 4"),
-                    (Icon::Volume, "Volume", "milestone 5"),
-                    (Icon::Surface, "Surface", "milestone 5"),
-                    (Icon::Points, "Points", "milestone 5"),
+                    (Icon::Globe, "Globe", "milestone 5"),
+                    (Icon::Volume, "Volume", "milestone 6"),
+                    (Icon::Surface, "Surface", "milestone 6"),
+                    (Icon::Points, "Points", "milestone 6"),
                 ]
                 .into_iter()
                 .enumerate()

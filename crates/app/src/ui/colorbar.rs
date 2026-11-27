@@ -89,7 +89,7 @@ pub fn colormap_picker(ui: &mut Ui, registry: &ColormapRegistry, c: &mut ColorSe
                 ui.add_space(4.0);
             }
             ui.label(
-                RichText::new("More than 200 colormaps arrive in milestone 4.")
+                RichText::new("More than 200 colormaps arrive in milestone 5.")
                     .weak()
                     .small(),
             );

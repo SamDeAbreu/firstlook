@@ -65,7 +65,7 @@ fn timeline(app: &mut FirstLookApp, ui: &mut Ui) {
     ui.spacing_mut().slider_width = w;
     let r = ui.add(egui::Slider::new(&mut v, 0..=n.saturating_sub(1)).show_value(false));
     r.on_hover_text(format!(
-        "Step through {dim} (playback arrives in milestone 4)"
+        "Step through {dim} (playback arrives in milestone 5)"
     ));
     if v != idx {
         set = Some(v);
