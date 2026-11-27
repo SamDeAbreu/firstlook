@@ -40,19 +40,8 @@ pub fn show(app: &mut FirstLookApp, root: &mut Ui) {
                     app.open_dialog(ui.ctx());
                 }
                 recent_menu(app, ui);
-                let remote = icons::button(
-                    ui,
-                    Icon::Remote,
-                    Some("Remote"),
-                    false,
-                    "Connect to a remote machine over SSH (milestone 3)",
-                );
-                if remote.clicked() {
-                    app.notify(
-                        crate::NoticeKind::Info,
-                        "Remote mode (SSH, Slurm, Duo) arrives in milestone 3.",
-                    );
-                }
+                #[cfg(not(target_arch = "wasm32"))]
+                super::remote_ui::remote_menu(app, ui);
                 ui.add_space(6.0);
                 path_field(app, ui);
 
@@ -134,10 +123,10 @@ fn path_field(app: &mut FirstLookApp, ui: &mut Ui) {
     let w = (ui.available_width() - 220.0).clamp(160.0, 520.0);
     let resp = ui.add(
         egui::TextEdit::singleline(&mut app.path_input)
-            .hint_text("Path to a .nc / .h5 file, then Enter")
+            .hint_text("Path or ssh://host/path, then Enter")
             .desired_width(w),
     );
-    resp.clone().on_hover_text("Type or paste a file path and press Enter. Remote ssh://host/path URLs arrive in milestone 3.");
+    resp.clone().on_hover_text("Type or paste a local path, or ssh://host/path for a file on a remote machine, and press Enter.");
     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
         let text = app.path_input.trim().trim_matches('"').to_string();
         if !text.is_empty() {

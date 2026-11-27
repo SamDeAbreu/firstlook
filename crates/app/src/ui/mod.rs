@@ -12,6 +12,8 @@ pub(crate) mod layout;
 pub(crate) mod line_view;
 mod map_view;
 mod notices;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod remote_ui;
 mod top_bar;
 mod tree;
 pub(crate) mod widgets;
@@ -67,5 +69,11 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
             notices::show(app, ui);
         });
     about::show(app, &ctx);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        remote_ui::connect_dialog(app, &ctx);
+        remote_ui::browser(app, &ctx);
+        remote_ui::prompts(app, &ctx);
+    }
     widgets::drop_overlay(&ctx);
 }

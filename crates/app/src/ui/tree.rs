@@ -91,10 +91,15 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
                         _ => None,
                     };
                     for ds in &app.datasets {
+                        let remote = match ds.source.location() {
+                            firstlook_core::Location::Remote { host, .. } => Some(host.clone()),
+                            _ => None,
+                        };
                         dataset_node(
                             ui,
                             ds.id,
                             &ds.display_name(),
+                            remote.as_deref(),
                             &ds.meta,
                             &query,
                             plotted.as_ref(),
@@ -118,6 +123,7 @@ fn dataset_node(
     ui: &mut Ui,
     id: DatasetId,
     name: &str,
+    remote: Option<&str>,
     meta: &DatasetMeta,
     query: &str,
     plotted: Option<&(DatasetId, String)>,
@@ -128,8 +134,12 @@ fn dataset_node(
     let header_selected = selected.is_some_and(|(d, v)| *d == id && v.is_empty());
     egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), state_id, true)
         .show_header(ui, |ui| {
-            icons::inline(ui, Icon::Dataset, 14.0, ui.visuals().text_color());
+            let icon = if remote.is_some() { Icon::Remote } else { Icon::Dataset };
+            icons::inline(ui, icon, 14.0, ui.visuals().text_color());
             let r = ui.selectable_label(header_selected, RichText::new(name).strong());
+            if let Some(h) = remote {
+                super::widgets::badge(ui, h, "On a remote machine: read there by the FirstLook agent; only what is on screen is sent");
+            }
             if r.clicked() {
                 *action = Some(Action::Select(id, String::new()));
             }

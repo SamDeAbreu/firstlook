@@ -5,6 +5,10 @@
 pub mod icons;
 pub mod jobs;
 pub mod panes;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod remote;
+#[cfg(not(target_arch = "wasm32"))]
+mod remote_app;
 pub mod state;
 pub mod theme;
 pub mod tilestore;
@@ -14,7 +18,7 @@ use egui_tiles::LinearDir;
 use firstlook_core::cf::{AxisKind, CfTime, VarCf};
 use firstlook_core::coords::{Coord, read_coord};
 use firstlook_core::tiles::{Tile, TileKey, get_tile};
-use firstlook_core::{CancelToken, DatasetMeta, SharedSource, Variable};
+use firstlook_core::{CancelToken, DataSource, DatasetMeta, SharedSource, Variable};
 use firstlook_render::{ColormapRegistry, HeatmapRenderer};
 use jobs::Jobs;
 use panes::{
@@ -42,6 +46,9 @@ pub struct Settings {
     pub show_grid: bool,
     /// Block cache budget in MiB.
     pub cache_mb: usize,
+    /// Remote connections used before (connect dialog, ssh:// URLs).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub remote_profiles: Vec<remote::RemoteProfile>,
 }
 
 impl Default for Settings {
@@ -52,6 +59,8 @@ impl Default for Settings {
             show_hover_card: true,
             show_grid: true,
             cache_mb: 1024,
+            #[cfg(not(target_arch = "wasm32"))]
+            remote_profiles: Vec::new(),
         }
     }
 }
@@ -69,6 +78,11 @@ pub enum Msg {
         pane: PaneId,
         var: String,
         coords: Vec<Coord>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    Dir {
+        conn: u64,
+        result: Result<(String, Vec<firstlook_protocol::DirEntry>), String>,
     },
     Tile {
         key: TileKey,
@@ -175,6 +189,24 @@ pub struct FirstLookApp {
     pub(crate) has_gpu: bool,
     pub(crate) actions: Vec<Action>,
     pub(crate) requests: Vec<TileRequest>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) remotes: Vec<Arc<remote::RemoteConn>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    next_conn: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) connect_form: remote::RemoteProfile,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) show_connect: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) browser: Option<ui::remote_ui::Browser>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) ssh_aliases: Vec<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) pending_remote_open: Option<(String, String)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) browsed: Vec<u64>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) egui_ctx: egui::Context,
     window_title: String,
 }
 
@@ -250,9 +282,32 @@ impl FirstLookApp {
             has_gpu,
             actions: Vec::new(),
             requests: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            remotes: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            next_conn: 1,
+            #[cfg(not(target_arch = "wasm32"))]
+            connect_form: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            show_connect: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            browser: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            ssh_aliases: firstlook_remote::ssh::config::aliases(
+                &firstlook_remote::ssh::config::load_user_config(),
+            ),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_remote_open: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            browsed: Vec::new(),
+            egui_ctx: cc.egui_ctx.clone(),
             window_title: String::new(),
         };
         app.store.max_in_flight = workers;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(p) = app.settings.remote_profiles.first() {
+            app.connect_form = p.clone();
+        }
         let first = app.add_pane(Pane::Empty);
         app.tree.root = Some(app.tree.tiles.insert_pane(first));
         app.focused = Some(first);
@@ -302,10 +357,8 @@ impl FirstLookApp {
             return;
         }
         if path.to_string_lossy().starts_with("ssh://") {
-            self.notify(
-                NoticeKind::Error,
-                "Remote files (ssh://) arrive with remote mode in milestone 3.",
-            );
+            #[cfg(not(target_arch = "wasm32"))]
+            self.open_ssh_url(&path.to_string_lossy());
             return;
         }
         self.opening.push(path.clone());
@@ -678,23 +731,21 @@ impl FirstLookApp {
                 let t0 = Instant::now();
                 let report = |f: f32| progress.store(f.to_bits(), Ordering::Relaxed);
                 let values = match &key.kind {
-                    SeriesKind::Profile | SeriesKind::Point => {
-                        firstlook_core::series::point_series(
-                            source.as_ref(),
-                            &var,
-                            key.along,
-                            &key.fixed,
-                            &cancel,
-                            &report,
-                        )
-                    }
+                    SeriesKind::Profile | SeriesKind::Point => series_point(
+                        source.as_ref(),
+                        &var,
+                        key.along,
+                        &key.fixed,
+                        &cancel,
+                        &report,
+                    ),
                     SeriesKind::Area {
                         x_dim,
                         x,
                         y_dim,
                         y,
                         weights,
-                    } => firstlook_core::series::area_mean_series(
+                    } => series_area(
                         source.as_ref(),
                         &var,
                         key.along,
@@ -761,7 +812,7 @@ impl FirstLookApp {
             slots -= 1;
             self.tile_jobs.spawn(move || {
                 let t0 = Instant::now();
-                match get_tile(source.as_ref(), &blocks, &var, &key, &cancel) {
+                match fetch_tile(source.as_ref(), &blocks, &var, &key, &cancel) {
                     Err(e) if e.is_cancelled() => None,
                     result => Some(Msg::Tile {
                         key,
@@ -823,6 +874,8 @@ impl FirstLookApp {
                         m.needs_fit = true;
                     }
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                Msg::Dir { conn, result } => self.on_dir(conn, result),
                 Msg::Tile { key, result } => match result {
                     Ok((tile, ms)) => self.store.insert(tile, ms),
                     Err(e) => {
@@ -1267,6 +1320,54 @@ fn empty_cf() -> VarCf {
     }
 }
 
+/// A tile: computed by the server for remote data, from local blocks otherwise.
+fn fetch_tile(
+    src: &dyn DataSource,
+    blocks: &firstlook_core::tiles::BlockCache,
+    var: &Variable,
+    key: &TileKey,
+    cancel: &CancelToken,
+) -> firstlook_core::Result<Tile> {
+    match src.server_ops() {
+        Some(ops) => ops.tile(var, key, cancel),
+        None => get_tile(src, blocks, var, key, cancel),
+    }
+}
+
+fn series_point(
+    src: &dyn DataSource,
+    var: &Variable,
+    along: usize,
+    fixed: &[usize],
+    cancel: &CancelToken,
+    progress: &dyn Fn(f32),
+) -> firstlook_core::Result<Vec<f32>> {
+    match src.server_ops() {
+        Some(ops) => ops.point_series(var, along, fixed, cancel, progress),
+        None => firstlook_core::series::point_series(src, var, along, fixed, cancel, progress),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn series_area(
+    src: &dyn DataSource,
+    var: &Variable,
+    along: usize,
+    x: (usize, usize, usize),
+    y: (usize, usize, usize),
+    fixed: &[usize],
+    weights: Option<&[f64]>,
+    cancel: &CancelToken,
+    progress: &dyn Fn(f32),
+) -> firstlook_core::Result<Vec<f32>> {
+    match src.server_ops() {
+        Some(ops) => ops.area_series(var, along, x, y, fixed, weights, cancel, progress),
+        None => firstlook_core::series::area_mean_series(
+            src, var, along, x, y, fixed, weights, cancel, progress,
+        ),
+    }
+}
+
 /// Stop the background work a pane started.
 fn cancel_pane(p: &Pane) {
     if let Pane::Line(l) = p {
@@ -1303,6 +1404,8 @@ impl eframe::App for FirstLookApp {
         self.request_series();
         self.pump_tiles();
         self.store.end_frame();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.remote_tick();
         if !self.notices.is_empty() || self.jobs.busy() > 0 || self.tile_jobs.busy() > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
