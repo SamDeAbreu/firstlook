@@ -454,5 +454,11 @@ pub fn run_stdio(cache_bytes: Option<usize>) -> Result<(), String> {
         hostname(),
         cfg.workers
     );
-    serve(std::io::stdin(), std::io::stdout(), cfg)
+    // Shell start-up files may print to stdout before we run; the client
+    // skips everything up to this line.
+    let mut out = std::io::stdout();
+    out.write_all(firstlook_protocol::AGENT_MARKER)
+        .map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())?;
+    serve(std::io::stdin(), out, cfg)
 }

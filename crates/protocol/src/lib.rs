@@ -23,7 +23,63 @@ pub use floats::Floats;
 pub use frame::{FrameError, MAX_FRAME, read_frame, write_frame};
 pub use messages::*;
 
+/// Printed by `firstlook agent --stdio` before the first frame, so a client
+/// can skip anything shell start-up files wrote to stdout.
+pub const AGENT_MARKER: &[u8] = b"\n@@FIRSTLOOK-AGENT-1@@\n";
+
+/// Read and discard bytes up to and including [`AGENT_MARKER`]; returns
+/// what was skipped (for error messages). Gives up after 1 MiB.
+pub fn skip_to_marker(r: &mut dyn std::io::Read) -> std::io::Result<String> {
+    let mut seen: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match r.read(&mut byte)? {
+            0 => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "the agent exited before starting: {}",
+                        String::from_utf8_lossy(&seen).trim()
+                    ),
+                ));
+            }
+            _ => seen.push(byte[0]),
+        }
+        if seen.ends_with(AGENT_MARKER) {
+            seen.truncate(seen.len() - AGENT_MARKER.len());
+            return Ok(String::from_utf8_lossy(&seen).into_owned());
+        }
+        if seen.len() > 1 << 20 {
+            return Err(std::io::Error::other(
+                "no FirstLook agent on the other end (1 MiB of unrelated output)",
+            ));
+        }
+    }
+}
+
 /// Protocol version. Client and agent refuse to talk across versions.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 pub use firstlook_core::VERSION as FIRSTLOOK_VERSION;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marker_skips_noise() {
+        let mut stream: Vec<u8> = b"Welcome to Bouchet!\nmodule loaded\n".to_vec();
+        stream.extend_from_slice(AGENT_MARKER);
+        stream.extend_from_slice(b"FRAMES");
+        let mut r = stream.as_slice();
+        let skipped = skip_to_marker(&mut r).unwrap();
+        assert!(skipped.contains("Welcome"));
+        assert_eq!(r, b"FRAMES");
+        assert!(
+            skip_to_marker(&mut &b"bash: firstlook: command not found\n"[..])
+                .unwrap_err()
+                .to_string()
+                .contains("command not found")
+        );
+    }
+}

@@ -28,7 +28,7 @@ jobs:
         # netCDF-C and HDF5 are built from source (CMake); only windowing headers are needed.
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake libxkbcommon-dev libwayland-dev
+          sudo apt-get install -y cmake libxkbcommon-dev libwayland-dev openssh-server
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --workspace --all-targets
@@ -37,6 +37,13 @@ jobs:
         run: scripts/fetch_samples.sh
       - name: Test
         run: cargo test --workspace
+      - name: Remote mode over real SSH (local cluster-like sshd)
+        if: runner.os == 'Linux'
+        run: |
+          sudo scripts/dev/local-sshd.sh /tmp/firstlook-sshd
+          mkdir -p /tmp/fl-data && cp tests/data/* /tmp/fl-data/ && chmod -R a+rX /tmp/fl-data
+          FIRSTLOOK_SSH_TEST=1 FIRSTLOOK_SSH_DIR=/tmp/firstlook-sshd FIRSTLOOK_SSH_DATA=/tmp/fl-data \
+            cargo test -p firstlook --test ssh -- --nocapture
       - name: Smoke-test the binary
         shell: bash
         run: cargo run -p firstlook -- info tests/data/cf_basic.nc

@@ -83,7 +83,15 @@ impl Session {
         let handle = std::thread::Builder::new()
             .name("remote-hello".into())
             .spawn(move || {
-                let r = Envelope::recv(&mut reader).map(|(e, _)| e);
+                let r = match firstlook_protocol::skip_to_marker(&mut reader) {
+                    Ok(noise) => {
+                        if !noise.trim().is_empty() {
+                            log::info!("remote shell output before the agent: {}", noise.trim());
+                        }
+                        Envelope::recv(&mut reader).map(|(e, _)| e)
+                    }
+                    Err(e) => Err(firstlook_protocol::FrameError::Corrupt(e.to_string())),
+                };
                 let _ = tx.send((r, reader));
             })
             .map_err(|e| Error::Other(e.to_string()))?;

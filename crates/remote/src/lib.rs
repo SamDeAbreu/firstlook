@@ -7,6 +7,7 @@
 //!   that implements [`firstlook_core::DataSource`] and computes tiles and
 //!   series on the agent, and survives reconnects.
 
+pub mod launch;
 pub mod session;
 pub mod source;
 pub mod ssh;
