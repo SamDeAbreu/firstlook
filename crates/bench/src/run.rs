@@ -25,6 +25,11 @@ pub struct Opts {
     pub workers: usize,
     pub cache_bytes: usize,
     pub remote: Option<Remote>,
+    /// Measure through this `firstlook` binary run as `agent --stdio`, over
+    /// a link with `remote`'s latency and bandwidth.
+    pub agent: Option<std::path::PathBuf>,
+    /// Tile requests in flight through the agent.
+    pub agent_inflight: usize,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -52,7 +57,27 @@ pub struct FileReport {
     pub remote_overview_ms: Option<f64>,
     pub remote_zoom_ms: Option<f64>,
     pub remote_step_ms: Option<f64>,
+    pub agent: Option<AgentReport>,
     pub frame: Option<crate::gpu::FrameStats>,
+}
+
+/// Measurements through the real agent over a simulated link.
+#[derive(Debug, Default, Serialize)]
+pub struct AgentReport {
+    pub rtt_ms: f64,
+    pub mbps: f64,
+    pub inflight: usize,
+    pub connect_ms: f64,
+    pub open_ms: f64,
+    pub overview_ms: f64,
+    pub overview_first_tile_ms: f64,
+    pub step_ms: f64,
+    pub zoom_ms: f64,
+    pub point_series_ms: f64,
+    pub area_series_ms: f64,
+    /// Bytes received for the overview, and what the f32 tiles would be raw.
+    pub overview_bytes: u64,
+    pub overview_raw_bytes: u64,
 }
 
 /// Ask the OS to forget a file's cached pages (no root needed), so "cold"
@@ -296,8 +321,146 @@ pub fn bench_file(
         r.remote_step_ms = Some(fetch(&src, &c, &var, &ov1, opts.workers, Some(rem)).0);
     }
 
+    if let (Some(agent), Some(rem)) = (&opts.agent, opts.remote) {
+        drop_os_cache(path);
+        let tiles = AgentTiles {
+            overview: &ov0,
+            step: &ov1,
+            zoom: &zoom,
+        };
+        r.agent = Some(measure_agent(
+            agent,
+            rem,
+            opts.agent_inflight,
+            path,
+            &var,
+            &tiles,
+            &fixed,
+            (cx, cy, nx, ny),
+        )?);
+    }
+
     if let Some(g) = gpu {
         r.frame = Some(g.pan_frames(&zoom_tiles, (win_x, win_y), opts.viewport, 240));
     }
     Ok(r)
+}
+
+struct AgentTiles<'a> {
+    overview: &'a [TileKey],
+    step: &'a [TileKey],
+    zoom: &'a [TileKey],
+}
+
+/// Run the real agent as a child process behind a simulated link and make
+/// the app's requests through the remote client. The agent's caches start
+/// empty, and the OS page cache for the file is dropped first.
+#[allow(clippy::too_many_arguments)]
+fn measure_agent(
+    agent: &Path,
+    rem: Remote,
+    inflight: usize,
+    path: &Path,
+    var: &Variable,
+    tiles: &AgentTiles,
+    fixed: &[usize],
+    (cx, cy, nx, ny): (usize, usize, usize, usize),
+) -> Result<AgentReport, String> {
+    use firstlook_remote::transport::{ChildTransport, Delay, delayed_reader, delayed_writer};
+    use firstlook_remote::{RemoteHost, Session};
+
+    let t = Instant::now();
+    let child = ChildTransport::spawn(
+        &agent.to_string_lossy(),
+        &["agent".into(), "--stdio".into()],
+    )
+    .map_err(|e| format!("cannot start agent {}: {e}", agent.display()))?;
+    let delay = Delay {
+        one_way: rem.latency / 2,
+        bytes_per_sec: rem.bytes_per_sec,
+    };
+    let session = Session::start(
+        delayed_reader(child.stdout, delay),
+        delayed_writer(child.stdin, delay),
+        Duration::from_secs(20),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut proc = child.child;
+    let _stderr = child.stderr;
+    let mut rep = AgentReport {
+        rtt_ms: ms(rem.latency),
+        mbps: rem.bytes_per_sec * 8.0 / 1e6,
+        inflight,
+        connect_ms: ms(t.elapsed()),
+        ..Default::default()
+    };
+    let host = RemoteHost::new("bench");
+    host.set_session(session.clone());
+    let result = (|| {
+        let t = Instant::now();
+        let src: Arc<dyn DataSource> = host
+            .open(&path.to_string_lossy())
+            .map_err(|e| e.to_string())?;
+        rep.open_ms = ms(t.elapsed());
+        let ops = src.server_ops().ok_or("remote source has no server ops")?;
+        let fetch = |keys: &[TileKey]| -> Result<(f64, f64), String> {
+            let next = AtomicUsize::new(0);
+            let first = Mutex::new(f64::NAN);
+            let err = Mutex::new(None::<String>);
+            let t0 = Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..inflight.max(1) {
+                    s.spawn(|| {
+                        while let Some(k) = keys.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            match ops.tile(var, k, &CancelToken::new()) {
+                                Ok(_) => {
+                                    let mut f = first.lock().unwrap();
+                                    if f.is_nan() {
+                                        *f = ms(t0.elapsed());
+                                    }
+                                }
+                                Err(e) => *err.lock().unwrap() = Some(e.to_string()),
+                            }
+                        }
+                    });
+                }
+            });
+            match err.into_inner().unwrap() {
+                Some(e) => Err(e),
+                None => Ok((ms(t0.elapsed()), first.into_inner().unwrap())),
+            }
+        };
+        let b0 = session.bytes_in.load(Ordering::Relaxed);
+        let (total, first) = fetch(tiles.overview)?;
+        rep.overview_bytes = session.bytes_in.load(Ordering::Relaxed) - b0;
+        rep.overview_raw_bytes = (tiles.overview.len() * TILE * TILE * 4) as u64;
+        rep.overview_ms = total;
+        rep.overview_first_tile_ms = first;
+        rep.zoom_ms = fetch(tiles.zoom)?.0;
+        drop_os_cache(path);
+        rep.step_ms = fetch(tiles.step)?.0;
+        let n = fixed.len();
+        let t = Instant::now();
+        ops.point_series(var, 0, fixed, &CancelToken::new(), &|_| {})
+            .map_err(|e| e.to_string())?;
+        rep.point_series_ms = ms(t.elapsed());
+        let t = Instant::now();
+        ops.area_series(
+            var,
+            0,
+            (n - 1, cx + 64, (cx + 96).min(nx)),
+            (n - 2, cy + 64, (cy + 96).min(ny)),
+            fixed,
+            None,
+            &CancelToken::new(),
+            &|_| {},
+        )
+        .map_err(|e| e.to_string())?;
+        rep.area_series_ms = ms(t.elapsed());
+        Ok(rep)
+    })();
+    drop(host);
+    let _ = proc.kill();
+    let _ = proc.wait();
+    result
 }

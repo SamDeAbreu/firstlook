@@ -76,44 +76,72 @@ jobs:
           cargo check --target wasm32-unknown-unknown --no-default-features \
             -p firstlook-core -p firstlook-protocol -p firstlook-render -p firstlook-app
 
+  linux-agent:
+    # The Linux build that remote mode installs on clusters. Built against
+    # glibc 2.28 (AlmaLinux 8, manylinux_2_28) so it runs on RHEL 8 and later.
+    name: Portable Linux build (glibc 2.28)
+    runs-on: ubuntu-22.04
+    container: quay.io/pypa/manylinux_2_28_x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          dnf install -y cmake libxkbcommon-devel wayland-devel
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p firstlook
+      - name: Check glibc requirement and smoke-test
+        run: |
+          need=$(objdump -T target/release/firstlook | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+          echo "requires $need"
+          test "$(printf '%s\nGLIBC_2.28\n' "$need" | sort -V | tail -1)" = GLIBC_2.28
+          target/release/firstlook --version
+          target/release/firstlook info tests/data/chunks.nc > /dev/null
+          cp target/release/firstlook firstlook-linux-x86_64
+          # The tarball keeps the executable bit (artifacts do not).
+          mkdir -p dist/firstlook
+          cp README.md LICENSE-MIT LICENSE-APACHE NOTICE scripts/bouchet/agent-job.sh dist/firstlook/
+          cp target/release/firstlook dist/firstlook/firstlook
+          tar -C dist -czf firstlook-linux-x86_64.tar.gz firstlook
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firstlook-linux-x86_64
+          path: |
+            firstlook-linux-x86_64
+            firstlook-linux-x86_64.tar.gz
+          retention-days: 30
+
   release:
-    name: Release binaries (${{ matrix.os }})
+    name: Release binaries
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, lint, wasm]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Built on the oldest available runner so the binary runs on older glibc.
-          # Milestone 7 moves this to a manylinux container for RHEL-based clusters.
-          - os: ubuntu-22.04
-            archive: firstlook-linux-x86_64.tar.gz
-          - os: windows-latest
-            archive: firstlook-windows-x86_64.zip
-    runs-on: ${{ matrix.os }}
+    needs: [test, lint, wasm, linux-agent]
+    runs-on: windows-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y cmake libxkbcommon-dev libwayland-dev
       - uses: Swatinem/rust-cache@v2
       # Windows keeps the shared C runtime: with crt-static, netCDF's
       # `#define fstat _fstat64` clashes with the static CRT (as in Octant).
       - run: cargo build --release -p firstlook
+      - uses: actions/download-artifact@v4
+        with:
+          name: firstlook-linux-x86_64
+          path: linux
       - name: Package
         shell: bash
         run: |
           mkdir -p dist/firstlook
           cp README.md LICENSE-MIT LICENSE-APACHE NOTICE dist/firstlook/
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            cp target/release/firstlook.exe dist/firstlook/
-            (cd dist && 7z a ../${{ matrix.archive }} firstlook)
-          else
-            cp target/release/firstlook dist/firstlook/
-            tar -C dist -czf ${{ matrix.archive }} firstlook
-          fi
+          cp scripts/bouchet/agent-job.sh dist/firstlook/
+          # The Windows app installs this on the cluster in remote mode.
+          cp target/release/firstlook.exe linux/firstlook-linux-x86_64 dist/firstlook/
+          (cd dist && 7z a ../firstlook-windows-x86_64.zip firstlook)
+          cp linux/firstlook-linux-x86_64.tar.gz .
       - uses: softprops/action-gh-release@v2
         with:
-          files: ${{ matrix.archive }}
+          files: |
+            firstlook-windows-x86_64.zip
+            firstlook-linux-x86_64.tar.gz

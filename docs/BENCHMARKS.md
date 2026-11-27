@@ -6,6 +6,8 @@
 cargo run --release -p firstlook-bench -- gen --dir bench-data          # ~6 GB uncompressed, ~2.3 GB on disk
 cargo run --release -p firstlook-bench -- run --dir bench-data           # local
 cargo run --release -p firstlook-bench -- run --dir bench-data --latency-ms 40 --mbps 100   # remote emulation
+cargo build --release -p firstlook && \
+  cargo run --release -p firstlook-bench -- run --dir bench-data --latency-ms 40 --mbps 100 --agent  # through the real agent
 cargo run --release -p firstlook-bench -- gen --dir big --scale 8 --only huge   # one ~10.8 GB file
 ```
 
@@ -17,6 +19,42 @@ cargo run --release -p firstlook-bench -- gen --dir big --scale 8 --only huge   
 | `huge_plane.nc` | elevation | 4 × 10000 × 20000 (800 MB per step) | 1 × 1000 × 1000 | 3.20 GB | 1.35 GB |
 | `ocean_3d.nc` | temp | 6 × 40 × 721 × 1440 | 1 × 1 × 361 × 720 | 1.00 GB | 0.44 GB |
 | `huge_plane.nc`, `--scale 8` | elevation | 32 × 10000 × 20000 | 1 × 1000 × 1000 | 25.6 GB | 10.8 GB |
+
+## Results (milestone 3)
+
+Same machine and settings as below (4 cores, virtual disk, 1920×1080, 4 tile workers, 1 GiB block cache). Milestone 3 decodes compressed NetCDF-4/HDF5 chunks in parallel outside netCDF-C's lock (see [ARCHITECTURE.md](ARCHITECTURE.md#thread-safety)). The "netCDF-C" column is the same build with `FIRSTLOOK_NO_FAST_CHUNKS=1`, measured in the same session.
+
+| | global 0.1° | | huge plane | | ocean 3-D | |
+|---|---|---|---|---|---|---|
+| | netCDF-C | **M3** | netCDF-C | **M3** | netCDF-C | **M3** |
+| Overview at screen resolution (cold) | 170 ms | **121 ms** | 3.45 s | **1.16 s** | 22 ms | **21 ms** |
+| …first tile on screen | 21 ms | **17 ms** | 0.40 s | **0.13 s** | 10 ms | **8 ms** |
+| Next time step, cold | 161 ms | **117 ms** | 3.22 s | **1.07 s** | 22 ms | **13 ms** |
+| Full-resolution window, cold (see below) | 29 ms | 79 ms | 140 ms | **96 ms** | 6.5 ms | 12 ms |
+| Point time series (cold) | 501 ms | **120 ms** (48 steps) | 45 ms | **16 ms** (4 steps) | 16 ms | **7 ms** |
+| 32×32 area-mean series (cold) | 505 ms | **92 ms** | 0.1 ms | 16 ms | 16 ms | **9 ms** |
+
+The big plane shows about 3× faster on 4 cores, and series over many chunks 3–5× faster. On the 10.8 GB file (`--scale 8`), the overview drops from 3.28 s to 1.15 s, the 32-step point series from 430 to 121 ms, and the area mean from 413 to 86 ms. All of these scale with cores, so a 32-core Bouchet node does better again.
+
+A few cells look worse, and they all have the same cause. The cold *full-resolution window* starts with an empty block cache, but netCDF-C's own decoded-chunk cache still holds the few chunks under the window from the overview, so the netCDF-C path gets them for free. The M3 path decodes them again. The huge-plane area mean is the same case: it reads the chunks the point series just decoded. In the app, the block cache already holds those blocks (3–5 ms either way).
+
+### Through the agent
+
+`--latency-ms 40 --mbps 100 --agent` starts the real `firstlook agent --stdio` as a child process. It sits behind a simulated link with 20 ms each way and a 100 Mbit/s bandwidth cap, and the requests are the app's (`ServerOps::tile` and the series calls), 8 tile requests in flight. The agent's caches start empty and the file's OS page cache is dropped first.
+
+| | global 0.1° | huge plane | ocean 3-D |
+|---|---|---|---|
+| Connect (handshake) / open file | 41 / 50 ms | 41 / 48 ms | 41 / 48 ms |
+| Overview (first tile) | 1.29 s (69 ms) | 1.12 s (178 ms) | 0.24 s (63 ms) |
+| Bytes sent for the overview | 14.4 MB for 31.5 MB of tiles | 6.8 MB for 13.1 MB | 2.4 MB for 4.7 MB |
+| Next time step | 1.28 s | 1.21 s | 0.24 s |
+| Full-resolution window (40 tiles) | 0.50 s | 0.50 s | 0.23 s |
+| Point time series / area mean | 171 / 118 ms | 63 / 59 ms | 48 / 46 ms |
+| *Milestone 2 emulation (uncompressed, 4 in flight): overview* | *1.83 s* | *1.87 s* | *0.30 s* |
+
+The first tile arrives one round trip after the agent has it. A full overview is now bound by bandwidth: 14.4 MB at 100 Mbit/s takes 1.15 s of the 1.29 s. Tile compression (LZ4 after byte-shuffling the floats) halves the bytes. The 10.8 GB file through the agent gives the same overview (1.11 s, first tile 183 ms) and a 32-step point series in 170 ms. A series costs about one round trip plus the agent's read, since only the values travel. The app keeps 6 more tile requests in flight while a remote file is open, to hide latency.
+
+On a slower link, overview time grows with the bytes. Milestone 5 adds animation prefetch, and options to send coarser or 16-bit tiles first, which would help links below about 50 Mbit/s.
 
 ## Results (milestone 2)
 
@@ -41,6 +79,6 @@ The 10.8 GB file (32 steps of 800 MB) opens in **8.8 ms cold, 3.0 ms warm**, its
 - **Opening is metadata-only.** Files of any size open in a few milliseconds, well under the 1 s target.
 - **A coarse picture appears at once.** The first overview tile arrives in 11–400 ms, and the rest stream in. The previous step stays on screen while a new one loads.
 - **Zooming is cheap after the overview.** The overview decodes the chunks under the screen, and the block cache keeps them, so full-resolution tiles of the same area build in a few milliseconds.
-- **The one slow case is decompressing a very large plane.** The 800 MB-per-step plane needs about 3 s for a complete overview, because every compressed chunk of that plane must be inflated. netCDF-C and HDF5 are not thread-safe, so they decompress on one core under a global lock. Milestone 3 removes this bottleneck for NetCDF-4/HDF5: FirstLook will read chunks raw (HDF5 direct chunk reads, under the lock, which is fast) and inflate and unshuffle them in parallel outside the lock. An optional on-disk overview cache, keyed by file size and modification time, is also planned so revisiting a huge file is instant.
-- **The remote emulation is pessimistic.** It sends uncompressed tiles over 4 parallel requests. The real agent (milestone 3) compresses tiles, keeps more requests in flight, and picks a coarser first level on slow links. The milestone 3 benchmark measures it through the real agent with simulated latency.
+- **The one slow case was decompressing a very large plane.** In milestone 2 the 800 MB-per-step plane needed about 3 s for a complete overview: netCDF-C and HDF5 decompress on one core under a global lock. Milestone 3 decodes in parallel outside the lock (1.2 s on 4 cores; see above). An optional on-disk overview cache, keyed by file size and modification time, is still planned so revisiting a huge file is instant.
+- **The remote emulation was pessimistic.** It sent uncompressed tiles over 4 parallel requests. The real agent compresses tiles and the app keeps more requests in flight; see "Through the agent" above.
 - **Frame times here are CPU rasterization.** On any real GPU a frame of tile draws takes well under a millisecond; the per-frame CPU work (building the draw list and uniforms) is shown in the app's status bar ("UI x ms") and is typically 2–4 ms in a debug build.

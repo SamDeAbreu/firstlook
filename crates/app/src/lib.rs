@@ -173,6 +173,8 @@ pub struct FirstLookApp {
     pub(crate) selected: Option<(DatasetId, String)>,
     jobs: Jobs<Msg>,
     tile_jobs: Jobs<Msg>,
+    /// Tile requests in flight for local files (one per worker thread).
+    tile_slots: usize,
     dialog_rx: std::sync::mpsc::Receiver<Vec<PathBuf>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     dialog_tx: std::sync::mpsc::Sender<Vec<PathBuf>>,
@@ -266,7 +268,10 @@ impl FirstLookApp {
             store,
             selected: None,
             jobs: Jobs::new(cc.egui_ctx.clone(), 3),
-            tile_jobs: Jobs::new(cc.egui_ctx.clone(), workers),
+            // Remote tiles mostly wait on the network, so extra threads let
+            // more requests be in flight when a remote file is open.
+            tile_jobs: Jobs::new(cc.egui_ctx.clone(), workers + REMOTE_EXTRA_TILES),
+            tile_slots: workers,
             dialog_rx,
             dialog_tx,
             settings,
@@ -788,6 +793,8 @@ impl FirstLookApp {
 
     /// Start the most urgent tile reads the panes asked for this frame.
     fn pump_tiles(&mut self) {
+        let remote = self.datasets.iter().any(|d| d.source.is_remote());
+        self.store.max_in_flight = self.tile_slots + if remote { REMOTE_EXTRA_TILES } else { 0 };
         let mut reqs = std::mem::take(&mut self.requests);
         reqs.sort_by_key(|r| r.priority);
         let mut slots = self.store.free_slots();
@@ -1319,6 +1326,10 @@ fn empty_cf() -> VarCf {
         mesh: None,
     }
 }
+
+/// Extra tile requests in flight while a remote file is open: enough to
+/// keep a 40 ms link busy (see docs/BENCHMARKS.md).
+const REMOTE_EXTRA_TILES: usize = 6;
 
 /// A tile: computed by the server for remote data, from local blocks otherwise.
 fn fetch_tile(

@@ -1,12 +1,14 @@
 # FirstLook
 
-A fast, GPU-rendered viewer for NetCDF and HDF5 data: climate and ocean model output, reanalyses, simulation volumes. FirstLook runs as a desktop app and, from milestone 3, browses files that stay on a remote HPC cluster over SSH.
+A fast, GPU-rendered viewer for NetCDF and HDF5 data: climate and ocean model output, reanalyses, simulation volumes. FirstLook runs as a desktop app and browses files that stay on a remote HPC cluster over SSH.
 
 FirstLook's features, layout and visual design are modeled on [Octant](https://github.com/ndvis/octant) (see [NOTICE](NOTICE)). It is written in Rust with [egui](https://github.com/emilk/egui) and [wgpu](https://wgpu.rs/), and statically links netCDF-C and HDF5, so the binaries need no separately installed libraries.
 
-> **Status: milestone 2 of 9.** Local files open and browse instantly, large fields load progressively at screen resolution through a bounded cache, and several plots share one window: maps, time series picked from them, and area means. See the [roadmap](#roadmap).
+> **Status: milestone 3 of 9.** Local files open and browse instantly, large fields load progressively at screen resolution through a bounded cache, and several plots share one window: maps, time series picked from them, and area means. **Remote mode** connects to a cluster over SSH, starts a data agent on a compute node through Slurm, and plots files that never leave the cluster. See the [roadmap](#roadmap).
 
 ![FirstLook: two linked maps, a picked point and an area mean, with their time series](docs/screenshots/m2-multipane.png)
+
+![Remote mode: a file on the cluster, with the connection status in the bottom bar](docs/screenshots/m3-remote.png)
 
 ## What works now
 
@@ -22,12 +24,20 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
 - **Linked panes**: stepping time or level in one pane steps every linked pane. Panes match dimensions by name or kind and translate by coordinate value, so a daily file and an hourly file stay on the same date. The chain button in each pane's tab bar links or unlinks it.
 - **Line plots**: any number of series on one axis, with time series from different files lined up by date. Click a map to plot the time series at that point; Shift+drag to plot an area mean (weighted by cos(latitude) on lon/lat grids). Markers on the map match the series colors. Hover shows every series' value at that date, and a click on the line plot moves linked maps to that date. Scroll zooms, drag pans, double-click resets. Long series are drawn as a per-pixel min/max envelope. 1-D variables plot as profiles with sliders for their other dimensions.
 - **Lazy, multi-resolution reading**: a map never reads a whole variable. It asks for 256×256 tiles of the plane it shows, at the level whose cells match the screen's pixels: a coarse overview first (instant), then finer tiles for what is on screen as you zoom, then the neighbours and the next time step in the background. Tiles are built from chunk-aligned blocks, decoded once into a bounded LRU cache (1 GB by default; **Cache** in the top bar, or `--cache-mb`), so each compressed chunk is decompressed once however many tiles and zoom levels use it. While a new step loads, the previous one stays on screen.
+- **Parallel decompression**: for compressed NetCDF-4 and HDF5 files (deflate, shuffle, fletcher32), FirstLook asks HDF5 where each chunk is, then reads and inflates the chunks on all cores. netCDF-C and HDF5 are single-threaded behind a global lock, so this makes big compressed planes about 3× faster to show on a 4-core machine. Other filters fall back to netCDF-C, with identical results.
+- **Remote mode** (the **Remote** button in the top bar):
+  - Pick a host from `~/.ssh/config` (with `ProxyJump`, `IdentityFile`, `User`, `Port`) or type `user@host`. One SSH connection carries everything. It authenticates with your SSH agent (OpenSSH agent or Pageant on Windows), key files (OpenSSH or PuTTY `.ppk`, passphrases asked in the app), then keyboard-interactive (Duo, with a **Send Duo Push** button) or a password. Host keys are checked against `~/.ssh/known_hosts`, and new hosts are confirmed in the app.
+  - The agent runs on a compute node: FirstLook starts a Slurm job (`srun`, partition, time, memory, CPUs, account), attaches to a job you already have (`srun --jobid=N --overlap`), or, for quick looks, runs on the login node. Queue position and the reason a job is waiting are shown while it starts.
+  - If the cluster has no FirstLook, or an older version, the app offers to upload its Linux build to `~/.local/bin` (no root needed). Client and agent check each other's protocol version.
+  - A remote file browser opens on your home directory. Remote files carry a host badge in the Data panel. Open `ssh://host/path/file.nc` from the path bar, or reopen from **Recent**.
+  - Only tiles and series cross the network, compressed (LZ4 with float byte-shuffling, typically half the raw size). The agent builds tiles with its own block cache next to the data, and the data is never copied to your machine.
+  - The bottom bar shows the host and round-trip time; the **Remote** menu shows the compute node and Slurm job. The app pings every 5 s and reconnects automatically (with backoff) after a dropped connection or a restarted job. Open files re-attach, and a job that hit its time limit or was preempted is reported as such.
 - **Non-blocking**: all I/O runs on background threads. Requests nobody needs any more (after a pan, zoom or step) are cancelled, and long series reads show progress and can be cancelled.
 - Dark (default) and light themes, an About dialog with licenses and shortcuts, and `firstlook info FILE` for an `ncdump -h`-style listing.
 
 ## Install
 
-Prebuilt binaries will be attached to GitHub releases (tags `v*`). Milestone 8 adds a Windows installer and a Linux build that runs on Bouchet without root.
+Prebuilt binaries are attached to GitHub releases (tags `v*`): `firstlook-windows-x86_64.zip` (the app, plus the Linux build it installs on clusters) and `firstlook-linux-x86_64.tar.gz`. The Linux build is made against glibc 2.28, so it runs on RHEL/Rocky 8 and later without root. Every CI run also attaches it as the artifact `firstlook-linux-x86_64`. Milestone 8 adds a Windows installer.
 
 ### Build from source
 
@@ -58,7 +68,8 @@ firstlook                         # start empty: Open, drop files, or pick from 
 firstlook --cache-mb 4096 big.nc  # allow 4 GB of decoded data in memory
 firstlook a.nc b.nc data.h5       # open several files
 firstlook info file.nc            # print the structure (like ncdump -h) and exit
-firstlook agent --stdio           # remote data agent (milestone 3)
+firstlook agent --stdio           # data agent (started for you by remote mode)
+firstlook ssh://bouchet/~/data/run1.nc   # open a remote file (connects first)
 ```
 
 | Action | How |
@@ -75,10 +86,75 @@ firstlook agent --stdio           # remote data agent (milestone 3)
 | Jump maps to a date | Click that date on a line plot (linked panes) |
 | New pane | The split buttons in a pane's tab bar, or right-click a variable → Open in a new pane |
 | Rearrange panes | Drag a pane's tab; drag the gaps between panes to resize |
+| Connect to a cluster | **Remote** in the top bar → **Connect to remote…** |
+| Browse remote files | **Remote → Browse files** (opens by itself after connecting) |
 
 ## Use FirstLook on Bouchet from Windows
 
-Remote mode (milestone 3) will let the desktop app on your laptop connect to Yale's Bouchet cluster over SSH. You will be able to start the data agent on a compute node through Slurm, answer Duo prompts inside the app, and browse and plot files that never leave the cluster. The step-by-step guide will appear here with that milestone. Bouchet specifics (login host, partitions, modules) will be taken from YCRC's documentation or left as clearly marked settings for you to fill in.
+FirstLook runs on your laptop and the data stays on Bouchet. The app opens one SSH connection to the login node and starts `firstlook agent` on a compute node through Slurm. The agent reads the files next to the data and sends back only the tiles and series you look at. Nothing is copied to your laptop unless you export it (milestone 8).
+
+Bouchet facts below come from YCRC's documentation ([Bouchet](https://docs.ycrc.yale.edu/clusters/bouchet/), [SSH](https://docs.ycrc.yale.edu/clusters-at-yale/access/ssh/), [MFA](https://docs.ycrc.yale.edu/clusters-at-yale/access/mfa/), [VPN](https://docs.ycrc.yale.edu/clusters-at-yale/access/vpn/)). Check those pages if something has changed. Values in `CAPITALS` are yours to fill in.
+
+### Once
+
+1. **Get a Bouchet account** through YCRC (see [Accounts](https://docs.ycrc.yale.edu/clusters-at-yale/access/accounts/)).
+2. **Make an SSH key** on Windows. In PowerShell (Windows 10 and 11 include OpenSSH):
+
+   ```powershell
+   ssh-keygen -t ed25519
+   ```
+
+   Press Enter to accept `C:\Users\YOU\.ssh\id_ed25519`, and choose a passphrase. A key you already use with PuTTY or MobaXterm (`.ppk`) also works.
+3. **Upload the public key** (`id_ed25519.pub`) at [sshkeys.ycrc.yale.edu](https://sshkeys.ycrc.yale.edu/). YCRC says it can take a few minutes to reach the cluster.
+4. **Add Bouchet to your SSH config.** Create or edit `C:\Users\YOU\.ssh\config` (no file extension):
+
+   ```text
+   Host bouchet
+       HostName bouchet.ycrc.yale.edu
+       User YOUR_NETID
+       IdentityFile ~/.ssh/id_ed25519
+   ```
+
+   FirstLook reads this file, so `bouchet` appears in its host list, and plain `ssh bouchet` works in PowerShell too.
+5. **Optional: avoid typing the key passphrase.** Start the OpenSSH agent once (as administrator: `Get-Service ssh-agent | Set-Service -StartupType Automatic; Start-Service ssh-agent`), then run `ssh-add`. FirstLook uses the agent, or Pageant if you use PuTTY.
+6. **Get FirstLook.** Download `firstlook-windows-x86_64.zip` from the [releases](https://github.com/SamDeAbreu/nc-dataview/releases) and unzip it anywhere. The zip contains `firstlook.exe` and `firstlook-linux-x86_64`, the build FirstLook installs on Bouchet for you. Keep them in the same folder. Milestone 8 replaces the zip with an installer.
+
+### Each session
+
+1. **Off campus, connect to the Yale VPN** first (Cisco AnyConnect/Secure Client to `access.yale.edu`). Without it the connection times out, and FirstLook says so.
+2. **Start FirstLook** and click **Remote → Connect to remote…**.
+3. **Host**: choose `bouchet` from the list.
+4. **Where should the agent run?** Keep *On a compute node: start a Slurm job now*. YCRC allows interactive jobs only in the `devel` partition, which is FirstLook's default. Its limits are 6 hours, 4 CPUs, 60 GB of memory and 2 jobs per user. The defaults (4 hours, 4 CPUs, 16G) fit these. Fill in **Account** only if your group asks you to.
+5. Click **Connect** and answer the prompts in the app:
+   - the first time, confirm Bouchet's host key (FirstLook saves it to `~/.ssh/known_hosts`);
+   - your key passphrase, unless the agent has your key;
+   - **Duo**: click **Send Duo Push** and approve on your phone, or type a passcode.
+6. **The first time**, FirstLook offers to install itself on Bouchet. Click **Upload and continue**: it uploads the Linux build to `~/.local/bin/firstlook` in your home directory (about 30 MB, no root needed). Later connections check the version and only offer to update when the app is newer.
+7. The status reads *Slurm job N is waiting for resources* while `devel` is busy, then *Connected to NODE (job N)*. The file browser opens on your home directory. Go to your data (for example `~/project_pi_PI_NETID/` or `~/scratch_pi_PI_NETID/`, YCRC's shortcuts to your group's storage) and double-click a file.
+
+Remote files work like local ones: maps, time steps, picked series and area means. The agent builds tiles on the compute node with its own cache (4 GB by default, under **Advanced**). The bottom bar shows the round-trip time. If the connection drops (Wi-Fi, VPN, sleep), FirstLook reconnects by itself and your open files come back. When the Slurm job ends, FirstLook says why (time limit, cancelled, preempted). **Reconnect** in the Remote menu starts a new job. **Disconnect** ends the job.
+
+### Longer sessions
+
+`devel` jobs last at most 6 hours. For longer work, submit a batch job that holds an allocation, then attach FirstLook to it:
+
+1. Copy [`scripts/bouchet/agent-job.sh`](scripts/bouchet/agent-job.sh) to Bouchet. Edit the time, CPUs, memory and, if needed, `--account`. It uses the `day` partition: 1 day maximum, or `week` for up to 7 days.
+2. On the login node: `sbatch agent-job.sh`. Note the job id (or find it with `squeue --me`).
+3. In FirstLook's connect dialog, choose *Inside a Slurm job I already have running* and enter the job id. The agent runs as an extra step inside that job (`srun --jobid=N --overlap`, as YCRC documents for attaching to a running job). You can disconnect and reconnect as often as you like while the job runs.
+4. `scancel JOBID` when you are done. The job also ends at its time limit.
+
+### If something goes wrong
+
+| Message | What to do |
+|---|---|
+| *timed out connecting … Yale VPN* | Connect to the VPN, or check `ssh bouchet` in PowerShell. |
+| *Permission denied (publickey)* | Upload the key at sshkeys.ycrc.yale.edu, wait a few minutes, check `IdentityFile`. |
+| *host key changed* | FirstLook refuses to connect. Check YCRC's announcements before removing the old line from `~/.ssh/known_hosts`. |
+| Job waits for a long time | `devel` is busy, or you already have 2 jobs there (`squeue --me`). Wait, cancel a job, or use a batch job as above. |
+| `GLIBC_2.xx not found`, or the install offer keeps coming back | The Linux build needs glibc 2.28 or newer (RHEL/Rocky 8 and later). YCRC does not document Bouchet's OS version; please report the message. |
+| Anything else | The error shows the last lines the agent or Slurm printed. On Bouchet, `~/.local/bin/firstlook info FILE` prints what the agent sees in a file. |
+
+Running the agent on a login node (*On the login node*) is meant only for quick looks at small files: YCRC asks users not to run heavy work there.
 
 ## Development
 
@@ -86,13 +162,15 @@ Remote mode (milestone 3) will let the desktop app on your laptop connect to Yal
 crates/
   core/      data model, CF decoding, DataSource trait, netCDF/HDF5 reader (netCDF-C, static),
              block cache, multi-resolution tiles, series reads
-  protocol/  versioned binary data protocol (milestone 3)
+  protocol/  versioned binary protocol between the app and the agent: framing, LZ4, float shuffling
   render/    wgpu renderers (heatmap), colormaps, normalization
   app/       egui UI shared by desktop and browser
-  agent/     `firstlook agent --stdio` (milestone 3)
+  agent/     `firstlook agent --stdio`: serves files, tiles and series next to the data
+  remote/    SSH client (russh: config, keys, agents, Duo), Slurm launcher, remote DataSource
   desktop/   the `firstlook` binary
   bench/     `firstlook-bench`: synthetic multi-GB files and performance measurements
-scripts/     fixture, colormap and sample-download scripts
+scripts/     fixture, colormap and sample-download scripts; bouchet/agent-job.sh;
+             dev/local-sshd.sh (a cluster-like sshd with a fake Slurm, for testing remote mode)
 tests/data/  small committed sample files (made by scripts/make_fixtures.py)
 ```
 
@@ -107,23 +185,26 @@ cargo fmt --all
 
 ### Benchmarks
 
-`firstlook-bench` writes synthetic chunked, compressed NetCDF-4 files (about 6 GB uncompressed; `--scale 2` doubles that) and measures them the way the app reads data. It reports open time (cold and warm OS cache), the time to a screen-sized overview, a time step, a full-resolution window, a point time series and an area mean, and the GPU frame time while panning. `--latency-ms`/`--mbps` emulate a remote link per tile request; milestone 3 adds the same run through the real agent.
+`firstlook-bench` writes synthetic chunked, compressed NetCDF-4 files (about 6 GB uncompressed; `--scale 2` doubles that) and measures them the way the app reads data. It reports open time (cold and warm OS cache), the time to a screen-sized overview, a time step, a full-resolution window, a point time series and an area mean, and the GPU frame time while panning. `--latency-ms`/`--mbps` emulate a remote link per tile request, and `--agent` adds the same requests through the real agent over a simulated link of that latency and bandwidth.
 
 ```bash
 cargo run --release -p firstlook-bench -- gen --dir bench-data
 cargo run --release -p firstlook-bench -- run --dir bench-data
-cargo run --release -p firstlook-bench -- run --dir bench-data --latency-ms 40 --mbps 100
+cargo build --release -p firstlook   # the agent for --agent
+cargo run --release -p firstlook-bench -- run --dir bench-data --latency-ms 40 --mbps 100 --agent
 ```
+
+To try remote mode without a cluster, run `sudo scripts/dev/local-sshd.sh /tmp/firstlook-sshd` in a disposable Linux container or VM (it creates a user). It starts an sshd on 127.0.0.1:2222 that asks for a key and a Duo-style second factor, has a fake `srun`, and writes an SSH config with the host `testcluster` to the given directory. `cargo test -p firstlook --test ssh` uses it when `FIRSTLOOK_SSH_TEST=1`.
 
 See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for results.
 
-CI (GitHub Actions) builds and tests on Linux and Windows, checks formatting and clippy, checks that the shared crates compile for `wasm32`, and attaches release binaries to `v*` tags.
+CI (GitHub Actions) builds and tests on Linux and Windows, runs remote mode end to end over real SSH against the local sshd, checks formatting and clippy, checks that the shared crates compile for `wasm32`, builds the portable Linux binary, and attaches release binaries to `v*` tags.
 
 ## Roadmap
 
 1. ✅ Workspace, NetCDF/HDF5 reading with CF decoding, variable browser, heatmap with hover readout
 2. ✅ Lazy chunked I/O with a bounded LRU cache, multi-resolution downsampling, a benchmark suite with multi-GB synthetic files, line plots with point picking, and **multi-panel views**: several plots of different data in one window (for example a heatmap with line plots beside it), in freely tiled panels (split, resize and drag, like an IDE), with time/level steps linked by default and cursor, pan/zoom and color-limit links available per panel
-3. Protocol crate, `firstlook agent`, and remote mode over SSH (connect dialog, Slurm launch, Duo/2FA, binary upload, remote file browser)
+3. ✅ Protocol crate, `firstlook agent`, and remote mode over SSH (connect dialog, Slurm launch, Duo/2FA, binary upload, remote file browser, automatic reconnect), and parallel chunk decompression
 4. **Analysis**: anomaly, differences, unit conversion, and **nth-order spatial and temporal derivatives (including mixed partials), gradient, divergence, vertical vorticity and full 3-D curl, in physical units on the sphere** (finite differences by default, spectral where valid; see [docs/DERIVATIVES.md](docs/DERIVATIVES.md)), computed on the agent for remote data
 5. Globe and map projections, coastlines, more than 200 colormaps, animation with remote prefetch
 6. Volume rendering, surfaces, point clouds, overlays

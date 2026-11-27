@@ -10,10 +10,11 @@
 | Crate | Role |
 |---|---|
 | `firstlook-core` | Format-neutral model (`DatasetMeta`, `Group`, `Variable`, `Attribute`), CF interpretation (`cf::VarCf`, `cf::Decoder`, `cf::CfTime`), hyperslab selections, statistics, and the `DataSource` trait. Feature `netcdf` adds the netCDF-C/HDF5 reader (native only). |
-| `firstlook-protocol` | Versioned, transport-agnostic binary API (milestone 3). Carries the core types, which are all `serde`-serializable. |
+| `firstlook-protocol` | Versioned, transport-agnostic binary API between the app and the agent: postcard messages in length-prefixed frames, LZ4 for large frames, float arrays byte-shuffled then LZ4-compressed. Carries the core types, which are all `serde`-serializable. |
 | `firstlook-render` | wgpu renderers that live in egui-wgpu's callback resources, the colormap registry and its GPU atlas, and normalization. |
 | `firstlook-app` | The egui interface. It reaches data only through `DataSource`, so a local file, a remote agent and the browser look the same. |
-| `firstlook-agent` | `firstlook agent --stdio`: serves the protocol next to the data (milestone 3). |
+| `firstlook-agent` | `firstlook agent --stdio`: serves the protocol next to the data, with a worker pool, per-request cancellation and its own block cache. |
+| `firstlook-remote` | The client side: `Session` (handshake, request ids, cancellation, ping), `RemoteSource` (a `DataSource` whose `ServerOps` ask the agent for tiles and series), the SSH client (russh) and the Slurm launcher. Native only. |
 | `firstlook` (desktop) | The binary: GUI, `info`, `agent`. |
 
 ## Data flow
@@ -47,7 +48,7 @@ The UI thread never blocks. Statistics and the automatic color range come from t
 | `TileStore` (app) | finished tiles at every level | 384 MiB |
 | `HeatmapRenderer` (render) | GPU textures of tiles drawn recently | 512 MiB |
 
-`tiles::block_shape` starts from the storage chunks, merges tiny chunks along the trailing dimensions, and splits huge ones, leading dimensions first. A block that spans several time steps serves all of them, which makes stepping and animation cheap. The block cache deduplicates concurrent loads: two tiles needing the same block wait for one read. The agent (milestone 3) uses the same `get_tile`, so remote and local reads share the code. Only tiles cross the network.
+`tiles::block_shape` starts from the storage chunks, merges tiny chunks along the trailing dimensions, and splits huge ones, leading dimensions first. A block that spans several time steps serves all of them, which makes stepping and animation cheap. The block cache deduplicates concurrent loads: two tiles needing the same block wait for one read. The agent uses the same `get_tile`, so remote and local reads share the code. Only tiles cross the network.
 
 ## Panes
 
@@ -62,6 +63,27 @@ Panes report what they want as `Action`s, and the app applies them after drawing
 
 The canvas works in *source index space*: cell `i` spans `[i, i+1)`. A `Mapping` converts between screen points and indices with per-axis signs, so that coordinates always grow rightward and upward whatever their storage order. Tick labels are computed in coordinate space (calendar-aware for time, degree-friendly for lon/lat) and placed through `Coord::index_of`.
 
+## Remote mode
+
+```text
+app (laptop)                                  login node                 compute node
+RemoteConn ── russh: one SSH connection ──▶ sshd ── exec: bash -lc 'srun … firstlook agent --stdio'
+  │  auth: agent → keys → keyboard-interactive (Duo) → password          │
+  │  prompts (host key, passphrase, Duo) go to the UI through UiPrompter │
+  ▼                                                                       ▼
+Session ◀══════ frames over the exec channel's stdin/stdout ═══════▶ agent::serve
+  RemoteHost (one per connection) ─ RemoteSource (one per open file)      worker pool
+    DataSource::metadata / read_f32 → Open / ReadF32 requests             NetcdfSource
+    ServerOps::tile / point_series / area_series → Tile / …Series         BlockCache + get_tile
+```
+
+- **Startup.** `launch::probe` runs `uname` and `~/.local/bin/firstlook --version` over the connection. If the agent is missing or older, the app offers to upload its Linux build (`cat > path.part && chmod && mv`). `launch::start` then runs the agent through `srun` (or `srun --jobid=N --overlap`, or directly) and watches Slurm's stderr for queue and allocation messages. The agent writes a marker line before the first frame, so login-shell noise on stdout is skipped.
+- **What crosses the network.** For a remote file the app's tile workers call `ServerOps::tile`, so the agent reads chunks, decodes them into its block cache and builds the 256×256 tile there. Only finished tiles (compressed) and series come back. Raw `read_f32` is used for coordinates and small variables. File paths are opened on the agent. Nothing is cached on the laptop's disk.
+- **Failure.** Each request can be cancelled (`Cancel{id}`), which the agent passes to the read through `CancelToken`. The app pings every 5 s. When the session dies, `RemoteConn` explains why from Slurm's last messages (time limit, cancellation, preemption, node failure) and reconnects with backoff. `RemoteHost::set_session` bumps a generation counter, and each `RemoteSource` reopens its file on the new session the next time it is used.
+- **No SFTP fallback.** netCDF-C cannot read through SFTP without copying the file, which would break the rule that data stays on the cluster. A fallback would need a pure-Rust HDF5/netCDF reader working over ranged reads, which is not built.
+
 ## Thread safety
 
 netCDF-C is not thread-safe. Every call holds its global re-entrant lock (`netcdf_sys::libnetcdf_lock`, shared with HDF5), and reads are split into blocks of about a million elements, so other work and cancellation get a turn between blocks.
+
+Decompression would serialize behind that lock, so `backends/h5chunks.rs` takes it out. NetCDF-4 and HDF5 files get a second, read-only HDF5 handle. For a read, the module finds the chunks under the selection. Under the lock it asks HDF5 for each chunk's file address and filter mask (`H5Dget_chunk_info_by_coord`, cheap). Without the lock it reads the bytes with positioned reads, undoes fletcher32, deflate and shuffle, converts with C casts, and scatters the selected elements into the output. A read of several chunks uses all cores. Concurrent reads (tile workers, the agent's pool) each decode on their own thread. Chunks that were never written return the dataset's fill value. Datasets with other filters or types, files with a userblock, and small reads inside one chunk (which netCDF-C's chunk cache serves well) stay on netCDF-C. `tests/fast_chunks.rs` checks that both paths return identical bits on every layout in `tests/data/chunks.nc`. Set `FIRSTLOOK_NO_FAST_CHUNKS=1` to turn it off.

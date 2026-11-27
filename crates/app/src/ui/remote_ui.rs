@@ -221,7 +221,7 @@ pub fn connect_dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                         ui.add(egui::DragValue::new(&mut r.cpus).range(1..=128)).on_hover_text("More CPUs build tiles in parallel");
                         ui.end_row();
                         ui.label("Account");
-                        ui.add_sized([110.0, 20.0], egui::TextEdit::singleline(&mut r.account).hint_text("default")).on_hover_text("Slurm --account (Bouchet: pi_<netid>); empty uses your default");
+                        ui.add_sized([110.0, 20.0], egui::TextEdit::singleline(&mut r.account).hint_text("default")).on_hover_text("Slurm --account; empty uses your default (ask your PI or YCRC whether jobs need one)");
                         ui.label("Other");
                         ui.add_sized([110.0, 20.0], egui::TextEdit::singleline(&mut r.extra).hint_text("e.g. --constraint=…"));
                         ui.end_row();

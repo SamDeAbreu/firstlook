@@ -48,6 +48,15 @@ enum Cmd {
         /// Emulated link bandwidth in Mbit/s (with --latency-ms).
         #[arg(long, default_value_t = 100.0)]
         mbps: f64,
+        /// With --latency-ms: also measure through the real agent, this
+        /// `firstlook` binary (default: next to firstlook-bench).
+        #[arg(long)]
+        agent: bool,
+        #[arg(long)]
+        agent_bin: Option<PathBuf>,
+        /// Tile requests in flight through the agent.
+        #[arg(long, default_value_t = 8)]
+        inflight: usize,
         /// Skip the GPU frame-time test.
         #[arg(long)]
         no_gpu: bool,
@@ -73,6 +82,9 @@ fn main() {
             cache_mb,
             latency_ms,
             mbps,
+            agent,
+            agent_bin,
+            inflight,
             no_gpu,
             json,
         } => {
@@ -88,7 +100,18 @@ fn main() {
                     latency: Duration::from_millis(l),
                     bytes_per_sec: mbps * 1e6 / 8.0,
                 }),
+                agent: (agent || agent_bin.is_some()).then(|| {
+                    agent_bin.unwrap_or_else(|| {
+                        let exe = std::env::current_exe().unwrap_or_default();
+                        exe.with_file_name(format!("firstlook{}", std::env::consts::EXE_SUFFIX))
+                    })
+                }),
+                agent_inflight: inflight,
             };
+            if opts.agent.is_some() && opts.remote.is_none() {
+                eprintln!("--agent needs --latency-ms");
+                std::process::exit(2);
+            }
             let mut gpu = if no_gpu { None } else { gpu::Gpu::new((w, h)) };
             if !no_gpu && gpu.is_none() {
                 eprintln!("no GPU adapter: skipping frame times");
@@ -173,6 +196,27 @@ fn print_report(r: &run::FileReport, o: &run::Opts) {
             r.remote_first_tile_ms.unwrap_or(f64::NAN),
             rem.latency.as_millis(),
             rem.bytes_per_sec * 8.0 / 1e6
+        );
+    }
+    if let Some(a) = &r.agent {
+        println!(
+            "  through the agent  ({:.0} ms RTT, {:.0} Mbit/s, {} in flight)",
+            a.rtt_ms, a.mbps, a.inflight
+        );
+        println!(
+            "    connect {:.0} ms, open {:.0} ms",
+            a.connect_ms, a.open_ms
+        );
+        println!(
+            "    overview {:.0} ms (first tile {:.0} ms), {:.1} MB sent for {:.1} MB of tiles",
+            a.overview_ms,
+            a.overview_first_tile_ms,
+            a.overview_bytes as f64 / 1e6,
+            a.overview_raw_bytes as f64 / 1e6
+        );
+        println!(
+            "    next step {:.0} ms, full-res window {:.0} ms, point series {:.0} ms, area mean {:.0} ms",
+            a.step_ms, a.zoom_ms, a.point_series_ms, a.area_series_ms
         );
     }
     if let Some(f) = &r.frame {

@@ -1703,6 +1703,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "firstlook-core",
+ "firstlook-remote",
  "firstlook-render",
  "libc",
  "netcdf-sys",

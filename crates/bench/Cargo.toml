@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 firstlook-core = { workspace = true, features = ["netcdf"] }
 firstlook-render.workspace = true
+firstlook-remote.workspace = true
 netcdf-sys.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true
