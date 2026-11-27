@@ -6,6 +6,8 @@ Gridscope's features, layout and visual design are modeled on [Octant](https://g
 
 > **Status: milestone 1 of 8.** Opening and browsing local files, CF decoding, and GPU heatmaps with a hover readout all work. See the [roadmap](#roadmap).
 
+![Gridscope: sea surface temperature with a land mask, hover card and colorbar](docs/screenshots/m1-heatmap-dark.png)
+
 ## What works now (milestone 1)
 
 - **Files**: NetCDF-3 (classic, 64-bit offset, CDF5), NetCDF-4, and plain HDF5. Open them from the command line, with **Open** (Ctrl+O), by dragging them onto the window, by pasting a path into the top bar, or from **Recent**. You can have several files open at once.
