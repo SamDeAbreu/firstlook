@@ -26,3 +26,7 @@ FirstLook will compute nth-order spatial and temporal derivatives, gradients, di
 5. **Units** follow from the inputs: K per metre, s⁻¹ for vorticity, per day for time derivatives on daily data. Time derivatives use the decoded calendar, so a `noleap` month is 365/12 days, not 30.4375.
 
 Both methods get unit tests against analytic fields (e.g. sin λ cos φ on the sphere, Rossby–Haurwitz waves for vorticity) and convergence tests that check the order of accuracy.
+
+## Agreed scope
+
+The full set: nth-order derivatives along any spatial or time axis, mixed partials (such as ∂²/∂x∂t), gradient, divergence, vertical vorticity from (u, v), and full 3-D curl when a vertical component exists. All are in physical units on the sphere.

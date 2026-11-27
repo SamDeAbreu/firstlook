@@ -99,9 +99,9 @@ CI (GitHub Actions) builds and tests on Linux and Windows, checks formatting and
 ## Roadmap
 
 1. ✅ Workspace, NetCDF/HDF5 reading with CF decoding, variable browser, heatmap with hover readout
-2. Lazy chunked I/O with a bounded LRU cache, multi-resolution downsampling, a benchmark suite with multi-GB synthetic files, line plots with point picking, and **multi-panel views**: several plots of different data in one window (for example a heatmap with line plots beside it), with linked time steps and cursors
+2. Lazy chunked I/O with a bounded LRU cache, multi-resolution downsampling, a benchmark suite with multi-GB synthetic files, line plots with point picking, and **multi-panel views**: several plots of different data in one window (for example a heatmap with line plots beside it), in freely tiled panels (split, resize and drag, like an IDE), with time/level steps linked by default and cursor, pan/zoom and color-limit links available per panel
 3. Protocol crate, `firstlook agent`, and remote mode over SSH (connect dialog, Slurm launch, Duo/2FA, binary upload, remote file browser)
-4. **Analysis**: anomaly, differences, unit conversion, and **nth-order spatial and temporal derivatives, gradient, divergence and curl** (finite differences by default, spectral where valid; see [docs/DERIVATIVES.md](docs/DERIVATIVES.md)), computed on the agent for remote data
+4. **Analysis**: anomaly, differences, unit conversion, and **nth-order spatial and temporal derivatives (including mixed partials), gradient, divergence, vertical vorticity and full 3-D curl, in physical units on the sphere** (finite differences by default, spectral where valid; see [docs/DERIVATIVES.md](docs/DERIVATIVES.md)), computed on the agent for remote data
 5. Globe and map projections, coastlines, more than 200 colormaps, animation with remote prefetch
 6. Volume rendering, surfaces, point clouds, overlays
 7. Curvilinear and unstructured grids (UGRID, MPAS, ICON, cubed-sphere), including derivatives on them
