@@ -543,8 +543,8 @@ fn line_controls(ui: &mut Ui, id: PaneId, l: &mut LinePane, actions: &mut Vec<Ac
                 .selected_text(dim_label(&s.coords[s.along]))
                 .width(170.0)
                 .show_ui(ui, |ui| {
-                    for d in 0..s.var.ndim() {
-                        ui.selectable_value(&mut pick, d, dim_label(&s.coords[d]));
+                    for (d, c) in s.coords.iter().enumerate().take(s.var.ndim()) {
+                        ui.selectable_value(&mut pick, d, dim_label(c));
                     }
                 })
                 .response
