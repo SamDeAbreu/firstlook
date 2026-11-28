@@ -120,14 +120,17 @@ pub fn agent_command(o: &LaunchOptions) -> String {
 pub struct Probe {
     pub arch: String,
     pub os: String,
-    /// `firstlook --version` output's version, if installed.
+    /// `firstlook --version` output after the name (release and protocol),
+    /// if installed.
     pub version: Option<String>,
     pub has_slurm: bool,
 }
 
 impl Probe {
+    /// Same release and protocol as this client. Agents from before the
+    /// protocol was printed (`firstlook 0.1.0`) count as out of date.
     pub fn up_to_date(&self) -> bool {
-        self.version.as_deref() == Some(firstlook_core::VERSION)
+        self.version.as_deref() == Some(firstlook_protocol::VERSION_STRING)
     }
 }
 
@@ -399,6 +402,13 @@ mod tests {
             ),
             ("Linux", "x86_64", Some("0.1.0"), true)
         );
+        // An agent that does not print its protocol is out of date.
+        assert!(!p.up_to_date());
+        let cur = format!(
+            "Linux\nx86_64\nfirstlook {}\nslurm\n",
+            firstlook_protocol::VERSION_STRING
+        );
+        assert!(parse_probe(&cur).unwrap().up_to_date());
         let p = parse_probe("Linux\naarch64\nnone\nnoslurm\n").unwrap();
         assert!(p.version.is_none() && !p.has_slurm);
         assert!(parse_probe("garbage").is_none());

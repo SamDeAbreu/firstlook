@@ -22,7 +22,7 @@ egui.workspace = true
 env_logger.workspace = true
 log.workspace = true
 clap = { version = "4.5", features = ["derive"] }
+firstlook-protocol.workspace = true
 
 [dev-dependencies]
 firstlook-remote.workspace = true
-firstlook-protocol.workspace = true

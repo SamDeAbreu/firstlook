@@ -293,7 +293,7 @@ pub fn prompts(app: &mut FirstLookApp, ctx: &egui::Context) {
                 .show(ctx, |ui| {
                     match &probe.version {
                         None => ui.label(format!("FirstLook is not installed at {} on {}.", c.profile.launch.agent_path, c.label())),
-                        Some(v) => ui.label(format!("{} has FirstLook {v}; this app is {}. They must match.", c.label(), firstlook_core::VERSION)),
+                        Some(v) => ui.label(format!("{} has FirstLook {v}; this app is {}. They must match, so the agent there needs updating.", c.label(), firstlook_protocol::VERSION_STRING)),
                     };
                     match &binary {
                         Some(p) => {

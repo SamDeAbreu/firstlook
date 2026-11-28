@@ -170,13 +170,16 @@ pub enum Response {
         var: Variable,
         added: Vec<Variable>,
     },
-    /// Paths removed by an undefine (the variable and helpers only it used).
-    Removed(Vec<String>),
     Ok,
     Error {
         kind: ErrorKind,
         message: String,
     },
+    // New responses go at the end only: a variant's position is its wire
+    // tag, and `Hello` and `Error` must stay readable by older and newer
+    // peers so a version mismatch is reported as such.
+    /// Paths removed by an undefine (the variable and helpers only it used).
+    Removed(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -215,6 +218,43 @@ impl Envelope {
 
 #[cfg(test)]
 mod tests {
+
+    /// The handshake must stay readable across versions: `Hello` and
+    /// `Error` keep their wire tags (variant positions) forever, so an old
+    /// agent's "wrong protocol" reply is understood as such.
+    #[test]
+    fn handshake_tags_are_frozen() {
+        let enc = |body: Body| Envelope { id: 0, body }.encode();
+        // id 0, Body::Request = 0, Request::Hello = 0.
+        let b = enc(Body::Request(Request::Hello {
+            protocol: 1,
+            client_version: String::new(),
+        }));
+        assert_eq!(&b[..3], &[0, 0, 0]);
+        // Body::Response = 1, Response::Hello = 0.
+        let b = enc(Body::Response(Response::Hello {
+            protocol: 1,
+            agent_version: String::new(),
+            hostname: String::new(),
+            cpus: 0,
+            home: String::new(),
+            cache_bytes: 0,
+            slurm_job: None,
+        }));
+        assert_eq!(&b[..3], &[0, 1, 0]);
+        // Response::Error = 13, as in protocol 2.
+        let b = enc(Body::Response(Response::Error {
+            kind: ErrorKind::Version,
+            message: String::new(),
+        }));
+        assert_eq!(&b[..3], &[0, 1, 13]);
+    }
+
+    #[test]
+    fn version_string_names_the_protocol() {
+        assert!(crate::VERSION_STRING.ends_with(&format!(" protocol {}", crate::PROTOCOL_VERSION)));
+    }
+
     use super::*;
     use firstlook_core::selection::DimSlice;
     use firstlook_core::tiles::PlaneKey;

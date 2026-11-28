@@ -7,7 +7,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     name = "firstlook",
-    version,
+    version = firstlook_protocol::VERSION_STRING,
     about = "A fast viewer for NetCDF and HDF5 data"
 )]
 struct Cli {

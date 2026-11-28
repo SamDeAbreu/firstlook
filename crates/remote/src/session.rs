@@ -119,7 +119,7 @@ impl Session {
             }) => {
                 if protocol != PROTOCOL_VERSION {
                     return Err(Error::Other(format!(
-                        "agent speaks protocol {protocol}, this client {PROTOCOL_VERSION}"
+                        "the FirstLook agent on the remote machine speaks protocol {protocol}, this app {PROTOCOL_VERSION}: reconnect and accept the offer to update it"
                     )));
                 }
                 AgentInfo {
@@ -131,8 +131,22 @@ impl Session {
                     slurm_job,
                 }
             }
-            Body::Response(Response::Error { message, .. }) => return Err(Error::Other(message)),
-            _ => return Err(Error::Other("unexpected handshake reply".into())),
+            Body::Response(Response::Error { kind, message }) => {
+                return Err(Error::Other(
+                    if kind == firstlook_protocol::ErrorKind::Version {
+                        format!(
+                            "the FirstLook agent on the remote machine is a different version ({message}): reconnect and accept the offer to update it"
+                        )
+                    } else {
+                        message
+                    },
+                ));
+            }
+            _ => {
+                return Err(Error::Other(
+                    "the FirstLook agent on the remote machine did not understand this app (probably a different version): reconnect and accept the offer to update it".into(),
+                ));
+            }
         };
         let s = Arc::new(Session {
             writer: Mutex::new(writer),
