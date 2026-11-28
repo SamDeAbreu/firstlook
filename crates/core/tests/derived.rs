@@ -442,6 +442,7 @@ fn gradient_mean_anomaly_difference_convert() {
             op: Op::Mean {
                 var: "/t".into(),
                 dim: "time".into(),
+                range: None,
             },
         })
         .unwrap();
@@ -457,6 +458,7 @@ fn gradient_mean_anomaly_difference_convert() {
             op: Op::Anomaly {
                 var: "/t".into(),
                 dim: "time".into(),
+                range: None,
             },
         })
         .unwrap();
@@ -466,6 +468,34 @@ fn gradient_mean_anomaly_difference_convert() {
         let t = (k / (g.ny * g.nx)) as f64;
         assert!((v - (t - 1.5)).abs() < 1e-4, "{v}");
     }
+    // Against a base period (the first two steps): t − 0.5.
+    let base = src
+        .define(&DerivedSpec {
+            name: String::new(),
+            op: Op::Anomaly {
+                var: "/t".into(),
+                dim: "time".into(),
+                range: Some((0, 2)),
+            },
+        })
+        .unwrap();
+    assert_eq!(base.name, "t_anom_time_0_1");
+    let a = read_all(&src, &base.path);
+    for (k, v) in a.iter().enumerate() {
+        let t = (k / (g.ny * g.nx)) as f64;
+        assert!((v - (t - 0.5)).abs() < 1e-4, "{v}");
+    }
+    assert!(
+        src.define(&DerivedSpec {
+            name: String::new(),
+            op: Op::Mean {
+                var: "/t".into(),
+                dim: "time".into(),
+                range: Some((3, 3)),
+            },
+        })
+        .is_err()
+    );
     // The helper mean is not listed.
     assert!(
         src.metadata()
@@ -695,4 +725,113 @@ fn rossby_haurwitz_vorticity() {
         let e = rel_err(&read_all(&src, &z.path), &want);
         assert!(e < tol, "accuracy {acc}: {e}");
     }
+}
+
+#[test]
+fn sections_sample_along_a_line() {
+    // f = 100·lev + 2x + y on cell centres: bilinear sampling is exact.
+    let (nl, ny, nx) = (3usize, 10usize, 20usize);
+    let mut data = Vec::with_capacity(nl * ny * nx);
+    for l in 0..nl {
+        for y in 0..ny {
+            for x in 0..nx {
+                data.push(100.0 * l as f64 + 2.0 * x as f64 + y as f64);
+            }
+        }
+    }
+    let mem = MemSource::new(
+        "box",
+        vec![(
+            "f",
+            vec![("lev", nl), ("y", ny), ("x", nx)],
+            vec![("units", s("K"))],
+            data,
+        )],
+    );
+    let src = DerivedSource::new(Arc::new(mem), new_block_cache(1 << 20), None);
+    let (a, b, n) = ([2.5, 1.5], [12.5, 6.5], 11);
+    let sec = src
+        .define(&DerivedSpec {
+            name: String::new(),
+            op: Op::Section {
+                var: "/f".into(),
+                x_dim: "x".into(),
+                y_dim: "y".into(),
+                a,
+                b,
+                n,
+            },
+        })
+        .unwrap();
+    assert_eq!(sec.name, "f_section");
+    assert_eq!(sec.shape(), vec![nl, n]);
+    assert_eq!(sec.dims[1].name, "f_section_distance");
+    assert_eq!(sec.units(), Some("K"));
+    let v = read_all(&src, &sec.path);
+    for l in 0..nl {
+        for k in 0..n {
+            let t = k as f64 / (n - 1) as f64;
+            let (x, y) = (
+                a[0] + (b[0] - a[0]) * t - 0.5,
+                a[1] + (b[1] - a[1]) * t - 0.5,
+            );
+            let want = 100.0 * l as f64 + 2.0 * x + y;
+            assert!(
+                (v[l * n + k] - want).abs() < 1e-9,
+                "{l} {k}: {} vs {want}",
+                v[l * n + k]
+            );
+        }
+    }
+    // Its distance coordinate (cells here: no physical coordinates).
+    let d = read_all(&src, "/f_section_distance");
+    assert!((d[n - 1] - 10f64.hypot(5.0)).abs() < 1e-9 && d[0] == 0.0);
+    // A partial read (one level, some points) matches.
+    let part = src
+        .read_f64(
+            &sec.path,
+            &Hyperslab(vec![
+                DimSlice::index(2),
+                DimSlice {
+                    start: 3,
+                    count: 3,
+                    stride: 2,
+                },
+            ]),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(&part.data[..], &[v[2 * n + 3], v[2 * n + 5], v[2 * n + 7]]);
+    // Removing the section removes its coordinate too.
+    src.remove(&sec.path).unwrap();
+    assert!(src.metadata().variable("/f_section_distance").is_none());
+}
+
+#[test]
+fn sections_measure_km_on_the_sphere() {
+    let g = Grid::new(2.0);
+    let src = g.source(vec![("t", "K", g.field(|_, l, p| l.sin() * p.cos()))]);
+    let sec = src
+        .define(&DerivedSpec {
+            name: String::new(),
+            op: Op::Section {
+                var: "/t".into(),
+                x_dim: "lon".into(),
+                y_dim: "lat".into(),
+                // Along the equator (row 40 is 0°N), 10 cells (20°) of longitude.
+                a: [0.5, 40.5],
+                b: [10.5, 40.5],
+                n: 11,
+            },
+        })
+        .unwrap();
+    let d = read_all(&src, &format!("/{}_distance", sec.name));
+    let want = 6371.229 * 20f64.to_radians();
+    assert!((d[10] - want).abs() / want < 0.01, "{} vs {want}", d[10]);
+    let dist = src
+        .metadata()
+        .variable(&format!("/{}_distance", sec.name))
+        .cloned()
+        .unwrap();
+    assert_eq!(dist.units(), Some("km"));
 }

@@ -160,6 +160,24 @@ fn point_and_area_series() {
     )
     .unwrap();
     assert!((m[0] - (0.2 * 0.25 + 0.3 * 0.75 + 0.1)).abs() < 1e-3);
+    // One weight per cell (a polygon mask): only cell (y 3, x 12) counts.
+    let mut cells = vec![0.0; 4 * 2];
+    cells[4 + 2] = 1.0;
+    let m = area_mean_series(
+        src.as_ref(),
+        var,
+        0,
+        (2, 10, 14),
+        (1, 2, 4),
+        &[0, 0, 0],
+        Some(&cells),
+        &CancelToken::new(),
+        &|_| {},
+    )
+    .unwrap();
+    for (t, v) in m.iter().enumerate() {
+        assert!((v - expected(t, 3, 12)).abs() < 1e-3, "{t}: {v}");
+    }
 }
 
 #[test]

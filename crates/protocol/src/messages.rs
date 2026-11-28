@@ -164,8 +164,14 @@ pub enum Response {
     Tile(WireTile),
     Series(Floats),
     Stats(Stats),
-    /// Metadata of a newly defined derived variable.
-    Defined(Variable),
+    /// Metadata of a newly defined derived variable, and of any other
+    /// variables defined with it (such as a section's distance coordinate).
+    Defined {
+        var: Variable,
+        added: Vec<Variable>,
+    },
+    /// Paths removed by an undefine (the variable and helpers only it used).
+    Removed(Vec<String>),
     Ok,
     Error {
         kind: ErrorKind,

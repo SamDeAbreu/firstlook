@@ -92,6 +92,12 @@ pub struct DeriveForm {
     /// On a curvilinear or unstructured grid: its name and the dimensions
     /// indexing its cells (horizontal derivatives are taken over the cells).
     pub mesh: Option<(String, Vec<String>)>,
+    /// Limit a mean (or an anomaly's mean) to indices `range.0..=range.1`.
+    pub range_on: bool,
+    pub range: (usize, usize),
+    /// Coordinates of the variable's dimensions, when an open pane has
+    /// them loaded (to label the range).
+    pub coords: Vec<Option<firstlook_core::coords::Coord>>,
     pub error: Option<String>,
     pub busy: bool,
 }
@@ -172,9 +178,19 @@ impl DeriveForm {
             name: String::new(),
             spectral_ok: None,
             mesh,
+            range_on: false,
+            range: (0, 0),
+            coords: app.loaded_coords(dataset, var, v.ndim()),
             error: None,
             busy: false,
         })
+    }
+
+    fn mean_range(&self) -> Option<(usize, usize)> {
+        self.range_on.then_some((
+            self.range.0.min(self.range.1),
+            self.range.0.max(self.range.1) + 1,
+        ))
     }
 
     fn spec(&self, app: &FirstLookApp) -> Result<DerivedSpec, String> {
@@ -244,10 +260,12 @@ impl DeriveForm {
             Kind::Mean => Op::Mean {
                 var,
                 dim: self.dim.clone(),
+                range: self.mean_range(),
             },
             Kind::Anomaly => Op::Anomaly {
                 var,
                 dim: self.dim.clone(),
+                range: self.mean_range(),
             },
             Kind::Difference => {
                 let (od, ov) = self
@@ -479,7 +497,7 @@ impl FirstLookApp {
         }
     }
 
-    fn refresh_meta(&mut self, dataset: DatasetId) {
+    pub(crate) fn refresh_meta(&mut self, dataset: DatasetId) {
         if let Some(ds) = self.datasets.iter_mut().find(|d| d.id == dataset) {
             ds.meta = ds.source.metadata();
         }
@@ -719,6 +737,31 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                         ui.label(if f.kind == Kind::Mean { "Mean along" } else { "Minus the mean along" });
                         dim_combo(ui, "mean_dim", &mut f.dim, false);
                     });
+                    if let Some(d) = dims.iter().position(|x| *x == f.dim) {
+                        let n = var.dims[d].len.max(1);
+                        ui.checkbox(&mut f.range_on, "Only over a range")
+                            .on_hover_text("For example a base period, a season of years, or a band of levels");
+                        if f.range_on {
+                            if f.range.1 == 0 || f.range.1 >= n || f.range.0 >= n {
+                                f.range = (0, n - 1);
+                            }
+                            let label = |i: usize| match f.coords.get(d).and_then(|c| c.as_ref()) {
+                                Some(c) => format!("{} (#{i})", c.format_index(i, true)),
+                                None => format!("index {i}"),
+                            };
+                            let (la, lb) = (label(f.range.0), label(f.range.1));
+                            ui.horizontal(|ui| {
+                                ui.label("From");
+                                ui.add(egui::Slider::new(&mut f.range.0, 0..=n - 1).show_value(false));
+                                ui.label(la);
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("To");
+                                ui.add(egui::Slider::new(&mut f.range.1, 0..=n - 1).show_value(false));
+                                ui.label(lb);
+                            });
+                        }
+                    }
                     ui.label(RichText::new("Missing values are skipped. The mean reads every step once and is cached.").weak().small());
                     false
                 }

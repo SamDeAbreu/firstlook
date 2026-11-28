@@ -76,8 +76,8 @@ pub fn show(
     }
     let mut view = m.geo_view.unwrap();
     let mut target = m.geo_target.unwrap_or(view);
-    let area_mode = shift || m.area_drag.is_some();
-    if resp.dragged() && !area_mode {
+    let area_mode = shift || m.tool == super::tools::Tool::Box || m.area_drag.is_some();
+    if super::tools::pans(resp, m.tool, area_mode) {
         let d = resp.drag_delta();
         if params.proj.rotates() {
             // Turn the globe: a point under the pointer follows it.
@@ -420,9 +420,31 @@ pub fn show(
             .map(|r| r.into_iter().map(to_screen).collect())
             .collect()
     };
+    // An index-space polyline, sampled and projected.
+    let idx_path = |pts: &[[f64; 2]], closed: bool| -> Vec<Vec<Pos2>> {
+        let ll: Vec<[f64; 2]> = super::tools::densify(pts, closed, 16)
+            .into_iter()
+            .filter_map(|q| cell_lonlat(q[0], q[1]))
+            .collect();
+        params
+            .project_line(ll)
+            .into_iter()
+            .map(|r| r.into_iter().map(to_screen).collect())
+            .collect()
+    };
     for a in &m.areas {
-        for run in box_outline((a.x.0 as f64, a.x.1 as f64), (a.y.0 as f64, a.y.1 as f64)) {
+        let runs = match &a.poly {
+            Some(p) => idx_path(p, true),
+            None => box_outline((a.x.0 as f64, a.x.1 as f64), (a.y.0 as f64, a.y.1 as f64)),
+        };
+        for run in runs {
             painter.add(Shape::line(run, Stroke::new(2.0, a.color)));
+        }
+    }
+
+    for t in &m.transects {
+        for run in idx_path(&t[..], false) {
+            super::tools::paint_transect(&painter, &run);
         }
     }
 
@@ -433,8 +455,8 @@ pub fn show(
             i[1].clamp(0.0, ny as f64 - 1.0) as usize,
         )
     };
-    if resp.drag_started()
-        && shift
+    if resp.drag_started_by(egui::PointerButton::Primary)
+        && (shift || m.tool == super::tools::Tool::Box)
         && let Some(p) = resp.interact_pointer_pos()
     {
         m.area_drag = index_at(&view, rect, &params, &lut, p);
@@ -460,10 +482,39 @@ pub fn show(
             m.area_drag = None;
         }
     }
+    match super::tools::gestures(
+        ui,
+        resp,
+        m.tool,
+        &mut m.draft,
+        &|p| index_at(&view, rect, &params, &lut, p),
+        &idx_path,
+    ) {
+        Some(super::tools::Gesture::Polygon(poly)) => {
+            ctx.actions.push(Action::AreaPolygon { pane: ctx.id, poly })
+        }
+        Some(super::tools::Gesture::Line(a, b)) => {
+            ctx.actions.push(Action::Transect { pane: ctx.id, a, b })
+        }
+        None => {}
+    }
+    let strip = super::tools::toolbar(
+        ui,
+        rect,
+        ui.scope_id().with(("map_tools", ctx.id)),
+        &mut m.tool,
+        &mut m.draft,
+    );
+    let at = resp
+        .interact_pointer_pos()
+        .and_then(|p| index_at(&view, rect, &params, &lut, p));
+    super::map_view::cell_menu(ctx, m, resp, at, nx, ny);
     if resp.clicked()
         && !shift
+        && m.tool == super::tools::Tool::Pan
         && ctx.focused
         && let Some(p) = resp.interact_pointer_pos()
+        && !strip.contains(p)
         && let Some(i) = index_at(&view, rect, &params, &lut, p)
         && i[0] >= 0.0
         && i[1] >= 0.0
@@ -491,6 +542,7 @@ pub fn show(
     if let Some(pos) = resp.hover_pos()
         && !resp.dragged()
         && !over_bar
+        && !egui::Popup::is_any_open(ui.ctx())
         && let Some(idx) = index_at(&view, rect, &params, &lut, pos)
         && idx[0] >= 0.0
         && idx[1] >= 0.0

@@ -40,6 +40,10 @@ pub enum Icon {
     Restore,
     PanelLeft,
     PanelRight,
+    ToolPan,
+    ToolBox,
+    ToolPolygon,
+    ToolLine,
 }
 
 pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -315,6 +319,48 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(&[(10.0, 2.5), (10.0, 6.0), (13.5, 6.0)]);
             line(&[(13.5, 10.0), (10.0, 10.0), (10.0, 13.5)]);
             line(&[(6.0, 13.5), (6.0, 10.0), (2.5, 10.0)]);
+        }
+        Icon::ToolPan => {
+            line(&[(8.0, 1.5), (8.0, 14.5)]);
+            line(&[(1.5, 8.0), (14.5, 8.0)]);
+            line(&[(6.0, 3.5), (8.0, 1.5), (10.0, 3.5)]);
+            line(&[(6.0, 12.5), (8.0, 14.5), (10.0, 12.5)]);
+            line(&[(3.5, 6.0), (1.5, 8.0), (3.5, 10.0)]);
+            line(&[(12.5, 6.0), (14.5, 8.0), (12.5, 10.0)]);
+        }
+        Icon::ToolBox => {
+            for (a, b) in [
+                ((2.5, 2.5), (6.0, 2.5)),
+                ((10.0, 2.5), (13.5, 2.5)),
+                ((13.5, 2.5), (13.5, 6.0)),
+                ((13.5, 10.0), (13.5, 13.5)),
+                ((13.5, 13.5), (10.0, 13.5)),
+                ((6.0, 13.5), (2.5, 13.5)),
+                ((2.5, 13.5), (2.5, 10.0)),
+                ((2.5, 6.0), (2.5, 2.5)),
+            ] {
+                line(&[a, b]);
+            }
+            p.circle_filled(at(8.0, 8.0), 1.3 * u, color);
+        }
+        Icon::ToolPolygon => {
+            let pts = [
+                (3.0, 5.0),
+                (9.5, 2.0),
+                (14.0, 7.5),
+                (10.5, 14.0),
+                (2.5, 12.0),
+                (3.0, 5.0),
+            ];
+            line(&pts);
+            for &(x, y) in &pts[..5] {
+                p.circle_filled(at(x, y), 1.3 * u, color);
+            }
+        }
+        Icon::ToolLine => {
+            line(&[(2.5, 13.0), (13.5, 3.0)]);
+            p.circle_filled(at(2.5, 13.0), 1.8 * u, color);
+            p.circle_filled(at(13.5, 3.0), 1.8 * u, color);
         }
         Icon::PanelLeft | Icon::PanelRight => {
             let r = Rect::from_min_max(at(1.5, 3.0), at(14.5, 13.0));

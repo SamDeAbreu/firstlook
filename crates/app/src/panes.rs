@@ -51,11 +51,13 @@ pub struct Marker {
 }
 
 /// An averaged box drawn on a map: `[x0, x1) × [y0, y1)` source cells.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct AreaMarker {
     pub series: u64,
     pub x: (usize, usize),
     pub y: (usize, usize),
+    /// Corners (source index space) when the area is a polygon.
+    pub poly: Option<Vec<[f64; 2]>>,
     pub color: Color32,
 }
 
@@ -89,6 +91,13 @@ pub struct MapPane {
     pub areas: Vec<AreaMarker>,
     /// Shift-drag start (source index) while drawing an area box.
     pub area_drag: Option<[f64; 2]>,
+    /// Selected tool and the polygon or line being drawn.
+    pub tool: crate::ui::tools::Tool,
+    pub draft: crate::ui::tools::Draft,
+    /// Lines drawn for sections (source index space).
+    pub transects: Vec<[[f64; 2]; 2]>,
+    /// Cell under the last right-click (for its menu).
+    pub menu_at: Option<(usize, usize)>,
     /// Detail level drawn last frame and the overview level.
     pub level: u32,
     pub overview_level: u32,
@@ -215,6 +224,10 @@ impl MapPane {
             markers: vec![],
             areas: vec![],
             area_drag: None,
+            tool: Default::default(),
+            draft: Default::default(),
+            transects: vec![],
+            menu_at: None,
             level: 0,
             overview_level: 0,
             tiles_missing: 0,
@@ -421,11 +434,11 @@ impl MapPane {
         } else {
             -1.0
         };
-        let ys = if self.coords[self.y_dim].ascending() {
-            -1.0
-        } else {
-            1.0
-        };
+        // Values grow upward, except for axes that point down (depth,
+        // pressure), which grow downward so the surface is at the top.
+        let c = &self.coords[self.y_dim];
+        let down = matches!(c.dim.kind, AxisKind::Vertical { down: true });
+        let ys = if c.ascending() != down { -1.0 } else { 1.0 };
         (xs, ys)
     }
 

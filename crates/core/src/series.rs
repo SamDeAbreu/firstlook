@@ -78,8 +78,10 @@ pub fn point_series(
 }
 
 /// Area mean along `along` over `[x0, x1) × [y0, y1)` in dims `x_dim`, `y_dim`
-/// (other dims at `fixed`). `y_weights[j]` weights row `y0 + j` (e.g.
-/// cos(latitude)); missing cells are skipped. NaN where a step has no data.
+/// (other dims at `fixed`). Weights are either one per row (`y_weights[j]`
+/// weights row `y0 + j`, e.g. cos(latitude)) or one per cell
+/// (`y_weights[j * (x1 - x0) + i]`, e.g. zero outside a polygon); missing
+/// cells are skipped. NaN where a step has no data.
 #[allow(clippy::too_many_arguments)]
 pub fn area_mean_series(
     src: &dyn DataSource,
@@ -141,9 +143,18 @@ pub fn area_mean_series(
         }
         for k in 0..c {
             let (mut s, mut ws) = (0f64, 0f64);
+            let per_cell = y_weights.is_some_and(|ww| ww.len() == w * h);
             for j in 0..h {
                 let wy = y_weights.and_then(|ww| ww.get(j).copied()).unwrap_or(1.0);
                 for x in 0..w {
+                    let wy = if per_cell {
+                        y_weights.map(|ww| ww[j * w + x]).unwrap_or(1.0)
+                    } else {
+                        wy
+                    };
+                    if wy == 0.0 {
+                        continue;
+                    }
                     let val = v[k * strides[along] + j * strides[y_dim] + x * strides[x_dim]];
                     if val.is_finite() {
                         s += val as f64 * wy;

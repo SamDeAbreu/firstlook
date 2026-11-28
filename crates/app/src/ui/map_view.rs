@@ -81,8 +81,8 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
     let (Some(mut view), Some(target)) = (m.view, m.target_view) else {
         return;
     };
-    let area_mode = shift || m.area_drag.is_some();
-    if resp.dragged() && !area_mode {
+    let area_mode = shift || m.tool == super::tools::Tool::Box || m.area_drag.is_some();
+    if super::tools::pans(&resp, m.tool, area_mode) {
         let d = resp.drag_delta();
         let (xs, ys) = m.signs();
         view.center[0] -= xs * d.x as f64 * view.scale[0];
@@ -346,12 +346,23 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
         }
     }
     for a in &m.areas {
+        if let Some(poly) = &a.poly {
+            let pts: Vec<egui::Pos2> = poly.iter().map(|q| mp.to_screen(*q)).collect();
+            let mut closed = pts.clone();
+            closed.push(pts[0]);
+            painter.add(egui::Shape::line(closed, Stroke::new(2.0, a.color)));
+            continue;
+        }
         let r = Rect::from_two_pos(
             mp.to_screen([a.x.0 as f64, a.y.0 as f64]),
             mp.to_screen([a.x.1 as f64, a.y.1 as f64]),
         );
         painter.rect_stroke(r, 0.0, Stroke::new(2.0, a.color), egui::StrokeKind::Middle);
         painter.rect_filled(r, 0.0, a.color.gamma_multiply(0.12));
+    }
+
+    for t in &m.transects {
+        super::tools::paint_transect(&painter, &[mp.to_screen(t[0]), mp.to_screen(t[1])]);
     }
 
     // ---- Pick and area gestures. ----
@@ -361,8 +372,8 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
             i[1].clamp(0.0, ny as f64 - 1.0) as usize,
         )
     };
-    if resp.drag_started()
-        && shift
+    if resp.drag_started_by(egui::PointerButton::Primary)
+        && (shift || m.tool == super::tools::Tool::Box)
         && let Some(p) = resp.interact_pointer_pos()
     {
         m.area_drag = Some(mp.to_index(p));
@@ -391,10 +402,44 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
             });
         }
     }
+    match super::tools::gestures(
+        ui,
+        &resp,
+        m.tool,
+        &mut m.draft,
+        &|p| Some(mp.to_index(p)),
+        &|pts, closed| {
+            vec![
+                super::tools::densify(pts, closed, 1)
+                    .into_iter()
+                    .map(|q| mp.to_screen(q))
+                    .collect(),
+            ]
+        },
+    ) {
+        Some(super::tools::Gesture::Polygon(poly)) => {
+            ctx.actions.push(Action::AreaPolygon { pane: ctx.id, poly })
+        }
+        Some(super::tools::Gesture::Line(a, b)) => {
+            ctx.actions.push(Action::Transect { pane: ctx.id, a, b })
+        }
+        None => {}
+    }
+    let strip = super::tools::toolbar(
+        ui,
+        rect,
+        ui.scope_id().with(("map_tools", ctx.id)),
+        &mut m.tool,
+        &mut m.draft,
+    );
+    let at = resp.interact_pointer_pos().map(|p| mp.to_index(p));
+    cell_menu(ctx, m, &resp, at, nx, ny);
     if resp.clicked()
         && !shift
+        && m.tool == super::tools::Tool::Pan
         && ctx.focused
         && let Some(p) = resp.interact_pointer_pos()
+        && !strip.contains(p)
     {
         let i = mp.to_index(p);
         if i[0] >= 0.0 && i[1] >= 0.0 && i[0] < nx as f64 && i[1] < ny as f64 {
@@ -423,6 +468,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
     if let Some(pos) = resp.hover_pos()
         && !resp.dragged()
         && !over_bar
+        && !egui::Popup::is_any_open(ui.ctx())
     {
         let idx = mp.to_index(pos);
         if idx[0] >= 0.0 && idx[1] >= 0.0 && idx[0] < nx as f64 && idx[1] < ny as f64 {
@@ -777,6 +823,72 @@ pub(crate) fn update_stats(
         }
     }
     resolve_range(m);
+}
+
+/// Right-click menu on a map cell: values along each dimension through it.
+pub(crate) fn cell_menu(
+    ctx: &mut PaneCtx,
+    m: &mut crate::panes::MapPane,
+    resp: &egui::Response,
+    at: Option<[f64; 2]>,
+    nx: usize,
+    ny: usize,
+) {
+    if resp.secondary_clicked()
+        && let Some(i) = at
+        && i[0] >= 0.0
+        && i[1] >= 0.0
+        && i[0] < nx as f64
+        && i[1] < ny as f64
+    {
+        m.menu_at = Some((i[0] as usize, i[1] as usize));
+    }
+    let Some((ix, iy)) = m.menu_at else { return };
+    resp.context_menu(|ui| {
+        let name = |d: usize| m.var.dims[d].name.clone();
+        let at = |d: usize, i: usize| {
+            let c = &m.coords[d];
+            super::axes::format_coord(c, c.value(i), true)
+        };
+        ui.label(
+            egui::RichText::new(format!(
+                "{} {}, {} {}",
+                name(m.y_dim),
+                at(m.y_dim, iy),
+                name(m.x_dim),
+                at(m.x_dim, ix)
+            ))
+            .weak()
+            .small(),
+        );
+        let mut item = |ui: &mut egui::Ui, text: String, along: usize| {
+            if ui.button(text).clicked() {
+                ctx.actions.push(Action::ProfileAt {
+                    pane: ctx.id,
+                    along,
+                    ix,
+                    iy,
+                });
+                ui.close();
+            }
+        };
+        // Dimensions not on the map first (time series, vertical profile).
+        for d in 0..m.var.ndim() {
+            if d != m.x_dim && d != m.y_dim && m.var.dims[d].len > 1 {
+                item(ui, format!("Plot along {} here", name(d)), d);
+            }
+        }
+        item(
+            ui,
+            format!("Plot along {} at this {}", name(m.x_dim), name(m.y_dim)),
+            m.x_dim,
+        );
+        item(
+            ui,
+            format!("Plot along {} at this {}", name(m.y_dim), name(m.x_dim)),
+            m.y_dim,
+        );
+    });
 }
 
 #[cfg(test)]

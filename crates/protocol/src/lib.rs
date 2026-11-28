@@ -58,7 +58,7 @@ pub fn skip_to_marker(r: &mut dyn std::io::Read) -> std::io::Result<String> {
 }
 
 /// Protocol version. Client and agent refuse to talk across versions.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 pub use firstlook_core::VERSION as FIRSTLOOK_VERSION;
 

@@ -138,6 +138,14 @@ pub enum Msg {
         dataset: DatasetId,
         result: Result<firstlook_core::Variable, String>,
     },
+    /// A section along a drawn line was defined, from map pane `from` at
+    /// the given (dimension, index) steps.
+    SectionDefined {
+        dataset: DatasetId,
+        from: PaneId,
+        steps: Vec<(String, usize)>,
+        result: Result<firstlook_core::Variable, String>,
+    },
     Removed {
         dataset: DatasetId,
         path: String,
@@ -165,10 +173,35 @@ pub enum Action {
         ix: usize,
         iy: usize,
     },
+    /// A line plot of a map's variable along dimension `along`, through
+    /// cell (ix, iy) at the map's other steps.
+    ProfileAt {
+        pane: PaneId,
+        along: usize,
+        ix: usize,
+        iy: usize,
+    },
+    /// Open the plane at the crop of a 3-D view as a heatmap: `axis` is the
+    /// fixed one (0 east, 1 north, 2 up).
+    OpenSlice {
+        pane: PaneId,
+        axis: usize,
+    },
     Area {
         pane: PaneId,
         x: (usize, usize),
         y: (usize, usize),
+    },
+    /// A polygon drawn on a map (source index space): its mean over time.
+    AreaPolygon {
+        pane: PaneId,
+        poly: Vec<[f64; 2]>,
+    },
+    /// A line drawn on a map (source index space): values along it.
+    Transect {
+        pane: PaneId,
+        a: [f64; 2],
+        b: [f64; 2],
     },
     /// A click on a line pane's x axis: move linked panes there.
     JumpTo {
@@ -1267,6 +1300,12 @@ impl FirstLookApp {
                     }
                 }
                 Msg::Defined { dataset, result } => self.on_defined(dataset, result),
+                Msg::SectionDefined {
+                    dataset,
+                    from,
+                    steps,
+                    result,
+                } => self.on_section(dataset, from, steps, result),
                 Msg::Scene { pane, key, result } => self.on_scene(pane, key, result),
                 Msg::MeshGeom { key, result } => self.on_mesh_geom(key, result),
                 Msg::MeshValues { pane, key, result } => self.on_mesh_values(pane, key, result),
@@ -1360,7 +1399,16 @@ impl FirstLookApp {
                     }
                 }
                 Action::Pick { pane, ix, iy } => self.pick(pane, ix, iy),
-                Action::Area { pane, x, y } => self.area(pane, x, y),
+                Action::ProfileAt {
+                    pane,
+                    along,
+                    ix,
+                    iy,
+                } => self.profile_at(pane, along, ix, iy),
+                Action::OpenSlice { pane, axis } => self.open_slice(pane, axis),
+                Action::Area { pane, x, y } => self.area(pane, x, y, None),
+                Action::AreaPolygon { pane, poly } => self.area_polygon(pane, poly),
+                Action::Transect { pane, a, b } => self.transect(pane, a, b),
                 Action::JumpTo { pane, x, time } => self.jump_to(pane, x, time),
                 Action::SetIndex { pane, dim, index } => self.set_index(pane, dim, index),
                 Action::Split { pane, dir } => {
@@ -1481,8 +1529,39 @@ impl FirstLookApp {
         }
     }
 
-    /// Shift-drag on a map: area-mean series (cos-latitude weighted).
-    fn area(&mut self, pane: PaneId, x: (usize, usize), y: (usize, usize)) {
+    /// A polygon on a map: the mean over the cells whose centres are inside.
+    fn area_polygon(&mut self, pane: PaneId, poly: Vec<[f64; 2]>) {
+        let Some(Pane::Map(m)) = self.panes.get(&pane).map(|e| &e.pane) else {
+            return;
+        };
+        let (nx, ny) = (m.var.dims[m.x_dim].len, m.var.dims[m.y_dim].len);
+        let fold =
+            |k: usize, f: fn(f64, f64) -> f64, init: f64| poly.iter().map(|p| p[k]).fold(init, f);
+        let x0 = fold(0, f64::min, f64::MAX).floor().max(0.0) as usize;
+        let x1 = (fold(0, f64::max, f64::MIN).ceil().max(0.0) as usize).min(nx);
+        let y0 = fold(1, f64::min, f64::MAX).floor().max(0.0) as usize;
+        let y1 = (fold(1, f64::max, f64::MIN).ceil().max(0.0) as usize).min(ny);
+        let inside = (y0..y1)
+            .any(|j| (x0..x1).any(|i| ui::tools::inside(&poly, i as f64 + 0.5, j as f64 + 0.5)));
+        if x0 >= x1 || y0 >= y1 || !inside {
+            self.notify(
+                NoticeKind::Info,
+                "That polygon holds no cell centres; draw a larger one.".to_string(),
+            );
+            return;
+        }
+        self.area(pane, (x0, x1), (y0, y1), Some(poly));
+    }
+
+    /// A box (Shift-drag or the box tool) or polygon on a map: area-mean
+    /// series (cos-latitude weighted).
+    fn area(
+        &mut self,
+        pane: PaneId,
+        x: (usize, usize),
+        y: (usize, usize),
+        poly: Option<Vec<[f64; 2]>>,
+    ) {
         let Some(Pane::Map(m)) = self.panes.get(&pane).map(|e| &e.pane) else {
             return;
         };
@@ -1493,19 +1572,53 @@ impl FirstLookApp {
             );
             return;
         };
-        let weights = m.row_weights(y.0, y.1);
+        let rows = m.row_weights(y.0, y.1);
+        let weights = match &poly {
+            // One weight per cell: the row weight inside the polygon, 0 out.
+            Some(p) => {
+                let mut w = Vec::with_capacity((y.1 - y.0) * (x.1 - x.0));
+                for j in y.0..y.1 {
+                    let wy = rows.as_ref().map(|r| r[j - y.0]).unwrap_or(1.0);
+                    for i in x.0..x.1 {
+                        w.push(if ui::tools::inside(p, i as f64 + 0.5, j as f64 + 0.5) {
+                            wy
+                        } else {
+                            0.0
+                        });
+                    }
+                }
+                Some(w)
+            }
+            None => rows,
+        };
         let fmt = |d: usize, i: usize| {
             let c = &m.coords[d];
             ui::axes::format_coord(c, c.value(i), true)
         };
-        let label = format!(
-            "{} mean {}–{}, {}–{}",
-            m.var.name,
-            fmt(m.y_dim, y.0),
-            fmt(m.y_dim, y.1 - 1),
-            fmt(m.x_dim, x.0),
-            fmt(m.x_dim, x.1 - 1)
-        );
+        let label = match &poly {
+            Some(_) => {
+                let cells = weights
+                    .as_ref()
+                    .map(|w| w.iter().filter(|v| **v > 0.0).count())
+                    .unwrap_or(0);
+                format!(
+                    "{} mean in a polygon ({cells} cells, {}–{}, {}–{})",
+                    m.var.name,
+                    fmt(m.y_dim, y.0),
+                    fmt(m.y_dim, y.1 - 1),
+                    fmt(m.x_dim, x.0),
+                    fmt(m.x_dim, x.1 - 1)
+                )
+            }
+            None => format!(
+                "{} mean {}–{}, {}–{}",
+                m.var.name,
+                fmt(m.y_dim, y.0),
+                fmt(m.y_dim, y.1 - 1),
+                fmt(m.x_dim, x.0),
+                fmt(m.x_dim, x.1 - 1)
+            ),
+        };
         let kind = SeriesKind::Area {
             x_dim: m.x_dim,
             x,
@@ -1522,8 +1635,204 @@ impl FirstLookApp {
                     series: id,
                     x,
                     y,
+                    poly,
                     color,
                 });
+            }
+        }
+    }
+
+    /// A profile along one dimension through a map cell, in a new line pane.
+    fn profile_at(&mut self, pane: PaneId, along: usize, ix: usize, iy: usize) {
+        let Some(Pane::Map(m)) = self.panes.get(&pane).map(|e| &e.pane) else {
+            return;
+        };
+        let mut fixed = m.indices.clone();
+        fixed[m.x_dim] = ix;
+        fixed[m.y_dim] = iy;
+        let label = {
+            let parts: Vec<String> = (0..m.var.ndim())
+                .filter(|&d| d != along && m.var.dims[d].len > 1)
+                .map(|d| {
+                    let c = &m.coords[d];
+                    format!(
+                        "{} {}",
+                        m.var.dims[d].name,
+                        ui::axes::format_coord(c, c.value(fixed[d]), true)
+                    )
+                })
+                .collect();
+            format!(
+                "{} along {} at {}",
+                m.var.name,
+                m.var.dims[along].name,
+                parts.join(", ")
+            )
+        };
+        let (dataset, var, cf) = (m.dataset, m.var.clone(), m.cf.clone());
+        let line = self.add_pane(Pane::Line(Box::default()));
+        self.focused = Some(pane);
+        self.split_beside_focused(line, LinearDir::Horizontal);
+        self.add_series(
+            line,
+            dataset,
+            &var,
+            cf,
+            along,
+            fixed,
+            SeriesKind::Profile,
+            label,
+        );
+        self.focused = Some(line);
+    }
+
+    /// Open a 3-D view's cropped plane as a heatmap beside it.
+    fn open_slice(&mut self, pane: PaneId, axis: usize) {
+        let Some(Pane::Scene(s)) = self.panes.get(&pane).map(|e| &e.pane) else {
+            return;
+        };
+        let Some(z) = s.z_dim else { return };
+        let Some(ds) = self.dataset(s.dataset) else {
+            return;
+        };
+        let meta = ds.meta.clone();
+        let fixed_dim = [s.x_dim, s.y_dim, z][axis];
+        let mut m = MapPane::new(s.dataset, s.source_uid, &meta, &s.var);
+        let (x, y) = match axis {
+            2 => (s.x_dim, s.y_dim),
+            1 => (s.x_dim, z),
+            _ => (s.y_dim, z),
+        };
+        m.x_dim = x;
+        m.y_dim = y;
+        m.lock_aspect = axis == 2 && m.lock_aspect;
+        m.indices = s.indices.clone();
+        m.indices[fixed_dim] = s.crop_index(axis);
+        m.color = s.color.clone();
+        let id = self.add_pane(Pane::Map(Box::new(m)));
+        self.focused = Some(pane);
+        self.split_beside_focused(id, LinearDir::Horizontal);
+        self.focused = Some(id);
+        self.load_map_coords(id);
+    }
+
+    /// A line on a map: define the values along it (a section) and plot
+    /// them beside the map.
+    fn transect(&mut self, pane: PaneId, a: [f64; 2], b: [f64; 2]) {
+        let Some(Pane::Map(m)) = self.panes.get_mut(&pane).map(|e| &mut e.pane) else {
+            return;
+        };
+        // About two samples per cell crossed.
+        let cells = (b[0] - a[0]).abs().max((b[1] - a[1]).abs());
+        let n = ((cells * 2.0).ceil() as usize + 1).clamp(2, 2000);
+        let spec = firstlook_core::analysis::DerivedSpec {
+            name: String::new(),
+            op: firstlook_core::analysis::Op::Section {
+                var: m.var.path.clone(),
+                x_dim: m.var.dims[m.x_dim].name.clone(),
+                y_dim: m.var.dims[m.y_dim].name.clone(),
+                a,
+                b,
+                n,
+            },
+        };
+        m.transects.push([a, b]);
+        let steps: Vec<(String, usize)> = m
+            .var
+            .dims
+            .iter()
+            .map(|d| d.name.clone())
+            .zip(m.indices.iter().copied())
+            .collect();
+        let dataset = m.dataset;
+        let Some(ds) = self.dataset(dataset) else {
+            return;
+        };
+        let src = ds.source.clone();
+        self.jobs.spawn(move || {
+            Some(Msg::SectionDefined {
+                dataset,
+                from: pane,
+                steps,
+                result: src.define(&spec).map_err(|e| e.to_string()),
+            })
+        });
+    }
+
+    /// Plot a new section: a vertical section (distance × level) as a map
+    /// when the field has levels, else a line of values against distance.
+    fn on_section(
+        &mut self,
+        dataset: DatasetId,
+        from: PaneId,
+        steps: Vec<(String, usize)>,
+        result: Result<firstlook_core::Variable, String>,
+    ) {
+        let var = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.notify(
+                    NoticeKind::Error,
+                    format!("Could not take the section: {e}"),
+                );
+                return;
+            }
+        };
+        self.refresh_meta(dataset);
+        let Some(ds) = self.dataset(dataset) else {
+            return;
+        };
+        let (meta, uid) = (ds.meta.clone(), ds.source.uid());
+        let Some(var) = meta.variable(&var.path).cloned() else {
+            return;
+        };
+        let indices: Vec<usize> = var
+            .dims
+            .iter()
+            .map(|d| {
+                steps
+                    .iter()
+                    .find(|(n, _)| *n == d.name)
+                    .map(|s| s.1.min(d.len.saturating_sub(1)))
+                    .unwrap_or(0)
+            })
+            .collect();
+        let along = var.ndim() - 1;
+        let cf = VarCf::analyze(&meta, &var);
+        let vertical = (0..along).find(|&d| {
+            var.dims[d].len > 1
+                && matches!(
+                    cf.dims[d].kind,
+                    firstlook_core::cf::AxisKind::Vertical { .. }
+                )
+        });
+        self.focused = Some(from);
+        match vertical {
+            Some(z) => {
+                let mut m = MapPane::new(dataset, uid, &meta, &var);
+                m.x_dim = along;
+                m.y_dim = z;
+                m.indices = indices;
+                let id = self.add_pane(Pane::Map(Box::new(m)));
+                self.split_beside_focused(id, LinearDir::Horizontal);
+                self.focused = Some(id);
+                self.load_map_coords(id);
+            }
+            None => {
+                let line = self.add_pane(Pane::Line(Box::default()));
+                self.split_beside_focused(line, LinearDir::Horizontal);
+                let label = var.attr_str("long_name").unwrap_or(&var.name).to_string();
+                self.add_series(
+                    line,
+                    dataset,
+                    &var,
+                    cf,
+                    along,
+                    indices,
+                    SeriesKind::Profile,
+                    label,
+                );
+                self.focused = Some(line);
             }
         }
     }
@@ -1769,6 +2078,34 @@ impl FirstLookApp {
         }
         self.playback = Some(pb);
         ctx.request_repaint();
+    }
+
+    /// Coordinates of `var`'s dimensions as loaded by any open pane showing
+    /// it (`None` where no pane has them).
+    pub(crate) fn loaded_coords(
+        &self,
+        dataset: DatasetId,
+        var: &str,
+        ndim: usize,
+    ) -> Vec<Option<Coord>> {
+        let mut out: Vec<Option<Coord>> = vec![None; ndim];
+        for e in self.panes.values() {
+            let (ds, path, coords) = match &e.pane {
+                Pane::Map(m) => (m.dataset, &m.var.path, &m.coords),
+                Pane::Scene(s) => (s.dataset, &s.var.path, &s.coords),
+                Pane::Mesh(m) => (m.dataset, &m.var.path, &m.coords),
+                _ => continue,
+            };
+            if ds != dataset || path != var || coords.len() != ndim {
+                continue;
+            }
+            for (slot, c) in out.iter_mut().zip(coords) {
+                if slot.is_none() && (c.values.is_some() || c.labels.is_some()) {
+                    *slot = Some(c.clone());
+                }
+            }
+        }
+        out
     }
 
     fn unmaximize(&mut self) {

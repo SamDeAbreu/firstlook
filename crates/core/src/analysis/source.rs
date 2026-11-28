@@ -474,8 +474,9 @@ impl DerivedSource {
                     units::times(base, &per),
                 )
             }
-            Op::Mean { var, dim } => {
+            Op::Mean { var, dim, range } => {
                 let d = dim_index(dim)?;
+                check_range(*range, primary.dims[d].len)?;
                 dims[d] = Dimension {
                     name: format!("{dim}_mean"),
                     len: 1,
@@ -485,16 +486,17 @@ impl DerivedSource {
                     c[d] = 1;
                 }
                 (
-                    format!("{}_mean_{dim}", short(var)),
-                    format!("{}, mean over {dim}", short(var)),
+                    format!("{}_mean_{dim}{}", short(var), range_suffix(*range)),
+                    format!("{}, mean over {dim}{}", short(var), range_text(*range)),
                     in_units.clone().unwrap_or_default(),
                 )
             }
-            Op::Anomaly { var, dim } => {
-                dim_index(dim)?;
+            Op::Anomaly { var, dim, range } => {
+                let d = dim_index(dim)?;
+                check_range(*range, primary.dims[d].len)?;
                 (
-                    format!("{}_anom_{dim}", short(var)),
-                    format!("{} − mean over {dim}", short(var)),
+                    format!("{}_anom_{dim}{}", short(var), range_suffix(*range)),
+                    format!("{} − mean over {dim}{}", short(var), range_text(*range)),
                     in_units.clone().unwrap_or_default(),
                 )
             }
@@ -530,15 +532,72 @@ impl DerivedSource {
                 format!("{} in {units}", short(var)),
                 units.clone(),
             ),
+            Op::Section {
+                var,
+                x_dim,
+                y_dim,
+                a,
+                b,
+                n,
+            } => {
+                let (x, y) = (dim_index(x_dim)?, dim_index(y_dim)?);
+                check_section(x, y, *n)?;
+                let keep: Vec<usize> = (0..dims.len()).filter(|&d| d != x && d != y).collect();
+                // The distance dimension is named after the variable below.
+                dims = keep.iter().map(|&d| primary.dims[d].clone()).collect();
+                dims.push(Dimension {
+                    name: String::new(),
+                    len: *n,
+                    unlimited: false,
+                });
+                chunks = chunks.map(|c| {
+                    let mut v: Vec<usize> = keep.iter().map(|&d| c[d]).collect();
+                    v.push((*n).min(4096));
+                    v
+                });
+                let ends = format!(
+                    "from {} to {}",
+                    point_text(&g, x, y, *a),
+                    point_text(&g, x, y, *b)
+                );
+                (
+                    format!("{}_section", short(var)),
+                    format!("{} along a line {ends}", short(var)),
+                    in_units.clone().unwrap_or_default(),
+                )
+            }
+            Op::SectionDistance {
+                x_dim, y_dim, n, ..
+            } => {
+                let (x, y) = (dim_index(x_dim)?, dim_index(y_dim)?);
+                check_section(x, y, *n)?;
+                // Named exactly as its section's distance dimension.
+                dims = vec![Dimension {
+                    name: spec.name.clone(),
+                    len: *n,
+                    unlimited: false,
+                }];
+                chunks = Some(vec![(*n).min(4096)]);
+                (
+                    spec.name.clone(),
+                    "distance along the line".to_string(),
+                    distance_units(&g, x, y).to_string(),
+                )
+            }
         };
 
         // Anomalies subtract a cached mean, defined as a hidden helper.
-        if let Op::Anomaly { var, dim } = &spec.op {
+        if let Op::Anomaly { var, dim, range } = &spec.op {
             let helper = DerivedSpec {
-                name: format!("__firstlook_mean_{}_{dim}", short(var)),
+                name: format!(
+                    "__firstlook_mean_{}_{dim}{}",
+                    short(var),
+                    range_suffix(*range)
+                ),
                 op: Op::Mean {
                     var: var.clone(),
                     dim: dim.clone(),
+                    range: *range,
                 },
             };
             let path = join_path(&parent_path(&primary.path), &helper.name);
@@ -555,6 +614,38 @@ impl DerivedSource {
         let group = parent_path(&primary.path);
         let name = unique_name(&meta, &group, &name);
         spec.name = name.clone();
+        // A section's distance dimension and its coordinate variable.
+        if let Op::Section {
+            var,
+            x_dim,
+            y_dim,
+            a,
+            b,
+            n,
+        } = &spec.op
+        {
+            let dist = format!("{name}_distance");
+            if let Some(last) = dims.last_mut() {
+                last.name = dist.clone();
+            }
+            let coord = DerivedSpec {
+                name: dist.clone(),
+                op: Op::SectionDistance {
+                    var: var.clone(),
+                    x_dim: x_dim.clone(),
+                    y_dim: y_dim.clone(),
+                    a: *a,
+                    b: *b,
+                    n: *n,
+                },
+            };
+            let v = self.define(&coord)?;
+            if v.name != dist {
+                let _ = self.remove(&v.path);
+                return Err(Error::Other(format!("{dist} already exists")));
+            }
+            helpers.push(v.path);
+        }
         let mut attrs = vec![
             Attribute {
                 name: "long_name".into(),
@@ -587,6 +678,7 @@ impl DerivedSource {
                 value: AttrValue::Str("true".into()),
             });
         }
+        let section = matches!(spec.op, Op::Section { .. } | Op::SectionDistance { .. });
         for keep in [
             "coordinates",
             "grid_mapping",
@@ -594,6 +686,9 @@ impl DerivedSource {
             "mesh",
             "location",
         ] {
+            if section {
+                break;
+            }
             if let Some(a) = primary.attr(keep) {
                 attrs.push(Attribute {
                     name: keep.into(),
@@ -677,13 +772,14 @@ impl DerivedSource {
             )));
         }
         st.derived.remove(path);
+        let mut meta = (*st.meta).clone();
         for h in &d.helpers {
             let used = st.derived.values().any(|o| o.helpers.contains(h));
             if !used {
                 st.derived.remove(h);
+                remove_var(&mut meta, h);
             }
         }
-        let mut meta = (*st.meta).clone();
         remove_var(&mut meta, path);
         st.meta = Arc::new(meta);
         drop(st);
@@ -707,6 +803,31 @@ impl DerivedSource {
 
     fn eval(&self, d: &Derived, region: &Region, cancel: &CancelToken) -> Result<Vec<f64>> {
         cancel.check()?;
+        // A section's distance is its own dimension's coordinate: evaluate it
+        // before looking up this variable's geometry (which would read it).
+        if let Op::SectionDistance {
+            var,
+            x_dim,
+            y_dim,
+            a,
+            b,
+            n,
+        } = &d.spec.op
+        {
+            let ig = self.geom(var)?;
+            let v = self.variable(var)?;
+            let pos = |name: &str| {
+                v.dims
+                    .iter()
+                    .position(|d| d.name == *name)
+                    .ok_or_else(|| Error::Other(format!("no dimension {name}")))
+            };
+            let all = section_distances(&ig, pos(x_dim)?, pos(y_dim)?, *a, *b, *n);
+            return Ok(region[0]
+                .iter()
+                .map(|&k| all.get(k.max(0) as usize).copied().unwrap_or(f64::NAN))
+                .collect());
+        }
         let g = self.geom(&d.var.path)?;
         let shape = shape_of(region);
         let dim = |name: &str| -> Result<usize> {
@@ -818,7 +939,11 @@ impl DerivedSource {
                     Component::Z => self.div_or_vort(u, v, x, y, true, &g, region, acc, cancel),
                 }
             }
-            Op::Mean { var, dim: name } => {
+            Op::Mean {
+                var,
+                dim: name,
+                range,
+            } => {
                 let ig = self.geom(var)?;
                 let d = self
                     .variable(var)?
@@ -827,11 +952,12 @@ impl DerivedSource {
                     .position(|x| x.name == *name)
                     .ok_or_else(|| Error::Other(format!("no dimension {name}")))?;
                 let mut r = region.clone();
-                r[d] = (0..ig[d].len() as isize).collect();
+                let (a, b) = range.unwrap_or((0, ig[d].len()));
+                r[d] = (a as isize..b.min(ig[d].len()) as isize).collect();
                 let vals = self.input(var, &r, cancel)?;
                 Ok(mean_along(&vals, &shape_of(&r), d))
             }
-            Op::Anomaly { var, dim: name } => {
+            Op::Anomaly { var, dim: name, .. } => {
                 let di = dim(name)?;
                 let vals = self.input(var, region, cancel)?;
                 let mean_path = self
@@ -848,6 +974,15 @@ impl DerivedSource {
                 let vb = self.field(b, &g, region, cancel)?;
                 Ok(va.iter().zip(&vb).map(|(a, b)| a - b).collect())
             }
+            Op::Section {
+                var,
+                x_dim,
+                y_dim,
+                a,
+                b,
+                n,
+            } => self.eval_section(var, x_dim, y_dim, *a, *b, *n, region, cancel),
+            Op::SectionDistance { .. } => unreachable!("evaluated above"),
             Op::Convert {
                 var, scale, offset, ..
             } => Ok(self
@@ -856,6 +991,125 @@ impl DerivedSource {
                 .map(|x| x * scale + offset)
                 .collect()),
         }
+    }
+
+    /// Values along a section's line, bilinear between the four cells
+    /// around each point (missing cells left out of the weights).
+    #[allow(clippy::too_many_arguments)]
+    fn eval_section(
+        &self,
+        var: &str,
+        x_dim: &str,
+        y_dim: &str,
+        a: [f64; 2],
+        b: [f64; 2],
+        n: usize,
+        region: &Region,
+        cancel: &CancelToken,
+    ) -> Result<Vec<f64>> {
+        let v = self.variable(var)?;
+        let pos = |name: &str| {
+            v.dims
+                .iter()
+                .position(|d| d.name == *name)
+                .ok_or_else(|| Error::Other(format!("no dimension {name}")))
+        };
+        let (x, y) = (pos(x_dim)?, pos(y_dim)?);
+        let (nx, ny) = (v.dims[x].len, v.dims[y].len);
+        let along = region.len() - 1;
+        let ks: Vec<usize> = region[along].iter().map(|&k| k.max(0) as usize).collect();
+        // Corner cells and weights of each point.
+        let corner = |f: f64, len: usize| -> (usize, f64) {
+            if len < 2 {
+                return (0, 0.0);
+            }
+            let u = (f - 0.5).clamp(0.0, (len - 1) as f64);
+            let i0 = (u.floor() as usize).min(len - 2);
+            (i0, u - i0 as f64)
+        };
+        let pts: Vec<((usize, f64), (usize, f64))> = ks
+            .iter()
+            .map(|&k| {
+                let t = if n > 1 {
+                    k as f64 / (n - 1) as f64
+                } else {
+                    0.0
+                };
+                let p = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                (corner(p[0], nx), corner(p[1], ny))
+            })
+            .collect();
+        let mut xs: Vec<usize> = pts
+            .iter()
+            .flat_map(|p| [p.0.0, (p.0.0 + 1).min(nx - 1)])
+            .collect();
+        let mut ys: Vec<usize> = pts
+            .iter()
+            .flat_map(|p| [p.1.0, (p.1.0 + 1).min(ny - 1)])
+            .collect();
+        xs.sort_unstable();
+        xs.dedup();
+        ys.sort_unstable();
+        ys.dedup();
+        // Input region: the output's other dims, and the cells needed.
+        let mut rin: Region = Vec::with_capacity(v.ndim());
+        let mut o = 0;
+        for d in 0..v.ndim() {
+            if d == x {
+                rin.push(xs.iter().map(|&i| i as isize).collect());
+            } else if d == y {
+                rin.push(ys.iter().map(|&i| i as isize).collect());
+            } else {
+                rin.push(region[o].clone());
+                o += 1;
+            }
+        }
+        let vals = self.input(var, &rin, cancel)?;
+        let sin = shape_of(&rin);
+        let mut sstride = vec![1usize; sin.len()];
+        for d in (0..sin.len().saturating_sub(1)).rev() {
+            sstride[d] = sstride[d + 1] * sin[d + 1];
+        }
+        let xpos = |i: usize| xs.binary_search(&i).unwrap_or(0);
+        let ypos = |i: usize| ys.binary_search(&i).unwrap_or(0);
+        let shape = shape_of(region);
+        let total: usize = shape.iter().product();
+        let mut out = vec![f64::NAN; total];
+        let mut idx = vec![0usize; shape.len()];
+        for (flat, slot) in out.iter_mut().enumerate() {
+            let mut r = flat;
+            for d in (0..shape.len()).rev() {
+                idx[d] = r % shape[d];
+                r /= shape[d];
+            }
+            // Offset of the other dims in the input block.
+            let base: usize = sstride
+                .iter()
+                .enumerate()
+                .filter(|(d, _)| *d != x && *d != y)
+                .zip(&idx)
+                .map(|((_, st), i)| st * i)
+                .sum();
+            let ((i0, fx), (j0, fy)) = pts[idx[along]];
+            let (i1, j1) = ((i0 + 1).min(nx - 1), (j0 + 1).min(ny - 1));
+            let (mut s, mut w) = (0.0, 0.0);
+            for (i, j, wt) in [
+                (i0, j0, (1.0 - fx) * (1.0 - fy)),
+                (i1, j0, fx * (1.0 - fy)),
+                (i0, j1, (1.0 - fx) * fy),
+                (i1, j1, fx * fy),
+            ] {
+                let val = vals[base + xpos(i) * sstride[x] + ypos(j) * sstride[y]];
+                if val.is_finite() && wt > 0.0 {
+                    s += val * wt;
+                    w += wt;
+                }
+            }
+            // A point exactly on a missing cell's corner region stays NaN.
+            *slot = if w > 1e-9 { s / w } else { f64::NAN };
+        }
+        cancel.check()?;
+        Ok(out)
     }
 
     /// A horizontal operator on a curvilinear or unstructured grid: read the
@@ -1206,6 +1460,144 @@ fn deriv_raw(
     let d = fd::derivative(&vals, &shape, dim, &pos, order, acc);
     let picks: Vec<usize> = want.iter().map(|&v| (v - start) as usize).collect();
     Ok(select_along(&d, &shape, dim, &picks))
+}
+
+fn check_section(x: usize, y: usize, n: usize) -> Result<()> {
+    if x == y {
+        return Err(Error::Other(
+            "a section needs two different dimensions".into(),
+        ));
+    }
+    if !(2..=100_000).contains(&n) {
+        return Err(Error::Other("a section needs 2 to 100000 points".into()));
+    }
+    Ok(())
+}
+
+/// Position (in the axis's units) at a fractional index-space coordinate
+/// (cell `i` spans `[i, i + 1)`, its centre at `i + 0.5`).
+fn axis_at(g: &AxisGeom, f: f64) -> f64 {
+    let n = g.len();
+    if n == 0 {
+        return f;
+    }
+    if n == 1 {
+        return g.pos[0];
+    }
+    let u = (f - 0.5).clamp(0.0, (n - 1) as f64);
+    let i = (u.floor() as usize).min(n - 2);
+    let t = u - i as f64;
+    g.pos[i] * (1.0 - t) + g.pos[i + 1] * t
+}
+
+fn distance_units(g: &[AxisGeom], x: usize, y: usize) -> &'static str {
+    match (g[x].phys, g[y].phys) {
+        (AxisPhys::Longitude, AxisPhys::Latitude)
+        | (AxisPhys::Latitude, AxisPhys::Longitude)
+        | (AxisPhys::Length, AxisPhys::Length) => "km",
+        _ => "1",
+    }
+}
+
+/// Cumulative distance from the start at each of a section's points.
+fn section_distances(
+    g: &[AxisGeom],
+    x: usize,
+    y: usize,
+    a: [f64; 2],
+    b: [f64; 2],
+    n: usize,
+) -> Vec<f64> {
+    let at = |k: usize| {
+        let t = if n > 1 {
+            k as f64 / (n - 1) as f64
+        } else {
+            0.0
+        };
+        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+    };
+    let (gx, gy) = (&g[x], &g[y]);
+    let step = |p: [f64; 2], q: [f64; 2]| -> f64 {
+        match (gx.phys, gy.phys) {
+            (AxisPhys::Longitude, AxisPhys::Latitude)
+            | (AxisPhys::Latitude, AxisPhys::Longitude) => {
+                let ll = |p: [f64; 2]| {
+                    let (u, v) = (axis_at(gx, p[0]), axis_at(gy, p[1]));
+                    if gx.phys == AxisPhys::Longitude {
+                        (u, v)
+                    } else {
+                        (v, u)
+                    }
+                };
+                let ((l1, f1), (l2, f2)) = (ll(p), ll(q));
+                let h = ((f2 - f1) / 2.0).sin().powi(2)
+                    + f1.cos() * f2.cos() * ((l2 - l1) / 2.0).sin().powi(2);
+                2.0 * EARTH_RADIUS_M / 1000.0 * h.sqrt().min(1.0).asin()
+            }
+            (AxisPhys::Length, AxisPhys::Length) => {
+                let dx = axis_at(gx, q[0]) - axis_at(gx, p[0]);
+                let dy = axis_at(gy, q[1]) - axis_at(gy, p[1]);
+                dx.hypot(dy) / 1000.0
+            }
+            _ => (q[0] - p[0]).hypot(q[1] - p[1]),
+        }
+    };
+    let mut out = Vec::with_capacity(n);
+    let mut d = 0.0;
+    for k in 0..n {
+        if k > 0 {
+            d += step(at(k - 1), at(k));
+        }
+        out.push(d);
+    }
+    out
+}
+
+/// A point of a section for its long name: coordinates where known.
+fn point_text(g: &[AxisGeom], x: usize, y: usize, p: [f64; 2]) -> String {
+    let fmt = |ax: &AxisGeom, f: f64| match ax.phys {
+        AxisPhys::Longitude => {
+            let l = (axis_at(ax, f).to_degrees() + 180.0).rem_euclid(360.0) - 180.0;
+            format!("{:.2}°{}", l.abs(), if l < 0.0 { "W" } else { "E" })
+        }
+        AxisPhys::Latitude => {
+            let l = axis_at(ax, f).to_degrees();
+            format!("{:.2}°{}", l.abs(), if l < 0.0 { "S" } else { "N" })
+        }
+        AxisPhys::Index => format!("{} {:.1}", ax.dim, f - 0.5),
+        _ => format!(
+            "{} {}",
+            ax.dim,
+            crate::coords::format_data_value(axis_at(ax, f))
+        ),
+    };
+    if g[y].phys == AxisPhys::Latitude {
+        format!("({}, {})", fmt(&g[y], p[1]), fmt(&g[x], p[0]))
+    } else {
+        format!("({}, {})", fmt(&g[x], p[0]), fmt(&g[y], p[1]))
+    }
+}
+
+/// A mean's index range must be non-empty and inside the dimension.
+fn check_range(range: Option<(usize, usize)>, len: usize) -> Result<()> {
+    match range {
+        Some((a, b)) if a >= b || b > len => Err(Error::Other(format!(
+            "the range {a}..{b} is empty or outside the dimension (0..{len})"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+fn range_suffix(range: Option<(usize, usize)>) -> String {
+    range
+        .map(|(a, b)| format!("_{a}_{}", b - 1))
+        .unwrap_or_default()
+}
+
+fn range_text(range: Option<(usize, usize)>) -> String {
+    range
+        .map(|(a, b)| format!(" (indices {a}–{})", b - 1))
+        .unwrap_or_default()
 }
 
 fn lat_dim(g: &[AxisGeom]) -> Option<usize> {

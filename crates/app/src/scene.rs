@@ -276,6 +276,24 @@ impl ScenePane {
         })
     }
 
+    /// Index (along its dimension) of the crop's lower end on world axis
+    /// `k`, the plane a one-plane crop shows.
+    pub fn crop_index(&self, k: usize) -> usize {
+        let d = match k {
+            0 => self.x_dim,
+            1 => self.y_dim,
+            _ => self.z_dim.unwrap_or(self.x_dim),
+        };
+        let c = &self.coords[d];
+        let n = self.var.dims[d].len.max(1) - 1;
+        let i = (self.crop[k][0].clamp(0.0, 1.0) as f64 * n as f64).round() as usize;
+        let desc = match c.dim.kind {
+            AxisKind::Vertical { down: true } => c.ascending(),
+            _ => c.values.is_some() && !c.ascending(),
+        };
+        if desc { n - i } else { i }
+    }
+
     /// The name of world axis `k` (0 east, 1 north, 2 up).
     pub fn axis_name(&self, k: usize) -> String {
         if let Some(p) = &self.points {

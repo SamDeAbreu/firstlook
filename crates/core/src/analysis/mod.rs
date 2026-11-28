@@ -134,11 +134,46 @@ pub enum Op {
         accuracy: u8,
     },
     /// Mean along `dim` (missing values skipped); `dim` keeps length 1.
-    Mean { var: String, dim: String },
-    /// `var` minus its mean along `dim`.
-    Anomaly { var: String, dim: String },
+    /// `range` limits the mean to indices `start..end` (e.g. a base period
+    /// or a band of levels).
+    Mean {
+        var: String,
+        dim: String,
+        #[serde(default)]
+        range: Option<(usize, usize)>,
+    },
+    /// `var` minus its mean along `dim` (over `range` when given).
+    Anomaly {
+        var: String,
+        dim: String,
+        #[serde(default)]
+        range: Option<(usize, usize)>,
+    },
     /// `a − b`; same shape, possibly from another file.
     Difference { a: Field, b: Field },
+    /// Values along a straight line across dimensions `x_dim` and `y_dim`:
+    /// those two are replaced by `n` points from `a` to `b` (source index
+    /// space, cell `i` spanning `[i, i + 1)`), sampled bilinearly. Other
+    /// dimensions stay, so a field with levels gives a vertical section.
+    /// Defines its distance coordinate alongside.
+    Section {
+        var: String,
+        x_dim: String,
+        y_dim: String,
+        a: [f64; 2],
+        b: [f64; 2],
+        n: usize,
+    },
+    /// Distance along a section's line from its start: km on longitude/
+    /// latitude or length axes, else in cells.
+    SectionDistance {
+        var: String,
+        x_dim: String,
+        y_dim: String,
+        a: [f64; 2],
+        b: [f64; 2],
+        n: usize,
+    },
     /// `scale · var + offset`, labelled with new units.
     Convert {
         var: String,
@@ -157,6 +192,8 @@ impl Op {
             | Op::Gradient { var, .. }
             | Op::Mean { var, .. }
             | Op::Anomaly { var, .. }
+            | Op::Section { var, .. }
+            | Op::SectionDistance { var, .. }
             | Op::Convert { var, .. } => vec![var],
             Op::Divergence { u, v, .. } | Op::Vorticity { u, v, .. } => vec![u, v],
             Op::Curl { u, v, w, .. } => vec![u, v, w],

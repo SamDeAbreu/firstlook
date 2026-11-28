@@ -192,17 +192,20 @@ impl DataSource for RemoteSource {
     }
 
     fn define(&self, spec: &DerivedSpec) -> Result<Variable> {
-        let var = match self.call(
+        let (var, added) = match self.call(
             |handle| Request::Define {
                 handle,
                 spec: spec.clone(),
             },
             &CancelToken::new(),
         )? {
-            Response::Defined(v) => v,
+            Response::Defined { var, added } => (var, added),
             _ => return Err(Error::Other("unexpected reply".into())),
         };
         let mut meta = (**self.meta.read()).clone();
+        for v in added {
+            meta.insert_variable(v);
+        }
         meta.insert_variable(var.clone());
         *self.meta.write() = Arc::new(meta);
         let mut spec = spec.clone();
@@ -212,15 +215,20 @@ impl DataSource for RemoteSource {
     }
 
     fn remove_derived(&self, path: &str) -> Result<()> {
-        self.call(
+        let removed = match self.call(
             |handle| Request::Undefine {
                 handle,
                 path: path.to_string(),
             },
             &CancelToken::new(),
-        )?;
+        )? {
+            Response::Removed(paths) => paths,
+            _ => vec![path.to_string()],
+        };
         let mut meta = (**self.meta.read()).clone();
-        meta.remove_variable(path);
+        for p in &removed {
+            meta.remove_variable(p);
+        }
         *self.meta.write() = Arc::new(meta);
         let name = path.rsplit('/').next().unwrap_or(path);
         self.defined.lock().retain(|s| s.name != name);

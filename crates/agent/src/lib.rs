@@ -256,12 +256,30 @@ impl State {
             }
             Request::Define { handle, spec } => {
                 let src = self.source(handle)?;
-                Response::Defined(src.define(&spec).map_err(from_core)?)
+                let before = src.metadata();
+                let var = src.define(&spec).map_err(from_core)?;
+                let added = src
+                    .metadata()
+                    .all_variables()
+                    .filter(|v| v.path != var.path && before.variable(&v.path).is_none())
+                    .cloned()
+                    .collect();
+                Response::Defined { var, added }
             }
             Request::Undefine { handle, path } => {
                 let src = self.source(handle)?;
+                let before = src.metadata();
                 src.remove_derived(&path).map_err(from_core)?;
-                Response::Ok
+                let after = src.metadata();
+                let mut removed: Vec<String> = before
+                    .all_variables()
+                    .filter(|v| after.variable(&v.path).is_none())
+                    .map(|v| v.path.clone())
+                    .collect();
+                if !removed.contains(&path) {
+                    removed.push(path);
+                }
+                Response::Removed(removed)
             }
             Request::SetCache { bytes } => {
                 self.cache.set_budget(bytes as usize);

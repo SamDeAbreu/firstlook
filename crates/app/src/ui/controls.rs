@@ -471,7 +471,7 @@ fn scene_controls(
             info_line(ui, s);
         }),
     }
-    crop_controls(ui, s);
+    crop_controls(ui, id, s, actions);
     section(ui, "View", true, |ui| {
         ui.checkbox(&mut s.show_box, "Bounding box");
         if ui.button("Reset camera").clicked() {
@@ -486,7 +486,7 @@ fn scene_controls(
 }
 
 /// Crop box, per axis, shown in coordinate values.
-fn crop_controls(ui: &mut Ui, s: &mut ScenePane) {
+fn crop_controls(ui: &mut Ui, id: PaneId, s: &mut ScenePane, actions: &mut Vec<Action>) {
     section(ui, "Crop", true, |ui| {
         let axes = if s.kind == SceneKind::Surface { 2 } else { 3 };
         egui::Grid::new("crop_grid")
@@ -549,6 +549,37 @@ fn crop_controls(ui: &mut Ui, s: &mut ScenePane) {
                 }
             }
         });
+        if s.kind == SceneKind::Volume && s.z_dim.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Open as a heatmap:").small());
+                for (k, label, tip) in [
+                    (
+                        2usize,
+                        "Level",
+                        "The horizontal plane at the crop's lower 'up' end",
+                    ),
+                    (
+                        1,
+                        "North–south section",
+                        "The vertical plane at the crop's lower north end",
+                    ),
+                    (
+                        0,
+                        "East–west section",
+                        "The vertical plane at the crop's lower east end",
+                    ),
+                ] {
+                    let at = s.axis_value(k, s.crop[k][0]).unwrap_or_default();
+                    if ui
+                        .small_button(label)
+                        .on_hover_text(format!("{tip} ({at})"))
+                        .clicked()
+                    {
+                        actions.push(Action::OpenSlice { pane: id, axis: k });
+                    }
+                }
+            });
+        }
         if s.kind == SceneKind::Volume {
             ui.checkbox(&mut s.solid_cuts, "Show cut faces as solid slices")
                 .on_hover_text("Where the crop cuts into the volume, color the cut surface by value, like a cross-section");
