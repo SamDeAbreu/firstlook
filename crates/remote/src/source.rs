@@ -214,6 +214,10 @@ impl DataSource for RemoteSource {
         Ok(var)
     }
 
+    fn derived_specs(&self) -> Vec<firstlook_core::analysis::DerivedSpec> {
+        self.defined.lock().clone()
+    }
+
     fn remove_derived(&self, path: &str) -> Result<()> {
         let removed = match self.call(
             |handle| Request::Undefine {

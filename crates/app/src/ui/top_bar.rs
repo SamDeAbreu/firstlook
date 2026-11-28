@@ -43,6 +43,7 @@ pub fn show(app: &mut FirstLookApp, root: &mut Ui) {
                 #[cfg(not(target_arch = "wasm32"))]
                 super::remote_ui::remote_menu(app, ui);
                 derive_button(app, ui);
+                view_menu(app, ui);
                 ui.add_space(6.0);
                 path_field(app, ui);
 
@@ -232,4 +233,44 @@ fn derive_button(app: &mut FirstLookApp, ui: &mut Ui) {
         app.open_derive(d, &p);
     }
     resp.response.on_disabled_hover_text(tip);
+}
+
+/// Save, open and share views (files, panes, layout, settings).
+fn view_menu(app: &mut FirstLookApp, ui: &mut Ui) {
+    let resp = icons::button(
+        ui,
+        Icon::Link,
+        Some("View"),
+        false,
+        "Save this view, or share it as a link that reopens the same files, panes and settings",
+    );
+    egui::Popup::menu(&resp).show(|ui| {
+        ui.set_min_width(260.0);
+        if ui
+            .button("Copy view link")
+            .on_hover_text("A firstlook://view/… link to this view, for anyone who can open the same files (for cluster data: the same cluster)")
+            .clicked()
+        {
+            app.copy_view_link();
+            ui.close();
+        }
+        if ui.button("Save view…  (Ctrl+S)").clicked() {
+            app.save_dialog(
+                crate::SaveKind::View,
+                "Save this view",
+                "view.firstlook",
+                &[("FirstLook view", &["firstlook"])],
+            );
+            ui.close();
+        }
+        if ui.button("Open view…").clicked() {
+            app.open_dialog(ui.ctx());
+            ui.close();
+        }
+        ui.label(
+            RichText::new("Or paste a view link into the path bar. Views name files by location; they never hold data.")
+                .weak()
+                .small(),
+        );
+    });
 }

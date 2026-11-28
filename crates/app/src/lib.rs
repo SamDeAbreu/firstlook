@@ -17,6 +17,7 @@ pub mod state;
 pub mod theme;
 pub mod tilestore;
 mod ui;
+pub mod view;
 
 use egui_tiles::LinearDir;
 use firstlook_core::cf::{AxisKind, CfTime, VarCf};
@@ -82,6 +83,12 @@ impl Default for Settings {
 const SETTINGS_KEY: &str = "firstlook-settings";
 const MAX_RECENT: usize = 12;
 
+/// What a save dialog's path is for.
+#[derive(Debug, Clone)]
+pub(crate) enum SaveKind {
+    View,
+}
+
 /// An animation along a pane's stepping dimension.
 #[derive(Debug, Clone, Copy)]
 pub struct Playback {
@@ -138,6 +145,11 @@ pub enum Msg {
     Defined {
         dataset: DatasetId,
         result: Result<firstlook_core::Variable, String>,
+    },
+    /// A view's files are open and its derived variables defined.
+    ViewReady {
+        datasets: Vec<DatasetId>,
+        errors: Vec<String>,
     },
     /// A section along a drawn line was defined, from map pane `from` at
     /// the given (dimension, index) steps.
@@ -276,6 +288,11 @@ pub struct FirstLookApp {
     pub(crate) maximized: Option<PaneId>,
     /// Shapes drawn over every map and 3-D view.
     pub(crate) annotations: Vec<annotations::Annotation>,
+    /// A view being restored (waiting for its files).
+    pub(crate) pending_view: Option<view::PendingView>,
+    /// Paths chosen in save dialogs, and what to save there.
+    save_rx: std::sync::mpsc::Receiver<(SaveKind, PathBuf)>,
+    save_tx: std::sync::mpsc::Sender<(SaveKind, PathBuf)>,
     pub(crate) panes: HashMap<PaneId, PaneEntry>,
     next_pane: PaneId,
     next_series: u64,
@@ -373,6 +390,7 @@ impl FirstLookApp {
             );
         }
         let (dialog_tx, dialog_rx) = std::sync::mpsc::channel();
+        let (save_tx, save_rx) = std::sync::mpsc::channel();
         let store = TileStore::new(settings.cache_mb << 20);
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -384,6 +402,9 @@ impl FirstLookApp {
             tree: egui_tiles::Tree::empty(egui::Id::unique("firstlook_panes")),
             maximized: None,
             annotations: Vec::new(),
+            pending_view: None,
+            save_rx,
+            save_tx,
             panes: HashMap::new(),
             next_pane: 1,
             next_series: 1,
@@ -477,8 +498,14 @@ impl FirstLookApp {
     // ------------------------------------------------------------------
     // Files
 
-    /// Open a local file in the background.
+    /// Open a local file in the background (or a view: a
+    /// `firstlook://view/…` link or a `.firstlook` file).
     pub fn open_path(&mut self, path: PathBuf) {
+        let text = path.to_string_lossy().into_owned();
+        if view::is_view(&text) {
+            self.open_view_text(&text);
+            return;
+        }
         if self.opening.contains(&path) {
             return;
         }
@@ -528,6 +555,7 @@ impl FirstLookApp {
                     let picked = rfd::FileDialog::new()
                         .set_title("Open NetCDF or HDF5 files")
                         .add_filter("NetCDF / HDF5", firstlook_core::open::EXTENSIONS)
+                        .add_filter("FirstLook view", &[view::FILE_EXTENSION])
                         .add_filter("All files", &["*"])
                         .pick_files();
                     if let Some(paths) = picked {
@@ -1111,6 +1139,7 @@ impl FirstLookApp {
         let (dataset, dims, var) = match self.panes.get(&pane).map(|e| &e.pane) {
             Some(Pane::Map(m)) => (m.dataset, m.cf.dims.clone(), m.var.path.clone()),
             Some(Pane::Mesh(m)) => (m.dataset, m.cf.dims.clone(), m.var.path.clone()),
+            Some(Pane::Scene(s)) => (s.dataset, s.cf.dims.clone(), s.var.path.clone()),
             _ => return,
         };
         let Some(ds) = self.dataset(dataset) else {
@@ -1306,6 +1335,7 @@ impl FirstLookApp {
                     }
                 }
                 Msg::Defined { dataset, result } => self.on_defined(dataset, result),
+                Msg::ViewReady { datasets, errors } => self.finish_view(datasets, errors),
                 Msg::SectionDefined {
                     dataset,
                     from,
@@ -1333,6 +1363,7 @@ impl FirstLookApp {
                             m.needs_fit = true;
                         }
                         Some(Pane::Mesh(m)) if m.var.path == var => m.coords = coords,
+                        Some(Pane::Scene(s)) if s.var.path == var => s.coords = coords,
                         _ => {}
                     }
                 }
@@ -1388,6 +1419,9 @@ impl FirstLookApp {
             for p in paths {
                 self.open_path(p);
             }
+        }
+        while let Ok((kind, path)) = self.save_rx.try_recv() {
+            self.save_to(kind, path);
         }
     }
 
@@ -2119,6 +2153,107 @@ impl FirstLookApp {
         out
     }
 
+    /// Whether a remote connection is still being set up (a view waits
+    /// for its remote files meanwhile).
+    pub(crate) fn remote_busy(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.remotes.iter().any(|c| {
+                !matches!(
+                    c.state(),
+                    remote::ConnState::Connected
+                        | remote::ConnState::Closed
+                        | remote::ConnState::Failed(_)
+                )
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
+    /// Ask where to save `kind` (a native dialog on its own thread).
+    pub(crate) fn save_dialog(
+        &mut self,
+        kind: SaveKind,
+        title: &str,
+        default_name: &str,
+        filters: &[(&str, &[&str])],
+    ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let tx = self.save_tx.clone();
+            let ctx = self.egui_ctx.clone();
+            let title = title.to_string();
+            let name = default_name.to_string();
+            let filters: Vec<(String, Vec<String>)> = filters
+                .iter()
+                .map(|(n, e)| (n.to_string(), e.iter().map(|x| x.to_string()).collect()))
+                .collect();
+            let spawned = std::thread::Builder::new()
+                .name("save-dialog".into())
+                .spawn(move || {
+                    let mut d = rfd::FileDialog::new()
+                        .set_title(&title)
+                        .set_file_name(&name);
+                    for (n, e) in &filters {
+                        d = d.add_filter(n, e);
+                    }
+                    if let Some(p) = d.save_file() {
+                        let _ = tx.send((kind, p));
+                        ctx.request_repaint();
+                    }
+                });
+            if let Err(e) = spawned {
+                self.notify(
+                    NoticeKind::Error,
+                    format!("Cannot show the save dialog: {e}"),
+                );
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (kind, title, default_name, filters);
+        }
+    }
+
+    /// Save to a path chosen in a dialog.
+    fn save_to(&mut self, kind: SaveKind, path: PathBuf) {
+        match kind {
+            SaveKind::View => {
+                let mut path = path;
+                if path.extension().is_none() {
+                    path.set_extension(view::FILE_EXTENSION);
+                }
+                let json = self.capture_view().to_json();
+                #[cfg(not(target_arch = "wasm32"))]
+                match std::fs::write(&path, json) {
+                    Ok(()) => self.notify(
+                        NoticeKind::Info,
+                        format!("Saved the view to {}", path.display()),
+                    ),
+                    Err(e) => self.notify(
+                        NoticeKind::Error,
+                        format!("Could not save {}: {e}", path.display()),
+                    ),
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = json;
+            }
+        }
+    }
+
+    /// Put the view's link on the clipboard.
+    pub(crate) fn copy_view_link(&mut self) {
+        let link = self.capture_view().to_link();
+        let n = link.len();
+        log::info!("view link: {link}");
+        self.egui_ctx.copy_text(link);
+        self.notify(
+            NoticeKind::Info,
+            format!("Copied a link to this view ({n} characters). Paste it into FirstLook's path bar, or open it where FirstLook is installed."),
+        );
+    }
+
     fn unmaximize(&mut self) {
         if self.maximized.take().is_some() {
             ui::layout::restore(&mut self.tree);
@@ -2147,6 +2282,15 @@ impl FirstLookApp {
         let data = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
         let controls = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::ALT, Key::B);
         let maximize = KeyboardShortcut::new(Modifiers::COMMAND, Key::M);
+        let save = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
+        if ctx.input_mut(|i| i.consume_shortcut(&save)) {
+            self.save_dialog(
+                SaveKind::View,
+                "Save this view",
+                "view.firstlook",
+                &[("FirstLook view", &["firstlook"])],
+            );
+        }
         if ctx.input_mut(|i| i.consume_shortcut(&controls)) {
             self.settings.show_controls = !self.settings.show_controls;
         }
@@ -2324,6 +2468,7 @@ impl eframe::App for FirstLookApp {
         let ctx = ui.ctx().clone();
         let started = Instant::now();
         self.handle_messages();
+        self.poll_view();
         self.handle_dropped_files(&ctx);
         self.handle_shortcuts(&ctx);
         self.playback_tick(&ctx);

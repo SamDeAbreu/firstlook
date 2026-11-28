@@ -17,7 +17,7 @@ pub const VOLUME_MAX: usize = 256;
 pub const VOLUME_VOXELS: usize = 12_000_000;
 pub const POINTS_MAX: usize = 2_000_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SceneKind {
     Surface,
     Volume,
@@ -35,7 +35,7 @@ impl SceneKind {
 }
 
 /// Which variables give a point cloud's positions and color.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PointsSpec {
     pub x: String,
     pub y: String,
@@ -45,7 +45,7 @@ pub struct PointsSpec {
 
 /// Opacity transfer function for volume rendering: control points
 /// (value 0–1, opacity 0–1), sorted by value.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OpacityCurve(pub Vec<[f32; 2]>);
 
 impl OpacityCurve {

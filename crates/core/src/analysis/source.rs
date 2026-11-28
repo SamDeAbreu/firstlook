@@ -38,6 +38,8 @@ pub type Resolver = Arc<dyn Fn(&str) -> Result<SharedSource> + Send + Sync>;
 type Region = Vec<Vec<isize>>;
 
 struct Derived {
+    /// Definition order.
+    seq: u64,
     spec: DerivedSpec,
     var: Variable,
     /// Internal helper (the mean behind an anomaly): not listed in metadata.
@@ -64,6 +66,7 @@ pub struct DerivedSource {
     mesh_specs: Mutex<HashMap<String, Option<MeshSpec>>>,
     /// Least-squares stencils per grid, built once.
     mesh_ops: Mutex<HashMap<String, MeshSlot>>,
+    seq: std::sync::atomic::AtomicU64,
 }
 
 type MeshSlot = Arc<OnceLock<std::result::Result<Arc<MeshOps>, String>>>;
@@ -101,6 +104,7 @@ impl DerivedSource {
             geoms: Mutex::new(HashMap::new()),
             mesh_specs: Mutex::new(HashMap::new()),
             mesh_ops: Mutex::new(HashMap::new()),
+            seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -132,16 +136,19 @@ impl DerivedSource {
     }
 
     /// Specs of the visible derived variables, in definition order of names.
+    /// Specs of the visible derived variables, in definition order;
+    /// companions defined automatically (a section's distance) are left
+    /// out, since replaying their owner recreates them.
     pub fn specs(&self) -> Vec<DerivedSpec> {
         let st = self.state.read();
         let mut v: Vec<_> = st
             .derived
             .values()
-            .filter(|d| !d.hidden)
-            .map(|d| d.spec.clone())
+            .filter(|d| !d.hidden && !matches!(d.spec.op, Op::SectionDistance { .. }))
+            .map(|d| (d.seq, d.spec.clone()))
             .collect();
-        v.sort_by(|a, b| a.name.cmp(&b.name));
-        v
+        v.sort_by_key(|(k, _)| *k);
+        v.into_iter().map(|(_, s)| s).collect()
     }
 
     pub fn is_derived(&self, path: &str) -> bool {
@@ -719,6 +726,7 @@ impl DerivedSource {
                 st.derived.insert(
                     v.path.clone(),
                     Arc::new(Derived {
+                        seq: d.seq,
                         spec: d.spec.clone(),
                         var: d.var.clone(),
                         hidden: true,
@@ -743,6 +751,7 @@ impl DerivedSource {
         st.derived.insert(
             var.path.clone(),
             Arc::new(Derived {
+                seq: self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 spec,
                 var,
                 hidden,
@@ -1408,6 +1417,10 @@ impl DataSource for DerivedSource {
 
     fn remove_derived(&self, path: &str) -> Result<()> {
         self.remove(path)
+    }
+
+    fn derived_specs(&self) -> Vec<DerivedSpec> {
+        self.specs()
     }
 }
 

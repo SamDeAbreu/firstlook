@@ -509,7 +509,7 @@ pub const SERIES_COLORS: [Color32; 8] = [
     Color32::from_rgb(0xBB, 0xBB, 0xBB),
 ];
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SeriesKind {
     /// Along `along` at the series' fixed indices (follows the pane's sliders).
     Profile,

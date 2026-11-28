@@ -144,6 +144,12 @@ pub trait DataSource: Send + Sync {
         Err(Error::NoSuchVariable(path.to_string()))
     }
 
+    /// The specs of the derived variables defined here, in the order they
+    /// were defined (so replaying them recreates the same variables).
+    fn derived_specs(&self) -> Vec<crate::analysis::DerivedSpec> {
+        vec![]
+    }
+
     /// Whether the data lives on another machine (for UI badges).
     fn is_remote(&self) -> bool {
         matches!(self.location(), Location::Remote { .. })
