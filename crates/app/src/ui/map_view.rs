@@ -511,11 +511,14 @@ pub(crate) fn want(ctx: &mut PaneCtx, dataset: crate::state::DatasetId, k: TileK
     }
 }
 
-/// Prefetch the next step of the animation dimension once this one is in.
+/// Prefetch the next `ctx.prefetch_ahead` steps of the animation
+/// dimension once this one is in (nearest first), and record how many
+/// consecutive next steps are fully loaded. The buffer is capped so it fits
+/// the tile cache.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prefetch_next(
     ctx: &mut PaneCtx,
-    m: &MapPane,
+    m: &mut MapPane,
     plane: &PlaneKey,
     overview: u32,
     overview_tiles: &[(usize, usize)],
@@ -523,22 +526,44 @@ pub(crate) fn prefetch_next(
     level: u32,
     visible: &[(usize, usize)],
 ) {
+    m.ready_ahead = 0;
     if !overview_done {
         return;
     }
     let Some(d) = m.animation_dim() else { return };
-    let next = m.indices[d] + 1;
-    if next >= m.var.dims[d].len {
-        return;
-    }
-    let mut p2 = plane.clone();
-    p2.fixed[d] = next;
-    for t in overview_tiles {
-        want(ctx, m.dataset, key(&p2, overview, *t), 3);
-    }
-    if level < overview {
-        for t in visible {
-            want(ctx, m.dataset, key(&p2, level, *t), 4);
+    let n = m.var.dims[d].len;
+    let detail = level < overview;
+    let per_step = overview_tiles.len() + if detail { visible.len() } else { 0 };
+    let fits = (crate::tilestore::TILE_CACHE_BYTES / 3) / (per_step.max(1) * TILE * TILE * 4);
+    let ahead = ctx.prefetch_ahead.min(fits.max(1)).min(n.saturating_sub(1));
+    let mut ready = true;
+    for k in 1..=ahead {
+        let mut next = m.indices[d] + k;
+        if next >= n {
+            if !ctx.looping || ctx.prefetch_ahead <= 1 {
+                break;
+            }
+            next %= n;
+        }
+        let mut p2 = plane.clone();
+        p2.fixed[d] = next;
+        let prio = 2 + k as u32 * 2;
+        let mut step_ready = true;
+        for t in overview_tiles {
+            let key = key(&p2, overview, *t);
+            step_ready &= ctx.store.has(&key);
+            want(ctx, m.dataset, key, prio);
+        }
+        if detail {
+            for t in visible {
+                let key = key(&p2, level, *t);
+                step_ready &= ctx.store.has(&key);
+                want(ctx, m.dataset, key, prio + 1);
+            }
+        }
+        ready &= step_ready;
+        if ready {
+            m.ready_ahead = k;
         }
     }
 }

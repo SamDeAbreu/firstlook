@@ -33,6 +33,9 @@ pub enum Icon {
     SplitDown,
     Database,
     Derive,
+    Play,
+    Pause,
+    Loop,
 }
 
 pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -213,6 +216,31 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             ] {
                 p.circle_filled(at(x, y), 1.3 * u, color);
             }
+        }
+        Icon::Play => {
+            p.add(Shape::convex_polygon(
+                vec![at(4.5, 2.5), at(13.0, 8.0), at(4.5, 13.5)],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Pause => {
+            p.rect_filled(
+                Rect::from_min_max(at(4.0, 2.5), at(6.8, 13.5)),
+                0.6 * u,
+                color,
+            );
+            p.rect_filled(
+                Rect::from_min_max(at(9.2, 2.5), at(12.0, 13.5)),
+                0.6 * u,
+                color,
+            );
+        }
+        Icon::Loop => {
+            line(&[(3.0, 9.5), (3.0, 5.0), (12.0, 5.0)]);
+            line(&[(10.0, 3.0), (12.0, 5.0), (10.0, 7.0)]);
+            line(&[(13.0, 6.5), (13.0, 11.0), (4.0, 11.0)]);
+            line(&[(6.0, 9.0), (4.0, 11.0), (6.0, 13.0)]);
         }
         Icon::Derive => {
             p.text(

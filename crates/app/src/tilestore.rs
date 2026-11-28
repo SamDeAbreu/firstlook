@@ -12,7 +12,7 @@ use std::sync::Arc;
 use web_time::Instant;
 
 /// Decoded tiles kept on the client (in addition to the block cache).
-const TILE_CACHE_BYTES: usize = 384 << 20;
+pub const TILE_CACHE_BYTES: usize = 384 << 20;
 
 pub struct PendingTile {
     pub cancel: CancelToken,

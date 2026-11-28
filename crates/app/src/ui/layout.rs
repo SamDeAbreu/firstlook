@@ -23,6 +23,10 @@ pub struct PaneCtx<'a> {
     pub picker_open: bool,
     /// The pane has focus (clicks on an unfocused pane only focus it).
     pub focused: bool,
+    /// Steps of the animation dimension to prefetch ahead (1 unless this
+    /// pane is playing or linked to the one that is).
+    pub prefetch_ahead: usize,
+    pub looping: bool,
 }
 
 pub struct Shell<'a> {
@@ -36,12 +40,36 @@ pub struct Shell<'a> {
     pub picker: &'a mut Option<PaneId>,
     pub focused: Option<PaneId>,
     pub has_data: bool,
+    /// The pane being animated, if any.
+    pub playing: Option<PaneId>,
+    pub looping: bool,
+    /// Datasets read over the network (deeper prefetch while playing).
+    pub remote: std::collections::HashSet<crate::state::DatasetId>,
+}
+
+impl Shell<'_> {
+    /// Whether pane `p` is linked (so linked panes follow its steps).
+    fn panes_linked_to(&self, p: PaneId) -> bool {
+        self.panes.get(&p).is_some_and(|e| e.linked)
+    }
 }
 
 impl Behavior<PaneId> for Shell<'_> {
     fn pane_ui(&mut self, ui: &mut Ui, _tile: TileId, id: &mut PaneId) -> UiResponse {
         let id = *id;
         let single = self.panes.len() == 1;
+        let Some(entry) = self.panes.get(&id) else {
+            return UiResponse::None;
+        };
+        let animated = self
+            .playing
+            .is_some_and(|p| p == id || (entry.linked && self.panes_linked_to(p)));
+        let prefetch_ahead = match (&entry.pane, animated) {
+            (Pane::Map(m), true) if self.remote.contains(&m.dataset) => crate::PREFETCH_REMOTE,
+            (_, true) => crate::PREFETCH_LOCAL,
+            _ => 1,
+        };
+        let looping = self.looping;
         let Some(entry) = self.panes.get_mut(&id) else {
             return UiResponse::None;
         };
@@ -55,6 +83,8 @@ impl Behavior<PaneId> for Shell<'_> {
             hover: self.hover,
             picker_open: *self.picker == Some(id),
             focused: self.focused == Some(id) || single,
+            prefetch_ahead,
+            looping,
         };
         let bg = crate::theme::canvas_bg(ui.visuals().dark_mode);
         ui.painter().rect_filled(ui.max_rect(), 0.0, bg);

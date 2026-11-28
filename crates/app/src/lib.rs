@@ -47,6 +47,9 @@ pub struct Settings {
     pub show_grid: bool,
     /// Block cache budget in MiB.
     pub cache_mb: usize,
+    /// Animation speed (steps per second) and whether it loops.
+    pub play_fps: f32,
+    pub play_loop: bool,
     /// Remote connections used before (connect dialog, ssh:// URLs).
     #[cfg(not(target_arch = "wasm32"))]
     pub remote_profiles: Vec<remote::RemoteProfile>,
@@ -60,6 +63,8 @@ impl Default for Settings {
             show_hover_card: true,
             show_grid: true,
             cache_mb: 1024,
+            play_fps: 6.0,
+            play_loop: true,
             #[cfg(not(target_arch = "wasm32"))]
             remote_profiles: Vec::new(),
         }
@@ -68,6 +73,21 @@ impl Default for Settings {
 
 const SETTINGS_KEY: &str = "firstlook-settings";
 const MAX_RECENT: usize = 12;
+
+/// An animation along a pane's stepping dimension.
+#[derive(Debug, Clone, Copy)]
+pub struct Playback {
+    pub pane: PaneId,
+    pub dim: usize,
+    pub last_step: Instant,
+    /// Waiting for the next step to finish loading.
+    pub buffering: bool,
+}
+
+/// Steps prefetched ahead while playing: more for remote data, where each
+/// step costs round trips.
+pub const PREFETCH_LOCAL: usize = 8;
+pub const PREFETCH_REMOTE: usize = 24;
 
 /// Messages from background jobs.
 pub enum Msg {
@@ -204,6 +224,8 @@ pub struct FirstLookApp {
     /// The Derive dialog, when open.
     pub(crate) derive: Option<derive::DeriveForm>,
     pub(crate) picker: Option<PaneId>,
+    /// Animation in progress.
+    pub(crate) playback: Option<Playback>,
     pub(crate) hover: Option<HoverReadout>,
     pub(crate) opening: Vec<PathBuf>,
     pub(crate) frame_ms: f32,
@@ -301,6 +323,7 @@ impl FirstLookApp {
             show_about: false,
             derive: None,
             picker: None,
+            playback: None,
             hover: None,
             opening: Vec::new(),
             frame_ms: 0.0,
@@ -1286,6 +1309,100 @@ impl FirstLookApp {
         }
     }
 
+    /// Start or stop animating the focused pane's stepping dimension.
+    pub(crate) fn toggle_play(&mut self) {
+        if self.playback.take().is_some() {
+            return;
+        }
+        let Some(pane) = self.focused.or_else(|| self.panes.keys().next().copied()) else {
+            return;
+        };
+        let dim = match self.panes.get(&pane).map(|e| &e.pane) {
+            Some(Pane::Map(m)) => m.animation_dim(),
+            Some(Pane::Line(l)) => l.primary().and_then(|s| {
+                let free = s.free_dims();
+                panes::animation_dim(&s.cf, &free)
+            }),
+            _ => None,
+        };
+        if let Some(dim) = dim {
+            self.playback = Some(Playback {
+                pane,
+                dim,
+                last_step: Instant::now() - std::time::Duration::from_secs(10),
+                buffering: false,
+            });
+        }
+    }
+
+    /// Advance the animation when its interval has passed and the next step
+    /// is loaded in every map pane that follows it (no half-drawn frames).
+    fn playback_tick(&mut self, ctx: &egui::Context) {
+        let Some(mut pb) = self.playback else { return };
+        let Some(entry) = self.panes.get(&pb.pane) else {
+            self.playback = None;
+            return;
+        };
+        let interval = 1.0 / self.settings.play_fps.clamp(0.1, 60.0) as f64;
+        let elapsed = pb.last_step.elapsed().as_secs_f64();
+        if elapsed < interval {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(interval - elapsed));
+            return;
+        }
+        let (idx, n) = match &entry.pane {
+            Pane::Map(m) => (m.indices[pb.dim], m.var.dims[pb.dim].len),
+            Pane::Line(l) => match l.primary() {
+                Some(s) => (s.fixed[pb.dim], s.var.dims[pb.dim].len),
+                None => {
+                    self.playback = None;
+                    return;
+                }
+            },
+            Pane::Empty => {
+                self.playback = None;
+                return;
+            }
+        };
+        let next = if idx + 1 < n {
+            idx + 1
+        } else if self.settings.play_loop {
+            0
+        } else {
+            self.playback = None;
+            return;
+        };
+        let linked = entry.linked;
+        // Panes in hidden tabs are not drawn, so their buffers are unknown:
+        // only visible panes hold playback back.
+        let visible: std::collections::HashSet<PaneId> = self
+            .tree
+            .active_tiles()
+            .into_iter()
+            .filter_map(|t| match self.tree.tiles.get(t) {
+                Some(egui_tiles::Tile::Pane(p)) => Some(*p),
+                _ => None,
+            })
+            .collect();
+        let ready = self
+            .panes
+            .iter()
+            .filter(|(id, _)| visible.contains(id))
+            .filter(|(id, e)| **id == pb.pane || (linked && e.linked))
+            .all(|(_, e)| match &e.pane {
+                Pane::Map(m) => m.ready_ahead >= 1,
+                _ => true,
+            });
+        if ready {
+            self.set_index(pb.pane, pb.dim, next);
+            pb.last_step = Instant::now();
+            pb.buffering = false;
+        } else {
+            pb.buffering = true;
+        }
+        self.playback = Some(pb);
+        ctx.request_repaint();
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, KeyboardShortcut, Modifiers};
         let open = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
@@ -1294,6 +1411,9 @@ impl FirstLookApp {
         }
         if ctx.text_edit_focused() {
             return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Space)) {
+            self.toggle_play();
         }
         let (left, right, up, down, home, end, reset) = ctx.input(|i| {
             (
@@ -1450,6 +1570,7 @@ impl eframe::App for FirstLookApp {
         self.handle_messages();
         self.handle_dropped_files(&ctx);
         self.handle_shortcuts(&ctx);
+        self.playback_tick(&ctx);
         self.store.begin_frame();
         self.hover = None;
         self.notices.retain(|n| n.at.elapsed().as_secs_f32() < 6.0);

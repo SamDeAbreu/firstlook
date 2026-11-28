@@ -64,6 +64,14 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
                     picker: &mut app.picker,
                     focused: app.focused,
                     has_data: !app.datasets.is_empty(),
+                    playing: app.playback.map(|p| p.pane),
+                    looping: app.settings.play_loop,
+                    remote: app
+                        .datasets
+                        .iter()
+                        .filter(|d| d.source.is_remote())
+                        .map(|d| d.id)
+                        .collect(),
                 };
                 app.tree.ui(&mut shell, ui);
             }

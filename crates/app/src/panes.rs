@@ -98,6 +98,9 @@ pub struct MapPane {
     pub lut_dims: (usize, usize),
     pub coastlines: bool,
     pub graticule: bool,
+    /// Consecutive next steps of the animation dimension whose tiles are all
+    /// loaded (playback advances only into ready steps).
+    pub ready_ahead: usize,
 }
 
 /// What a projected map shows: the plane point at the centre of the pane
@@ -207,6 +210,7 @@ impl MapPane {
             lut_dims: (usize::MAX, usize::MAX),
             coastlines: geographic,
             graticule: true,
+            ready_ahead: 0,
         }
     }
 
