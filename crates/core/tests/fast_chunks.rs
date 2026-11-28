@@ -152,3 +152,56 @@ fn cancellation_is_honoured() {
     let r = fast.read_f32("/f4_zlib", &Hyperslab::full(&[4, 21, 35]), &cancel);
     assert!(r.unwrap_err().is_cancelled());
 }
+
+#[test]
+fn writes_netcdf_that_reads_back() {
+    use firstlook_core::backends::netcdf::{OutData, OutVar, write_netcdf};
+    use firstlook_core::model::{AttrValue, Attribute};
+    let dir = std::env::temp_dir().join(format!("fl-write-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("out.nc");
+    let attr = |n: &str, v: &str| Attribute {
+        name: n.into(),
+        value: AttrValue::Str(v.into()),
+    };
+    write_netcdf(
+        &path,
+        &[("lat".into(), 2), ("lon".into(), 3)],
+        &[
+            OutVar {
+                name: "lat".into(),
+                dims: vec!["lat".into()],
+                data: OutData::F64(vec![10.0, 20.0]),
+                attrs: vec![attr("units", "degrees_north")],
+            },
+            OutVar {
+                name: "lon".into(),
+                dims: vec!["lon".into()],
+                data: OutData::F64(vec![0.0, 1.0, 2.0]),
+                attrs: vec![attr("units", "degrees_east")],
+            },
+            OutVar {
+                name: "t".into(),
+                dims: vec!["lat".into(), "lon".into()],
+                data: OutData::F32(vec![1.0, 2.0, f32::NAN, 4.0, 5.0, 6.0]),
+                attrs: vec![attr("units", "K"), attr("long_name", "temperature")],
+            },
+        ],
+        &[attr("history", "test")],
+    )
+    .unwrap();
+    let src = NetcdfSource::open(&path).unwrap();
+    let meta = src.metadata();
+    let v = meta.variable("/t").unwrap();
+    assert_eq!(v.units(), Some("K"));
+    let a = src
+        .read_f32(
+            "/t",
+            &Hyperslab(vec![DimSlice::range(0, 2), DimSlice::range(0, 3)]),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(a.data[1], 2.0);
+    assert!(a.data[2].is_nan());
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -5,6 +5,8 @@
 //! takes a screenshot of that frame. Raster formats crop the screenshot;
 //! vector formats convert the shapes and embed only what the GPU drew.
 
+pub mod anim;
+pub mod data;
 pub mod svg;
 
 use crate::panes::PaneId;
@@ -91,6 +93,30 @@ impl Capture {
     }
 }
 
+/// An animation being captured: one clean frame per step of `dim` in
+/// pane `pane`, each taken once every pane is fully drawn.
+pub struct AnimCapture {
+    pub target: Target,
+    pub pane: PaneId,
+    pub dim: usize,
+    pub steps: Vec<usize>,
+    pub k: usize,
+    /// Frames drawn since the last step (let new tiles arrive first).
+    pub settle: u32,
+    /// Frames spent waiting at this step.
+    pub waited: u32,
+    pub requested: bool,
+    pub image: Arc<Mutex<Option<Arc<ColorImage>>>>,
+    pub encoder: Option<anim::Encoder>,
+    pub path: PathBuf,
+    /// The step shown before, restored at the end.
+    pub restore: usize,
+    /// Color settings before the export: limits are frozen meanwhile so
+    /// colors mean the same in every frame.
+    pub colors: Vec<(PaneId, crate::state::ColorSettings)>,
+    pub cancel: bool,
+}
+
 /// Where each pane (and the whole canvas) was drawn this frame.
 #[derive(Default)]
 pub struct Rects {
@@ -166,18 +192,55 @@ pub fn write(
     std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportKind {
+    Image,
+    Animation,
+    Data,
+}
+
 /// The Export dialog's choices.
 #[derive(Debug, Clone)]
 pub struct ExportDialog {
+    pub kind: ExportKind,
     pub whole_view: bool,
     pub format: ImageFormat,
+    pub anim: anim::AnimFormat,
+    pub fps: f32,
+    /// Steps to animate (inclusive), and every how many.
+    pub from: usize,
+    pub to: usize,
+    pub every: usize,
+    pub data: DataFormat,
 }
 
 impl Default for ExportDialog {
     fn default() -> Self {
         ExportDialog {
+            kind: ExportKind::Image,
             whole_view: false,
             format: ImageFormat::Png,
+            anim: anim::AnimFormat::Mp4,
+            fps: 6.0,
+            from: 0,
+            to: usize::MAX,
+            every: 1,
+            data: DataFormat::Csv,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataFormat {
+    Csv,
+    NetCdf,
+}
+
+impl DataFormat {
+    pub fn ext(self) -> &'static str {
+        match self {
+            DataFormat::Csv => "csv",
+            DataFormat::NetCdf => "nc",
         }
     }
 }

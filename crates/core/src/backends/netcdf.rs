@@ -753,3 +753,192 @@ pub fn library_version() -> String {
         .to_string_lossy()
         .into_owned()
 }
+
+// ---- writing (exports) ----
+
+/// Values of a variable to write.
+pub enum OutData {
+    F32(Vec<f32>),
+    F64(Vec<f64>),
+}
+
+/// A variable to write: its dimensions (by name), data (row-major) and
+/// attributes.
+pub struct OutVar {
+    pub name: String,
+    pub dims: Vec<String>,
+    pub data: OutData,
+    pub attrs: Vec<crate::model::Attribute>,
+}
+
+/// Write a NetCDF-4 file (compressed): `dims` as (name, length), then
+/// `vars`, with global attributes. Float variables get a NaN `_FillValue`.
+pub fn write_netcdf(
+    path: &Path,
+    dims: &[(String, usize)],
+    vars: &[OutVar],
+    global: &[crate::model::Attribute],
+) -> Result<()> {
+    let cpath = CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|_| Error::Other("bad path".into()))?;
+    let _g = nc_lock!();
+    let mut ncid: c_int = 0;
+    // SAFETY: plain netCDF-C calls with valid pointers, under the lock.
+    unsafe {
+        check(nc::nc_create(
+            cpath.as_ptr(),
+            nc::NC_NETCDF4 | nc::NC_CLOBBER,
+            &mut ncid,
+        ))?;
+        let result = (|| -> Result<()> {
+            let mut dim_ids = HashMap::new();
+            for (name, len) in dims {
+                let cn =
+                    CString::new(name.as_str()).map_err(|_| Error::Other("bad name".into()))?;
+                let mut id = 0;
+                check(nc::nc_def_dim(ncid, cn.as_ptr(), *len, &mut id))?;
+                dim_ids.insert(name.clone(), id);
+            }
+            put_attrs(ncid, nc::NC_GLOBAL, global, None)?;
+            let mut var_ids = Vec::new();
+            for v in vars {
+                let cn =
+                    CString::new(v.name.as_str()).map_err(|_| Error::Other("bad name".into()))?;
+                let ids: Vec<c_int> = v
+                    .dims
+                    .iter()
+                    .map(|d| {
+                        dim_ids
+                            .get(d)
+                            .copied()
+                            .ok_or_else(|| Error::Other(format!("no dimension {d}")))
+                    })
+                    .collect::<Result<_>>()?;
+                let xtype = match v.data {
+                    OutData::F32(_) => nc::NC_FLOAT,
+                    OutData::F64(_) => nc::NC_DOUBLE,
+                };
+                let mut id = 0;
+                check(nc::nc_def_var(
+                    ncid,
+                    cn.as_ptr(),
+                    xtype,
+                    ids.len() as c_int,
+                    ids.as_ptr(),
+                    &mut id,
+                ))?;
+                if !ids.is_empty() {
+                    check(nc::nc_def_var_deflate(ncid, id, 1, 1, 4))?;
+                }
+                put_attrs(ncid, id, &v.attrs, Some(xtype))?;
+                var_ids.push(id);
+            }
+            check(nc::nc_enddef(ncid))?;
+            for (v, id) in vars.iter().zip(var_ids) {
+                match &v.data {
+                    OutData::F32(d) => check(nc::nc_put_var_float(ncid, id, d.as_ptr()))?,
+                    OutData::F64(d) => check(nc::nc_put_var_double(ncid, id, d.as_ptr()))?,
+                }
+            }
+            Ok(())
+        })();
+        let closed = check(nc::nc_close(ncid));
+        result.and(closed)
+    }
+}
+
+/// Write attributes; on float variables `_FillValue` is written as NaN of
+/// the variable's type (and copied fill values are skipped).
+unsafe fn put_attrs(
+    ncid: c_int,
+    varid: c_int,
+    attrs: &[crate::model::Attribute],
+    xtype: Option<nc::nc_type>,
+) -> Result<()> {
+    use crate::model::AttrValue;
+    for a in attrs {
+        if a.name == "_FillValue"
+            || a.name == "missing_value"
+            || a.name == "scale_factor"
+            || a.name == "add_offset"
+        {
+            continue;
+        }
+        let cn =
+            CString::new(a.name.as_str()).map_err(|_| Error::Other("bad attribute name".into()))?;
+        // SAFETY: valid ids and buffers, under the caller's lock.
+        unsafe {
+            match &a.value {
+                AttrValue::Str(s) => check(nc::nc_put_att_text(
+                    ncid,
+                    varid,
+                    cn.as_ptr(),
+                    s.len(),
+                    s.as_ptr() as *const c_char,
+                ))?,
+                AttrValue::Strs(v) => {
+                    let s = v.join(", ");
+                    check(nc::nc_put_att_text(
+                        ncid,
+                        varid,
+                        cn.as_ptr(),
+                        s.len(),
+                        s.as_ptr() as *const c_char,
+                    ))?
+                }
+                AttrValue::Floats(v) => check(nc::nc_put_att_double(
+                    ncid,
+                    varid,
+                    cn.as_ptr(),
+                    nc::NC_DOUBLE,
+                    v.len(),
+                    v.as_ptr(),
+                ))?,
+                AttrValue::Ints(v) => check(nc::nc_put_att_longlong(
+                    ncid,
+                    varid,
+                    cn.as_ptr(),
+                    nc::NC_INT64,
+                    v.len(),
+                    v.as_ptr(),
+                ))?,
+                AttrValue::UInts(v) => check(nc::nc_put_att_ulonglong(
+                    ncid,
+                    varid,
+                    cn.as_ptr(),
+                    nc::NC_UINT64,
+                    v.len(),
+                    v.as_ptr(),
+                ))?,
+            }
+        }
+    }
+    if let Some(t) = xtype {
+        let cn = c"_FillValue";
+        // SAFETY: as above.
+        unsafe {
+            if t == nc::NC_FLOAT {
+                let f = f32::NAN;
+                check(nc::nc_put_att_float(
+                    ncid,
+                    varid,
+                    cn.as_ptr(),
+                    nc::NC_FLOAT,
+                    1,
+                    &f,
+                ))?;
+            } else if t == nc::NC_DOUBLE {
+                let f = f64::NAN;
+                check(nc::nc_put_att_double(
+                    ncid,
+                    varid,
+                    cn.as_ptr(),
+                    nc::NC_DOUBLE,
+                    1,
+                    &f,
+                ))?;
+            }
+        }
+    }
+    Ok(())
+}

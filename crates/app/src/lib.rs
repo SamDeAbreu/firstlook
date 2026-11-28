@@ -94,6 +94,20 @@ pub(crate) enum SaveKind {
         target: export::Target,
         format: export::ImageFormat,
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    Animation {
+        target: export::Target,
+        pane: PaneId,
+        dim: usize,
+        steps: Vec<usize>,
+        format: export::anim::AnimFormat,
+        fps: f32,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    Data {
+        pane: PaneId,
+        format: export::DataFormat,
+    },
 }
 
 /// An animation along a pane's stepping dimension.
@@ -310,6 +324,8 @@ pub struct FirstLookApp {
     pub(crate) capture: Option<export::Capture>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) last_export: export::ExportDialog,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) anim_capture: Option<export::AnimCapture>,
     /// Paths chosen in save dialogs, and what to save there.
     save_rx: std::sync::mpsc::Receiver<(SaveKind, PathBuf)>,
     save_tx: std::sync::mpsc::Sender<(SaveKind, PathBuf)>,
@@ -432,6 +448,8 @@ impl FirstLookApp {
             capture: None,
             #[cfg(not(target_arch = "wasm32"))]
             last_export: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            anim_capture: None,
             save_rx,
             save_tx,
             panes: HashMap::new(),
@@ -2287,7 +2305,298 @@ impl FirstLookApp {
                 self.capture = Some(export::Capture::new(target, format, path));
                 self.egui_ctx.request_repaint();
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            SaveKind::Animation {
+                target,
+                pane,
+                dim,
+                steps,
+                format,
+                fps,
+            } => {
+                let mut path = path;
+                if path.extension().is_none() {
+                    path.set_extension(format.ext());
+                }
+                let restore = self
+                    .pane_dims(pane)
+                    .and(self.pane_index(pane, dim))
+                    .unwrap_or(0);
+                self.playback = None;
+                // Freeze color limits at what is shown now.
+                let mut colors = Vec::new();
+                for (id, e) in self.panes.iter_mut() {
+                    let (color, range) = match &mut e.pane {
+                        Pane::Map(m) => (&mut m.color, m.range),
+                        Pane::Mesh(m) => (&mut m.color, m.range),
+                        Pane::Scene(s) => (&mut s.color, s.range),
+                        _ => continue,
+                    };
+                    colors.push((*id, color.clone()));
+                    color.limits = state::LimitsMode::Manual;
+                    color.manual = range;
+                }
+                self.anim_capture = Some(export::AnimCapture {
+                    target,
+                    pane,
+                    dim,
+                    steps,
+                    k: 0,
+                    settle: 0,
+                    waited: 0,
+                    requested: false,
+                    image: Default::default(),
+                    encoder: Some(export::anim::Encoder::start(format, path.clone(), fps)),
+                    path,
+                    restore,
+                    colors,
+                    cancel: false,
+                });
+                self.egui_ctx.request_repaint();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            SaveKind::Data { pane, format } => {
+                let mut path = path;
+                if path.extension().is_none() {
+                    path.set_extension(format.ext());
+                }
+                self.export_data(pane, format, path);
+            }
         }
+    }
+
+    /// Write what a pane shows as CSV or NetCDF (on a job).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn export_data(&mut self, pane: PaneId, format: export::DataFormat, path: PathBuf) {
+        let Some(e) = self.panes.get(&pane) else {
+            return;
+        };
+        let done = |r: Result<(), String>, path: &std::path::Path| {
+            Some(Msg::Exported {
+                result: r.map(|_| path.display().to_string()),
+            })
+        };
+        match &e.pane {
+            Pane::Map(m) => {
+                let Some(ds) = self.dataset(m.dataset) else {
+                    return;
+                };
+                let (src, meta) = (ds.source.clone(), ds.meta.clone());
+                let (var, x, y, idx, coords) = (
+                    m.var.clone(),
+                    m.x_dim,
+                    m.y_dim,
+                    m.indices.clone(),
+                    m.coords.clone(),
+                );
+                self.notify(
+                    NoticeKind::Info,
+                    format!("Exporting the {} plane…", var.name),
+                );
+                self.jobs.spawn(move || {
+                    let r = export::data::map_plane(
+                        src.as_ref(),
+                        &meta,
+                        &var,
+                        x,
+                        y,
+                        &idx,
+                        &coords,
+                        format,
+                        &path,
+                    );
+                    done(r, &path)
+                });
+            }
+            Pane::Line(l) => {
+                let mut out = Vec::new();
+                let mut source = String::new();
+                for s in l.series.iter().filter(|s| s.visible) {
+                    let Some(SeriesState::Ready { values, .. }) = &s.state else {
+                        continue;
+                    };
+                    let meta = self.dataset(s.dataset).map(|d| d.meta.clone());
+                    if source.is_empty() {
+                        source = self
+                            .dataset(s.dataset)
+                            .map(|d| view::location_key(d.source.location()))
+                            .unwrap_or_default();
+                    }
+                    let coord = s.coords[s.along].clone();
+                    let coord_var = coord
+                        .dim
+                        .var
+                        .as_deref()
+                        .and_then(|p| meta.as_ref()?.variable(p).cloned());
+                    out.push(export::data::SeriesOut {
+                        label: s.label.clone(),
+                        name: s.var.name.clone(),
+                        units: s.var.units().map(str::to_string),
+                        coord,
+                        coord_var,
+                        values: values.to_vec(),
+                    });
+                }
+                self.jobs
+                    .spawn(move || done(export::data::series(&out, &source, format, &path), &path));
+            }
+            Pane::Mesh(m) => {
+                let (Some(g), Some(v)) = (&m.geom, &m.values) else {
+                    self.notify(NoticeKind::Info, "The mesh has not loaded yet.");
+                    return;
+                };
+                let (g, values, var) = (g.clone(), v.data.clone(), m.var.clone());
+                let source = self
+                    .dataset(m.dataset)
+                    .map(|d| view::location_key(d.source.location()))
+                    .unwrap_or_default();
+                self.jobs.spawn(move || {
+                    let r = export::data::mesh(
+                        &g.geometry.centers,
+                        &values,
+                        &var,
+                        &source,
+                        format,
+                        &path,
+                    );
+                    done(r, &path)
+                });
+            }
+            _ => self.notify(
+                NoticeKind::Info,
+                "Focus a map, mesh or line plot to export its data.",
+            ),
+        }
+    }
+
+    /// The current index of `dim` in a pane.
+    pub(crate) fn pane_index(&self, pane: PaneId, dim: usize) -> Option<usize> {
+        match &self.panes.get(&pane)?.pane {
+            Pane::Map(m) => m.indices.get(dim).copied(),
+            Pane::Scene(s) => s.indices.get(dim).copied(),
+            Pane::Mesh(m) => m.indices.get(dim).copied(),
+            Pane::Line(l) => l.primary().and_then(|s| s.fixed.get(dim).copied()),
+            Pane::Empty => None,
+        }
+    }
+
+    /// Whether the panes an export shows have finished drawing the current
+    /// step (every tile, series, scene and mesh plane in).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn export_ready(&self, target: export::Target) -> bool {
+        let shown = |id: &PaneId| match target {
+            export::Target::Pane(p) => *id == p,
+            export::Target::All => self.pane_rects.contains_key(id),
+        };
+        self.panes
+            .iter()
+            .filter(|(id, _)| shown(id))
+            .all(|(_, e)| match &e.pane {
+                Pane::Map(m) => {
+                    m.tiles_missing == 0
+                        && m.shown_plane.as_ref() == Some(&m.plane())
+                        && m.stats.is_some()
+                }
+                Pane::Scene(s) => {
+                    s.loading.is_none() && s.data_key.as_deref() == Some(s.wanted_key().as_str())
+                }
+                Pane::Mesh(m) => {
+                    m.loading.is_none() && m.values_key.as_deref() == Some(m.values_key().as_str())
+                }
+                Pane::Line(l) => l
+                    .series
+                    .iter()
+                    .all(|s| !matches!(s.state, Some(panes::SeriesState::Loading { .. }))),
+                Pane::Empty => true,
+            })
+    }
+
+    /// Drive an animation capture: step, wait until drawn, screenshot,
+    /// feed the encoder; finish on a job.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn anim_tick(&mut self, ctx: &egui::Context) {
+        let Some(a) = &mut self.anim_capture else {
+            return;
+        };
+        let (pane, dim) = (a.pane, a.dim);
+        if a.cancel || a.k >= a.steps.len() {
+            let a = self.anim_capture.take().unwrap();
+            self.set_index(pane, dim, a.restore);
+            for (id, c) in &a.colors {
+                match self.panes.get_mut(id).map(|e| &mut e.pane) {
+                    Some(Pane::Map(m)) => m.color = c.clone(),
+                    Some(Pane::Mesh(m)) => m.color = c.clone(),
+                    Some(Pane::Scene(s)) => s.color = c.clone(),
+                    _ => {}
+                }
+            }
+            let (cancelled, path) = (a.cancel, a.path.clone());
+            if let Some(enc) = a.encoder {
+                self.jobs.spawn(move || {
+                    let r = enc.finish();
+                    if cancelled {
+                        let _ = std::fs::remove_file(&path);
+                        return Some(Msg::Exported {
+                            result: Err("cancelled".into()),
+                        });
+                    }
+                    Some(Msg::Exported {
+                        result: r.map(|_| path.display().to_string()),
+                    })
+                });
+            }
+            return;
+        }
+        let want = a.steps[a.k];
+        let target = a.target;
+        if !a.requested {
+            if self.pane_index(pane, dim) != Some(want) {
+                self.set_index(pane, dim, want);
+                if let Some(a) = &mut self.anim_capture {
+                    a.settle = 0;
+                }
+                ctx.request_repaint();
+                return;
+            }
+            let a = self.anim_capture.as_mut().unwrap();
+            a.settle += 1;
+            a.waited += 1;
+            let ready = a.settle >= 3 && self.export_ready(target);
+            let a = self.anim_capture.as_mut().unwrap();
+            if !ready && a.waited < 3600 {
+                ctx.request_repaint();
+                return;
+            }
+            a.requested = true;
+            let slot = a.image.clone();
+            let repaint = ctx.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                egui::ScreenshotCallback::new(move |img| {
+                    *slot.lock().unwrap() = Some(img);
+                    repaint.request_repaint();
+                }),
+            ));
+            ctx.request_repaint();
+            return;
+        }
+        let img = a.image.lock().unwrap().take();
+        let Some(img) = img else {
+            ctx.request_repaint();
+            return;
+        };
+        let place = match a.target {
+            export::Target::Pane(p) => self.pane_rects.get(&p).copied(),
+            export::Target::All => self.canvas_rect,
+        };
+        let a = self.anim_capture.as_mut().unwrap();
+        if let (Some((rect, _)), Some(enc)) = (place, &a.encoder) {
+            enc.push(export::crop(&img, rect, ctx.pixels_per_point()));
+        }
+        a.k += 1;
+        a.requested = false;
+        a.settle = 0;
+        a.waited = 0;
+        ctx.request_repaint();
     }
 
     /// Drive an image capture: a clean frame, its shapes, then the
@@ -2596,13 +2905,15 @@ impl eframe::App for FirstLookApp {
         self.hover = None;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.exporting = self.capture.is_some();
+            self.exporting = self.capture.is_some() || self.anim_capture.is_some();
         }
         self.pane_rects.clear();
         self.notices.retain(|n| n.at.elapsed().as_secs_f32() < 6.0);
         ui::show(self, ui);
         #[cfg(not(target_arch = "wasm32"))]
         self.export_tick(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.anim_tick(&ctx);
         self.apply_actions();
         self.request_series();
         self.pump_tiles();

@@ -74,6 +74,8 @@ pub fn show(app: &mut FirstLookApp, ctx: &egui::Context) {
                     ui.label("HDF5: © The HDF Group, BSD-3-Clause.");
                     ui.label("zlib: © Jean-loup Gailly and Mark Adler, zlib license.");
                     ui.label("egui_tiles (pane layout): © Rerun Technologies AB, MIT OR Apache-2.0.");
+                    ui.label("Export: image (MIT OR Apache-2.0); svg2pdf, usvg and fontdb (MIT OR Apache-2.0); mp4 (MIT).");
+                    ui.label("OpenH264 (MP4 export): © Cisco Systems, BSD-2-Clause, built from source (Cisco's H.264 patent license covers only its own binaries).");
                     ui.label("Coastlines: made with Natural Earth (naturalearthdata.com), public domain.");
                     ui.label("Projections after Snyder (1987) and Šavrič, Patterson & Jenny (2019, Equal Earth).");
                 });
