@@ -422,6 +422,38 @@ impl FirstLookApp {
         }
     }
 
+    /// Add `var` as an overlay on the focused map, if it fits its grid.
+    pub(crate) fn overlay_on_focused(&mut self, dataset: DatasetId, var: &str) {
+        let Some(v) = self
+            .dataset(dataset)
+            .and_then(|d| d.meta.variable(var).cloned())
+        else {
+            return;
+        };
+        let focused = self.focused.and_then(|f| self.panes.get_mut(&f));
+        let msg = match focused.map(|e| &mut e.pane) {
+            Some(crate::panes::Pane::Map(m)) if m.dataset == dataset => {
+                if m.overlays.len() >= crate::panes::MAX_OVERLAYS {
+                    Some(format!(
+                        "A map holds at most {} overlays",
+                        crate::panes::MAX_OVERLAYS
+                    ))
+                } else if m.add_overlay(&v) {
+                    None
+                } else {
+                    Some(format!(
+                        "{} is not on the same x/y grid as {}",
+                        v.name, m.var.name
+                    ))
+                }
+            }
+            _ => Some("Focus a map of the same file first".to_string()),
+        };
+        if let Some(m) = msg {
+            self.notify(crate::NoticeKind::Info, m);
+        }
+    }
+
     fn refresh_meta(&mut self, dataset: DatasetId) {
         if let Some(ds) = self.datasets.iter_mut().find(|d| d.id == dataset) {
             ds.meta = ds.source.metadata();

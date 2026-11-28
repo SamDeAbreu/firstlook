@@ -3,7 +3,10 @@
 //! hover, picking and area selection through the inverse projection.
 
 use super::layout::PaneCtx;
-use super::map_view::{key, prefetch_next, status_badge, tiles_in, update_stats, want};
+use super::map_view::{
+    key, overlay_paints, overlay_readout, paint_id, prefetch_next, status_badge, tiles_in,
+    update_stats, want,
+};
 use super::{colorbar, hover};
 use crate::Action;
 use crate::panes::{GeoView, MapPane};
@@ -271,7 +274,7 @@ pub fn show(
         painter.add(egui_wgpu::Callback::new_paint_callback(
             rect,
             HeatmapPaint {
-                paint_id: ctx.id,
+                paint_id: paint_id(ctx.id, 0),
                 tiles: draws,
                 style,
                 geo: Some(GeoDraw {
@@ -282,6 +285,55 @@ pub fn show(
                 }),
             },
         ));
+    }
+
+    if !m.overlays.is_empty() {
+        let mk = |tile: &firstlook_core::tiles::Tile, k: &firstlook_core::tiles::TileKey| {
+            let f = tile.factor as f64;
+            TileDraw {
+                grid: Grid2D {
+                    width: tile.w as u32,
+                    height: tile.h as u32,
+                    data: tile.data.clone(),
+                    version: gpu_id(k),
+                },
+                view_min: [0.0; 2],
+                view_max: [0.0; 2],
+                clip_max: [
+                    ((nx - tile.x0) as f64 / f) as f32,
+                    ((ny - tile.y0) as f64 / f) as f32,
+                ],
+                origin: [tile.x0 as f32, tile.y0 as f32],
+                factor: f as f32,
+            }
+        };
+        let ov = overview_tiles.clone();
+        let vis = visible.clone();
+        let tiles_at = move |l: u32| {
+            if l == overview {
+                ov.clone()
+            } else {
+                vis.clone()
+            }
+        };
+        let geo = GeoDraw {
+            params,
+            plane_min: wmin,
+            plane_max: wmax,
+            lut: lut.clone(),
+        };
+        for p in overlay_paints(
+            ctx,
+            m,
+            level,
+            overview,
+            &overview_tiles,
+            &tiles_at,
+            &mk,
+            Some(geo),
+        ) {
+            painter.add(egui_wgpu::Callback::new_paint_callback(rect, p));
+        }
     }
 
     // ---- Graticule, coastlines and the map's edge. ----
@@ -455,6 +507,9 @@ pub fn show(
             }
         }
         let mut readout = hover::readout(m, ix, iy, found.map(|x| x.0));
+        readout
+            .coords
+            .extend(overlay_readout(ctx, m, level, overview, ix, iy));
         if let Some((_, f)) = found
             && f > 1
         {

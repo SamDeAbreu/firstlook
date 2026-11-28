@@ -15,6 +15,7 @@ enum Action {
     Close(DatasetId),
     Derive(DatasetId, String),
     RemoveDerived(DatasetId, String),
+    Overlay(DatasetId, String),
 }
 
 pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
@@ -116,6 +117,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
         Some(Action::Plot(d, v, t)) => app.plot_variable(d, &v, t),
         Some(Action::Select(d, v)) => app.selected = Some((d, v)),
         Some(Action::Derive(d, v)) => app.open_derive(d, &v),
+        Some(Action::Overlay(d, v)) => app.overlay_on_focused(d, &v),
         Some(Action::RemoveDerived(d, v)) => app.remove_derived(d, &v),
         Some(Action::Close(d)) => app.close_dataset(d),
         None => {}
@@ -335,6 +337,13 @@ fn variable_row(
         }
         if ui.button("Add as a line series").clicked() {
             *action = Some(Action::Plot(id, path.clone(), crate::Target::AddSeries));
+        }
+        if ui
+            .button("Add as an overlay on the focused map")
+            .on_hover_text("Draw it over the focused map (same grid), with its own colormap and opacity")
+            .clicked()
+        {
+            *action = Some(Action::Overlay(id, path.clone()));
         }
         ui.separator();
         if ui

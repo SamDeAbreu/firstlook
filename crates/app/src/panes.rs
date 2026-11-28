@@ -101,6 +101,22 @@ pub struct MapPane {
     /// Consecutive next steps of the animation dimension whose tiles are all
     /// loaded (playback advances only into ready steps).
     pub ready_ahead: usize,
+    /// Extra layers drawn on top (same grid), each with its own style.
+    pub overlays: Vec<Overlay>,
+}
+
+/// Most overlays a map can carry.
+pub const MAX_OVERLAYS: usize = 4;
+
+/// A variable drawn over a map's base layer.
+#[derive(Debug, Clone)]
+pub struct Overlay {
+    pub var: Variable,
+    pub color: ColorSettings,
+    pub range: (f64, f64),
+    pub stats: Option<TileStats>,
+    pub robust: Option<(f64, f64)>,
+    pub visible: bool,
 }
 
 /// What a projected map shows: the plane point at the centre of the pane
@@ -211,7 +227,77 @@ impl MapPane {
             coastlines: geographic,
             graticule: true,
             ready_ahead: 0,
+            overlays: Vec::new(),
         }
+    }
+
+    /// Whether `v` can be drawn over this map: numeric, on the same x and y
+    /// dimensions (by name and length), and not the base variable.
+    pub fn overlay_compatible(&self, v: &Variable) -> bool {
+        let (xd, yd) = (&self.var.dims[self.x_dim], &self.var.dims[self.y_dim]);
+        v.dtype.is_numeric()
+            && v.path != self.var.path
+            && v.dims.iter().any(|d| d.name == xd.name && d.len == xd.len)
+            && v.dims.iter().any(|d| d.name == yd.name && d.len == yd.len)
+    }
+
+    /// Add an overlay with a style that suits it.
+    pub fn add_overlay(&mut self, v: &Variable) -> bool {
+        if self.overlays.len() >= MAX_OVERLAYS || !self.overlay_compatible(v) {
+            return false;
+        }
+        let mut color = ColorSettings::default();
+        let signed = v.attr_str(firstlook_core::analysis::SIGNED_ATTR).is_some()
+            || v.attr_str("standard_name").is_some_and(|sn| {
+                sn.contains("anomaly") || sn.contains("velocity") || sn.contains("wind")
+            });
+        color.cmap = if signed { "balance" } else { "magma" }.into();
+        color.symmetric = signed;
+        color.opacity = 0.7;
+        self.overlays.push(Overlay {
+            var: v.clone(),
+            color,
+            range: (0.0, 1.0),
+            stats: None,
+            robust: None,
+            visible: true,
+        });
+        true
+    }
+
+    /// The overlay's plane matching this map's: same x/y dims, other dims
+    /// at the base variable's index for the same dimension name, else 0.
+    pub fn overlay_plane(&self, o: &Overlay) -> Option<PlaneKey> {
+        let (xn, yn) = (
+            &self.var.dims[self.x_dim].name,
+            &self.var.dims[self.y_dim].name,
+        );
+        let x = o.var.dims.iter().position(|d| &d.name == xn)?;
+        let y = o.var.dims.iter().position(|d| &d.name == yn)?;
+        let fixed = o
+            .var
+            .dims
+            .iter()
+            .enumerate()
+            .map(|(d, dim)| {
+                if d == x || d == y {
+                    return 0;
+                }
+                self.var
+                    .dims
+                    .iter()
+                    .position(|b| b.name == dim.name)
+                    .map(|b| self.indices[b].min(dim.len.saturating_sub(1)))
+                    .unwrap_or(0)
+            })
+            .collect();
+        Some(PlaneKey {
+            source: self.source_uid,
+            var: o.var.path.clone(),
+            x_dim: x,
+            y_dim: y,
+            fixed,
+        })
     }
 
     /// Plotted as longitude (x) against latitude (y), with coordinate values.

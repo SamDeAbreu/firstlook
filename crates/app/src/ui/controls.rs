@@ -16,6 +16,14 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
     let registry = app.colormaps.clone();
     let mut actions: Vec<Action> = Vec::new();
     let mut to_line = false;
+    // Variables of the same file, for the overlay picker.
+    let candidates: Vec<firstlook_core::Variable> = match app.panes.get(&id).map(|e| &e.pane) {
+        Some(Pane::Map(m)) => app
+            .dataset(m.dataset)
+            .map(|d| d.meta.all_variables().cloned().collect())
+            .unwrap_or_default(),
+        _ => vec![],
+    };
     let Some(entry) = app.panes.get_mut(&id) else {
         return;
     };
@@ -29,6 +37,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
             map_projection(m, ui);
             dims(ui, id, &m.cf.dims.iter().map(|d| d.dim.clone()).collect::<Vec<_>>(), &m.coords, &m.free_dims(), &m.indices, &mut actions);
             color(ui, &registry, &mut m.color, m.range);
+            overlays(ui, &registry, m, &candidates);
             view(m, &mut app.settings, ui);
             map_info(m, ui);
         }
@@ -114,6 +123,126 @@ fn plot_type_map(ui: &mut Ui, m: &mut MapPane) -> bool {
             });
     });
     to_line
+}
+
+/// Layers drawn over the map, each with its own colormap, opacity and
+/// limits.
+fn overlays(
+    ui: &mut Ui,
+    registry: &ColormapRegistry,
+    m: &mut MapPane,
+    candidates: &[firstlook_core::Variable],
+) {
+    let n = m.overlays.len();
+    section(
+        ui,
+        &format!("Overlays ({n}/{})", crate::panes::MAX_OVERLAYS),
+        n > 0,
+        |ui| {
+            let mut remove = None;
+            for (k, o) in m.overlays.iter_mut().enumerate() {
+                ui.push_id(("overlay", k), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut o.visible, "")
+                            .on_hover_text("Show this layer");
+                        ui.label(RichText::new(o.var.display_name()).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icons::small(ui, Icon::Close, "Remove this overlay").clicked() {
+                                remove = Some(k);
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        let cm = registry
+                            .index_of(&o.color.cmap)
+                            .map(|i| registry.get(i).clone());
+                        let (rect, resp) =
+                            ui.allocate_exact_size(egui::vec2(120.0, 16.0), egui::Sense::click());
+                        if let Some(cm) = &cm {
+                            paint_gradient(ui.painter(), rect, cm, o.color.reversed);
+                        }
+                        let resp = resp.on_hover_text(format!("{}: click to change", o.color.cmap));
+                        egui::Popup::from_toggle_button_response(&resp)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| {
+                                ui.set_width(270.0);
+                                ui.checkbox(&mut o.color.reversed, "Reversed");
+                                colormap_picker(ui, registry, &mut o.color);
+                            });
+                        ui.add(
+                            egui::Slider::new(&mut o.color.opacity, 0.0..=1.0).show_value(false),
+                        )
+                        .on_hover_text("Opacity");
+                    });
+                    ui.horizontal(|ui| {
+                        for (mode, label) in [
+                            (LimitsMode::Auto, "Min–max"),
+                            (LimitsMode::Robust, "2–98 %"),
+                            (LimitsMode::Manual, "Manual"),
+                        ] {
+                            ui.selectable_value(&mut o.color.limits, mode, label);
+                        }
+                    });
+                    if o.color.limits == LimitsMode::Manual {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut o.color.manual.0)
+                                    .speed((o.range.1 - o.range.0).abs() * 0.005),
+                            );
+                            ui.label("to");
+                            ui.add(
+                                egui::DragValue::new(&mut o.color.manual.1)
+                                    .speed((o.range.1 - o.range.0).abs() * 0.005),
+                            );
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} to {}",
+                                firstlook_core::coords::format_data_value(o.range.0),
+                                firstlook_core::coords::format_data_value(o.range.1)
+                            ))
+                            .weak()
+                            .small(),
+                        );
+                    }
+                    ui.add_space(4.0);
+                });
+            }
+            if let Some(k) = remove {
+                m.overlays.remove(k);
+            }
+            if m.overlays.len() < crate::panes::MAX_OVERLAYS {
+                let usable: Vec<&firstlook_core::Variable> = candidates
+                    .iter()
+                    .filter(|v| {
+                        m.overlay_compatible(v) && !m.overlays.iter().any(|o| o.var.path == v.path)
+                    })
+                    .collect();
+                let mut add = None;
+                egui::ComboBox::from_id_salt("add_overlay")
+                    .width(200.0)
+                    .selected_text("Add an overlay…")
+                    .show_ui(ui, |ui| {
+                        for v in &usable {
+                            if ui
+                                .selectable_label(false, v.path.trim_start_matches('/'))
+                                .clicked()
+                            {
+                                add = Some((*v).clone());
+                            }
+                        }
+                        if usable.is_empty() {
+                            ui.label(RichText::new("No other variable on this grid").weak());
+                        }
+                    });
+                if let Some(v) = add {
+                    m.add_overlay(&v);
+                }
+                ui.label(RichText::new("Layers on the same x/y grid, drawn over the map; missing values stay transparent.").weak().small());
+            }
+        },
+    );
 }
 
 fn set_projection(m: &mut MapPane, p: Option<ProjParams>) {

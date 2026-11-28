@@ -239,12 +239,47 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
         painter.add(egui_wgpu::Callback::new_paint_callback(
             rect,
             HeatmapPaint {
-                paint_id: ctx.id,
+                paint_id: paint_id(ctx.id, 0),
                 tiles: draws,
                 style,
                 geo: None,
             },
         ));
+    }
+    if !m.overlays.is_empty() {
+        let mk = |tile: &firstlook_core::tiles::Tile, k: &TileKey| {
+            let f = tile.factor as f64;
+            let g = |v: f64, o: usize| ((v - o as f64) / f) as f32;
+            TileDraw {
+                grid: Grid2D {
+                    width: tile.w as u32,
+                    height: tile.h as u32,
+                    data: tile.data.clone(),
+                    version: gpu_id(k),
+                },
+                view_min: [g(tl[0], tile.x0), g(tl[1], tile.y0)],
+                view_max: [g(br[0], tile.x0), g(br[1], tile.y0)],
+                clip_max: [
+                    ((nx - tile.x0) as f64 / f) as f32,
+                    ((ny - tile.y0) as f64 / f) as f32,
+                ],
+                origin: [tile.x0 as f32, tile.y0 as f32],
+                factor: f as f32,
+            }
+        };
+        let tiles_at = |l: u32| tiles_in(nx, ny, l, vx, vy);
+        for p in overlay_paints(
+            ctx,
+            m,
+            level,
+            overview,
+            &overview_tiles,
+            &tiles_at,
+            &mk,
+            None,
+        ) {
+            painter.add(egui_wgpu::Callback::new_paint_callback(rect, p));
+        }
     }
 
     axes::draw(
@@ -415,6 +450,9 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
                 );
             }
             let mut readout = hover::readout(m, ix, iy, found.map(|x| x.0));
+            readout
+                .coords
+                .extend(overlay_readout(ctx, m, level, overview, ix, iy));
             if f > 1 {
                 readout
                     .coords
@@ -432,13 +470,25 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
 /// Color range from the limits mode and the plane's statistics. Keeps the
 /// last range while a new step loads, so the colorbar does not jump.
 pub fn resolve_range(m: &mut MapPane) {
-    let Some(st) = m.stats else { return };
-    let (mut lo, mut hi) = match m.color.limits {
-        LimitsMode::Manual => m.color.manual,
-        LimitsMode::Robust => m.robust.unwrap_or((st.min as f64, st.max as f64)),
+    if let Some(r) = range_for(&mut m.color, m.stats, m.robust) {
+        m.range = r;
+    }
+}
+
+/// Color range from a limits mode and statistics (`None` without stats).
+/// Keeps `color.manual` in step so switching to manual starts from here.
+pub fn range_for(
+    color: &mut crate::state::ColorSettings,
+    stats: Option<TileStats>,
+    robust: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
+    let st = stats?;
+    let (mut lo, mut hi) = match color.limits {
+        LimitsMode::Manual => color.manual,
+        LimitsMode::Robust => robust.unwrap_or((st.min as f64, st.max as f64)),
         LimitsMode::Auto => (st.min as f64, st.max as f64),
     };
-    if m.color.symmetric && m.color.limits != LimitsMode::Manual {
+    if color.symmetric && color.limits != LimitsMode::Manual {
         let a = lo.abs().max(hi.abs());
         (lo, hi) = (-a, a);
     }
@@ -449,10 +499,140 @@ pub fn resolve_range(m: &mut MapPane) {
         let d = if lo == 0.0 { 1.0 } else { lo.abs() * 0.01 };
         (lo, hi) = (lo - d, hi + d);
     }
-    m.range = (lo, hi);
-    if m.color.limits != LimitsMode::Manual {
-        m.color.manual = (lo, hi);
+    if color.limits != LimitsMode::Manual {
+        color.manual = (lo, hi);
     }
+    Some((lo, hi))
+}
+
+/// Paint id of layer `layer` (0 = base) of pane `pane`: unique per frame.
+pub(crate) fn paint_id(pane: crate::panes::PaneId, layer: usize) -> u64 {
+    (pane << 4) + layer as u64
+}
+
+/// Request, size up and draw the overlays of `m`: tiles at `level` come
+/// from `tiles_at(level)`, `mk` places a tile in the view. Returns one paint
+/// per visible overlay, in drawing order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn overlay_paints(
+    ctx: &mut PaneCtx,
+    m: &mut MapPane,
+    level: u32,
+    overview: u32,
+    overview_tiles: &[(usize, usize)],
+    tiles_at: &dyn Fn(u32) -> Vec<(usize, usize)>,
+    mk: &dyn Fn(&firstlook_core::tiles::Tile, &TileKey) -> TileDraw,
+    geo: Option<firstlook_render::GeoDraw>,
+) -> Vec<HeatmapPaint> {
+    let mut paints = Vec::new();
+    for k in 0..m.overlays.len() {
+        if !m.overlays[k].visible {
+            continue;
+        }
+        let Some(plane) = m.overlay_plane(&m.overlays[k]) else {
+            continue;
+        };
+        for t in overview_tiles {
+            want(ctx, m.dataset, key(&plane, overview, *t), 1);
+        }
+        if level < overview {
+            for t in tiles_at(level) {
+                want(ctx, m.dataset, key(&plane, level, t), 2);
+            }
+        }
+        let mut st = TileStats::default();
+        let mut sample: Vec<f32> = Vec::new();
+        for t in overview_tiles {
+            if let Some(tile) = ctx.store.get(&key(&plane, overview, *t)) {
+                st.merge(&tile.stats);
+                sample.extend_from_slice(&tile.data);
+            }
+        }
+        let o = &mut m.overlays[k];
+        if st.valid > 0 {
+            o.stats = Some(st);
+            o.robust = quantile_range(&sample, 0.02, 0.98, 1 << 16);
+        }
+        if let Some(r) = range_for(&mut o.color, o.stats, o.robust) {
+            o.range = r;
+        }
+        let mut draws = Vec::new();
+        for l in (level..=overview).rev() {
+            let tiles = if l == overview {
+                overview_tiles.to_vec()
+            } else {
+                tiles_at(l)
+            };
+            for t in tiles {
+                let kk = key(&plane, l, t);
+                if let Some(tile) = ctx.store.get(&kk) {
+                    draws.push(mk(&tile, &kk));
+                }
+            }
+        }
+        if draws.is_empty() {
+            continue;
+        }
+        let o = &m.overlays[k];
+        paints.push(HeatmapPaint {
+            paint_id: paint_id(ctx.id, k + 1),
+            tiles: draws,
+            style: HeatmapStyle {
+                norm: firstlook_render::Norm {
+                    kind: o.color.norm,
+                    vmin: o.range.0,
+                    vmax: o.range.1,
+                    linthresh: o.color.linthresh,
+                    levels: o.color.levels,
+                },
+                cmap_row: ctx.colormaps.index_of(&o.color.cmap).unwrap_or(0) as u32,
+                reversed: o.color.reversed,
+                smooth: o.color.smooth,
+                opacity: o.color.opacity,
+                nan_color: [0.0; 4],
+            },
+            geo: geo.clone(),
+        });
+    }
+    paints
+}
+
+/// Overlay values at a source cell, for the hover card.
+pub(crate) fn overlay_readout(
+    ctx: &mut PaneCtx,
+    m: &MapPane,
+    level: u32,
+    overview: u32,
+    ix: usize,
+    iy: usize,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for o in m.overlays.iter().filter(|o| o.visible) {
+        let Some(plane) = m.overlay_plane(o) else {
+            continue;
+        };
+        let mut v = None;
+        for l in level..=overview {
+            let t = (ix / (TILE << l), iy / (TILE << l));
+            if let Some(tile) = ctx.store.get(&key(&plane, l, t)) {
+                v = tile.value_at_source(ix, iy);
+                break;
+            }
+        }
+        let text = match v {
+            Some(v) if v.is_finite() => {
+                let n = firstlook_core::coords::format_data_value(v as f64);
+                match o.var.units() {
+                    Some(u) => format!("{n} {u}"),
+                    None => n,
+                }
+            }
+            Some(_) => "missing".into(),
+            None => "…".into(),
+        };
+        out.push((o.var.display_name().to_string(), text));
+    }
+    out
 }
 
 pub(crate) fn status_badge(ui: &Ui, rect: Rect, m: &MapPane, loading_overview: bool) {
