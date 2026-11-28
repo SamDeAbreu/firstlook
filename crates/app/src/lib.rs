@@ -10,6 +10,7 @@ pub mod panes;
 pub mod remote;
 #[cfg(not(target_arch = "wasm32"))]
 mod remote_app;
+pub mod scene;
 pub mod state;
 pub mod theme;
 pub mod tilestore;
@@ -109,6 +110,12 @@ pub enum Msg {
         key: TileKey,
         result: Result<(Tile, f64), String>,
     },
+    /// Data for a 3-D pane.
+    Scene {
+        pane: PaneId,
+        key: String,
+        result: Result<(scene::SceneData, Vec<f32>), String>,
+    },
     /// A derived variable was defined (or failed to be).
     Defined {
         dataset: DatasetId,
@@ -162,6 +169,10 @@ pub enum Action {
         dir: LinearDir,
     },
     Close(PaneId),
+    /// Show a map pane's variable as a surface, volume or point cloud.
+    ToScene(PaneId, scene::SceneKind),
+    /// Back from a 3-D view to a map.
+    ToMap(PaneId),
     ToggleLink(PaneId),
     RemoveSeries {
         pane: PaneId,
@@ -283,6 +294,7 @@ impl FirstLookApp {
         let mut has_gpu = false;
         if let Some(rs) = cc.wgpu_render_state.as_ref() {
             HeatmapRenderer::install(rs, &colormaps);
+            firstlook_render::SceneRenderer::install(rs, &colormaps);
             has_gpu = true;
             let info = rs.adapter.get_info();
             log::info!(
@@ -610,6 +622,135 @@ impl FirstLookApp {
     }
 
     /// Turn a map pane into a line pane showing the same variable as a profile.
+    /// Replace a map pane with a 3-D view of the same variable and step.
+    pub(crate) fn open_scene(&mut self, pane: PaneId, kind: scene::SceneKind) {
+        let Some(Pane::Map(m)) = self.panes.get(&pane).map(|e| &e.pane) else {
+            return;
+        };
+        let Some(ds) = self.dataset(m.dataset) else {
+            return;
+        };
+        let mut s = scene::ScenePane::new(
+            m.dataset,
+            m.source_uid,
+            &ds.meta,
+            &m.var,
+            kind,
+            m.x_dim,
+            m.y_dim,
+            m.indices.clone(),
+            m.color.clone(),
+        );
+        s.coords = m.coords.clone();
+        if let Some(e) = self.panes.get_mut(&pane) {
+            e.pane = Pane::Scene(Box::new(s));
+        }
+    }
+
+    /// Open `var` as a point cloud in a new pane.
+    pub(crate) fn open_points(&mut self, dataset: DatasetId, var_path: &str) {
+        let Some(ds) = self.dataset(dataset) else {
+            return;
+        };
+        let Some(var) = ds.meta.variable(var_path).cloned() else {
+            return;
+        };
+        let meta = ds.meta.clone();
+        let uid = ds.source.uid();
+        let n = var.ndim();
+        let s = scene::ScenePane::new(
+            dataset,
+            uid,
+            &meta,
+            &var,
+            scene::SceneKind::Points,
+            n.saturating_sub(1),
+            n.saturating_sub(2),
+            vec![0; n],
+            Default::default(),
+        );
+        let id = self.add_pane(Pane::Scene(Box::new(s)));
+        self.split_beside_focused(id, LinearDir::Horizontal);
+        self.focused = Some(id);
+    }
+
+    /// Back from a 3-D view to a map of the same variable.
+    pub(crate) fn scene_to_map(&mut self, pane: PaneId) {
+        let Some(Pane::Scene(s)) = self.panes.get(&pane).map(|e| &e.pane) else {
+            return;
+        };
+        let (d, p) = (s.dataset, s.var.path.clone());
+        self.focused = Some(pane);
+        self.plot_variable(d, &p, Target::Focused);
+    }
+
+    /// Start reads for 3-D panes whose view changed.
+    fn pump_scenes(&mut self) {
+        let mut jobs = Vec::new();
+        for (id, e) in &mut self.panes {
+            let Pane::Scene(s) = &mut e.pane else {
+                continue;
+            };
+            let key = s.wanted_key();
+            if s.data_key.as_ref() == Some(&key) || s.loading.as_ref() == Some(&key) {
+                continue;
+            }
+            s.loading = Some(key.clone());
+            s.error = None;
+            jobs.push((*id, s.dataset, key));
+        }
+        for (id, dataset, key) in jobs {
+            let Some(ds) = self.dataset(dataset) else {
+                continue;
+            };
+            let (src, meta) = (ds.source.clone(), ds.meta.clone());
+            let Some(Pane::Scene(s)) = self.panes.get(&id).map(|e| &e.pane) else {
+                continue;
+            };
+            let req = s.request(meta);
+            self.jobs.spawn(move || {
+                let result = scene::load(src.as_ref(), &req, &CancelToken::new());
+                Some(Msg::Scene {
+                    pane: id,
+                    key,
+                    result,
+                })
+            });
+        }
+    }
+
+    fn on_scene(
+        &mut self,
+        pane: PaneId,
+        key: String,
+        result: Result<(scene::SceneData, Vec<f32>), String>,
+    ) {
+        let Some(Pane::Scene(s)) = self.panes.get_mut(&pane).map(|e| &mut e.pane) else {
+            return;
+        };
+        if s.loading.as_ref() != Some(&key) {
+            return; // superseded
+        }
+        s.loading = None;
+        match result {
+            Ok((data, sample)) => {
+                let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+                for v in sample.iter().filter(|v| v.is_finite()) {
+                    lo = lo.min(*v);
+                    hi = hi.max(*v);
+                }
+                s.stats = (lo <= hi).then_some((lo, hi));
+                s.robust = firstlook_core::stats::quantile_range(&sample, 0.02, 0.98, 1 << 18);
+                s.data = Some(data);
+                s.data_key = Some(key);
+            }
+            Err(e) => {
+                s.error = Some(e);
+                s.data_key = Some(key);
+            }
+        }
+    }
+
     pub(crate) fn close_map_into_line(&mut self, pane: PaneId, dataset: DatasetId, var_path: &str) {
         let Some(ds) = self.dataset(dataset) else {
             return;
@@ -928,6 +1069,7 @@ impl FirstLookApp {
                     }
                 }
                 Msg::Defined { dataset, result } => self.on_defined(dataset, result),
+                Msg::Scene { pane, key, result } => self.on_scene(pane, key, result),
                 Msg::Removed {
                     dataset,
                     path,
@@ -1025,6 +1167,8 @@ impl FirstLookApp {
                     self.focused = Some(id);
                 }
                 Action::Close(p) => self.close_pane(p),
+                Action::ToScene(p, kind) => self.open_scene(p, kind),
+                Action::ToMap(p) => self.scene_to_map(p),
                 Action::ToggleLink(p) => {
                     if let Some(e) = self.panes.get_mut(&p) {
                         e.linked = !e.linked;
@@ -1194,6 +1338,7 @@ impl FirstLookApp {
         match self.panes.get(&pane).map(|e| &e.pane)? {
             Pane::Map(m) => Some((m.coords.clone(), m.free_dims())),
             Pane::Line(l) => l.primary().map(|s| (s.coords.clone(), s.free_dims())),
+            Pane::Scene(s) => Some((s.coords.clone(), s.free_dims())),
             Pane::Empty => None,
         }
     }
@@ -1211,6 +1356,9 @@ impl FirstLookApp {
                         s.fixed[dim] = index.min(s.var.dims[dim].len.saturating_sub(1));
                     }
                 }
+            }
+            Some(Pane::Scene(s)) if dim < s.indices.len() => {
+                s.indices[dim] = index.min(s.var.dims[dim].len.saturating_sub(1));
             }
             _ => {}
         }
@@ -1251,6 +1399,7 @@ impl FirstLookApp {
             Some(Pane::Line(l)) => l
                 .primary()
                 .and_then(|s| s.fixed.get(dim).map(|&i| (i, s.var.dims[dim].len))),
+            Some(Pane::Scene(s)) => s.indices.get(dim).map(|&i| (i, s.var.dims[dim].len)),
             _ => None,
         };
         if let Some((i, n)) = cur {
@@ -1319,6 +1468,7 @@ impl FirstLookApp {
         };
         let dim = match self.panes.get(&pane).map(|e| &e.pane) {
             Some(Pane::Map(m)) => m.animation_dim(),
+            Some(Pane::Scene(s)) => panes::animation_dim(&s.cf, &s.free_dims()),
             Some(Pane::Line(l)) => l.primary().and_then(|s| {
                 let free = s.free_dims();
                 panes::animation_dim(&s.cf, &free)
@@ -1358,6 +1508,7 @@ impl FirstLookApp {
                     return;
                 }
             },
+            Pane::Scene(s) => (s.indices[pb.dim], s.var.dims[pb.dim].len),
             Pane::Empty => {
                 self.playback = None;
                 return;
@@ -1390,6 +1541,8 @@ impl FirstLookApp {
             .filter(|(id, e)| **id == pb.pane || (linked && e.linked))
             .all(|(_, e)| match &e.pane {
                 Pane::Map(m) => m.ready_ahead >= 1,
+                // 3-D panes read each step whole: wait until it is in.
+                Pane::Scene(s) => s.loading.is_none(),
                 _ => true,
             });
         if ready {
@@ -1578,6 +1731,7 @@ impl eframe::App for FirstLookApp {
         self.apply_actions();
         self.request_series();
         self.pump_tiles();
+        self.pump_scenes();
         self.store.end_frame();
         #[cfg(not(target_arch = "wasm32"))]
         self.remote_tick();

@@ -1,0 +1,158 @@
+//! A 3-D pane: orbit camera, the offscreen scene and a colorbar.
+
+use super::colorbar::paint_gradient;
+use super::layout::PaneCtx;
+use super::map_view::{paint_id, range_for};
+use crate::Action;
+use crate::scene::{SceneData, SceneKind, ScenePane};
+use egui::{Align2, Color32, FontId, Rect, RichText, Sense, Ui, pos2, vec2};
+use firstlook_core::coords::format_data_value;
+use firstlook_render::{HeatmapStyle, Norm, SceneContent, ScenePaint};
+
+pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
+    let rect = ui.available_rect_before_wrap();
+    let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+    if resp.clicked() || resp.drag_started() {
+        ctx.actions.push(Action::Focus(ctx.id));
+    }
+    if resp.dragged() {
+        let d = resp.drag_delta();
+        s.camera.orbit(d.x, d.y);
+    }
+    if resp.double_clicked() {
+        s.camera = Default::default();
+    }
+    if resp.hovered() {
+        let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+        let f = (-scroll * 0.0018).exp() / zoom;
+        if (f - 1.0).abs() > 1e-6 {
+            s.camera.zoom(f);
+        }
+    }
+    let dark = ui.visuals().dark_mode;
+    let painter = ui.painter_at(rect);
+    let ppp = ui.ctx().pixels_per_point();
+
+    if let Some(r) = range_for(
+        &mut s.color,
+        s.stats.map(|(lo, hi)| firstlook_core::tiles::TileStats {
+            min: lo,
+            max: hi,
+            ..Default::default()
+        }),
+        s.robust,
+    ) {
+        s.range = r;
+    }
+    if let Some(data) = &s.data {
+        let content = match data {
+            SceneData::Surface(g) => SceneContent::Surface { grid: g.clone() },
+            SceneData::Volume(v) => SceneContent::Volume {
+                vol: v.clone(),
+                mode: s.mode,
+                steps: s.steps,
+                density: s.density,
+                opacity: s.curve.lut(),
+            },
+            SceneData::Points { points, version } => SceneContent::Points {
+                points: points.clone(),
+                version: *version,
+                size_px: s.point_size * ppp,
+            },
+        };
+        let line = if dark {
+            [0.75, 0.75, 0.78, 0.55]
+        } else {
+            [0.2, 0.2, 0.22, 0.55]
+        };
+        painter.add(egui_wgpu::Callback::new_paint_callback(
+            rect,
+            ScenePaint {
+                paint_id: paint_id(ctx.id, 15),
+                size_px: [
+                    (rect.width() * ppp).round() as u32,
+                    (rect.height() * ppp).round() as u32,
+                ],
+                camera: s.camera,
+                half: s.half(),
+                style: HeatmapStyle {
+                    norm: Norm {
+                        kind: s.color.norm,
+                        vmin: s.range.0,
+                        vmax: s.range.1,
+                        linthresh: s.color.linthresh,
+                        levels: s.color.levels,
+                    },
+                    cmap_row: ctx.colormaps.index_of(&s.color.cmap).unwrap_or(0) as u32,
+                    reversed: s.color.reversed,
+                    smooth: false,
+                    opacity: s.color.opacity,
+                    nan_color: [0.0; 4],
+                },
+                content,
+                box_color: if s.show_box { line } else { [0.0; 4] },
+            },
+        ));
+        // Compact colorbar.
+        if let Some(i) = ctx.colormaps.index_of(&s.color.cmap) {
+            let bar = Rect::from_min_size(
+                pos2(rect.center().x - 140.0, rect.bottom() - 34.0),
+                vec2(280.0, 12.0),
+            );
+            let card = bar.expand2(vec2(60.0, 10.0));
+            painter.rect_filled(card, 6.0, crate::theme::card_fill(dark));
+            paint_gradient(&painter, bar, ctx.colormaps.get(i), s.color.reversed);
+            let text = ui.visuals().text_color();
+            painter.text(
+                pos2(bar.left() - 6.0, bar.center().y),
+                Align2::RIGHT_CENTER,
+                format_data_value(s.range.0),
+                FontId::proportional(11.0),
+                text,
+            );
+            painter.text(
+                pos2(bar.right() + 6.0, bar.center().y),
+                Align2::LEFT_CENTER,
+                format_data_value(s.range.1),
+                FontId::proportional(11.0),
+                text,
+            );
+            let label = match s.var.units() {
+                Some(u) => format!("{} ({u})", s.var.name),
+                None => s.var.name.clone(),
+            };
+            painter.text(
+                pos2(bar.center().x, bar.top() - 3.0),
+                Align2::CENTER_BOTTOM,
+                label,
+                FontId::proportional(11.0),
+                ui.visuals().weak_text_color(),
+            );
+        }
+    }
+    let msg = if let Some(e) = &s.error {
+        Some((e.clone(), Color32::from_rgb(0xE0, 0x6C, 0x6C)))
+    } else if s.loading.is_some() {
+        ui.ctx().request_repaint();
+        Some((
+            format!("Reading the {}…", s.kind.label().to_lowercase()),
+            ui.visuals().text_color(),
+        ))
+    } else if s.kind == SceneKind::Points && s.points.is_none() {
+        Some(("No longitude/latitude (or x/y) variables with the same dimensions to place the points.".into(), ui.visuals().weak_text_color()))
+    } else {
+        None
+    };
+    if let Some((m, c)) = msg {
+        painter.text(
+            rect.left_top() + vec2(12.0, 12.0),
+            Align2::LEFT_TOP,
+            m,
+            FontId::proportional(13.0),
+            c,
+        );
+    }
+    resp.on_hover_text(
+        RichText::new("Drag to orbit, scroll to zoom, double-click to reset").small(),
+    );
+}

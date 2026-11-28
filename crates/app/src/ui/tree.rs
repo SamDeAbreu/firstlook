@@ -16,6 +16,7 @@ enum Action {
     Derive(DatasetId, String),
     RemoveDerived(DatasetId, String),
     Overlay(DatasetId, String),
+    Points(DatasetId, String),
 }
 
 pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
@@ -118,6 +119,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
         Some(Action::Select(d, v)) => app.selected = Some((d, v)),
         Some(Action::Derive(d, v)) => app.open_derive(d, &v),
         Some(Action::Overlay(d, v)) => app.overlay_on_focused(d, &v),
+        Some(Action::Points(d, v)) => app.open_points(d, &v),
         Some(Action::RemoveDerived(d, v)) => app.remove_derived(d, &v),
         Some(Action::Close(d)) => app.close_dataset(d),
         None => {}
@@ -167,7 +169,7 @@ fn dataset_node(
             } else {
                 let mut n = 0;
                 for v in meta.all_variables().filter(|v| matches(v, query)) {
-                    variable_row(ui, id, v, true, plotted, selected, action);
+                    variable_row(ui, id, meta, v, true, plotted, selected, action);
                     n += 1;
                 }
                 if n == 0 {
@@ -198,7 +200,7 @@ fn group_node(
     let (coords, data): (Vec<&Variable>, Vec<&Variable>) =
         g.variables.iter().partition(|v| is_coordinate(meta, v));
     for v in &data {
-        variable_row(ui, id, v, false, plotted, selected, action);
+        variable_row(ui, id, meta, v, false, plotted, selected, action);
     }
     if !coords.is_empty() {
         let cid = ui.make_persistent_id(("coords", id, &g.path));
@@ -212,7 +214,7 @@ fn group_node(
         })
         .body(|ui| {
             for v in &coords {
-                variable_row(ui, id, v, false, plotted, selected, action);
+                variable_row(ui, id, meta, v, false, plotted, selected, action);
             }
         });
     }
@@ -236,9 +238,11 @@ fn matches(v: &Variable, q: &str) -> bool {
             .any(|a| hit(&a.name) || a.value.as_str().is_some_and(hit))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn variable_row(
     ui: &mut Ui,
     id: DatasetId,
+    meta: &DatasetMeta,
     v: &Variable,
     show_path: bool,
     plotted: Option<&(DatasetId, String)>,
@@ -344,6 +348,14 @@ fn variable_row(
             .clicked()
         {
             *action = Some(Action::Overlay(id, path.clone()));
+        }
+        if crate::scene::has_points(meta, v)
+            && ui
+                .button("Open as a point cloud")
+                .on_hover_text("Place the values in 3-D by their longitude/latitude (and depth) variables")
+                .clicked()
+        {
+            *action = Some(Action::Points(id, path.clone()));
         }
         ui.separator();
         if ui

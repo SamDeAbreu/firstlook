@@ -4,12 +4,13 @@ use super::colorbar::{colormap_picker, paint_gradient};
 use super::widgets::{kv, section};
 use crate::icons::{self, Icon};
 use crate::panes::{LinePane, MapPane, Pane, PaneId, SeriesState};
+use crate::scene::{OpacityCurve, SceneData, SceneKind, ScenePane};
 use crate::state::{ColorSettings, LimitsMode};
 use crate::{Action, FirstLookApp};
 use egui::{RichText, Ui};
 use firstlook_core::cf::AxisKind;
 use firstlook_core::coords::{Coord, format_data_value};
-use firstlook_render::{ColormapRegistry, NormKind, ProjParams, Projection};
+use firstlook_render::{ColormapRegistry, NormKind, ProjParams, Projection, VolumeMode};
 
 pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
     let Some(id) = app.focused else { return };
@@ -24,6 +25,13 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
             .unwrap_or_default(),
         _ => vec![],
     };
+    // Whether the variable can be shown as a point cloud, and the file's
+    // metadata for scene panes.
+    let meta = match app.panes.get(&id).map(|e| &e.pane) {
+        Some(Pane::Map(m)) => app.dataset(m.dataset).map(|d| d.meta.clone()),
+        Some(Pane::Scene(s)) => app.dataset(s.dataset).map(|d| d.meta.clone()),
+        _ => None,
+    };
     let Some(entry) = app.panes.get_mut(&id) else {
         return;
     };
@@ -32,7 +40,8 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
             ui.label(RichText::new(m.var.display_name()).strong().size(14.5));
             ui.label(RichText::new(&m.var.path).weak().small());
             ui.add_space(4.0);
-            to_line = plot_type_map(ui, m);
+            let points_ok = meta.as_ref().is_some_and(|meta| crate::scene::has_points(meta, &m.var));
+            to_line = plot_type_map(ui, m, points_ok, id, &mut actions);
             axes(m, ui);
             map_projection(m, ui);
             dims(ui, id, &m.cf.dims.iter().map(|d| d.dim.clone()).collect::<Vec<_>>(), &m.coords, &m.free_dims(), &m.indices, &mut actions);
@@ -42,6 +51,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
             map_info(m, ui);
         }
         Pane::Line(l) => line_controls(ui, id, l, &mut actions),
+        Pane::Scene(s) => scene_controls(ui, id, s, &registry, meta.as_deref(), &mut actions),
         Pane::Empty => {
             ui.label(RichText::new("Empty pane").strong());
             ui.label(RichText::new("Click a variable in the Data panel to show it here. Right-click a variable to open it in a new pane.").weak());
@@ -59,7 +69,13 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
     }
 }
 
-fn plot_type_map(ui: &mut Ui, m: &mut MapPane) -> bool {
+fn plot_type_map(
+    ui: &mut Ui,
+    m: &mut MapPane,
+    points_ok: bool,
+    id: PaneId,
+    actions: &mut Vec<Action>,
+) -> bool {
     let mut to_line = false;
     let globe = m
         .projection
@@ -111,18 +127,342 @@ fn plot_type_map(ui: &mut Ui, m: &mut MapPane) -> bool {
                     "Globes need a longitude/latitude grid on the x and y axes",
                 );
                 ui.end_row();
-                for (icon, label, when) in [
-                    (Icon::Volume, "Volume", "milestone 6"),
-                    (Icon::Surface, "Surface", "milestone 6"),
-                    (Icon::Points, "Points", "milestone 6"),
-                ] {
-                    ui.add_enabled_ui(false, |ui| icons::button(ui, icon, Some(label), false, ""))
-                        .response
-                        .on_disabled_hover_text(format!("{label} plots arrive in {when}"));
+                let vol_ok = volume_ok(&m.var, m.x_dim, m.y_dim);
+                if let Some(k) = scene_buttons(ui, None, vol_ok, points_ok) {
+                    actions.push(Action::ToScene(id, k));
                 }
             });
     });
     to_line
+}
+
+/// A third dimension longer than one is needed for a volume.
+fn volume_ok(v: &firstlook_core::Variable, x: usize, y: usize) -> bool {
+    (0..v.ndim()).any(|d| d != x && d != y && v.dims[d].len > 1)
+}
+
+/// Volume / Surface / Points buttons; returns the one clicked.
+fn scene_buttons(
+    ui: &mut Ui,
+    current: Option<SceneKind>,
+    vol_ok: bool,
+    points_ok: bool,
+) -> Option<SceneKind> {
+    let mut pick = None;
+    for (icon, kind, ok, tip, why) in [
+        (
+            Icon::Volume,
+            SceneKind::Volume,
+            vol_ok,
+            "The 3-D field as a volume: direct rendering or intensity projections",
+            "Volumes need a third dimension (e.g. depth or level)",
+        ),
+        (
+            Icon::Surface,
+            SceneKind::Surface,
+            true,
+            "The slice as a lit 3-D surface, height and color from the value",
+            "",
+        ),
+        (
+            Icon::Points,
+            SceneKind::Points,
+            points_ok,
+            "A point cloud placed by longitude/latitude (and depth) variables of the same shape",
+            "Points need longitude/latitude (or x/y) variables with the same dimensions",
+        ),
+    ] {
+        let r = ui
+            .add_enabled_ui(ok, |ui| {
+                icons::button(ui, icon, Some(kind.label()), current == Some(kind), tip)
+            })
+            .inner;
+        if r.clicked() && current != Some(kind) {
+            pick = Some(kind);
+        }
+        r.on_disabled_hover_text(why);
+    }
+    pick
+}
+
+/// Controls of a 3-D pane.
+fn scene_controls(
+    ui: &mut Ui,
+    id: PaneId,
+    s: &mut ScenePane,
+    registry: &ColormapRegistry,
+    meta: Option<&firstlook_core::DatasetMeta>,
+    actions: &mut Vec<Action>,
+) {
+    ui.label(RichText::new(s.var.display_name()).strong().size(14.5));
+    ui.label(RichText::new(&s.var.path).weak().small());
+    ui.add_space(4.0);
+    section(ui, "Plot type", true, |ui| {
+        egui::Grid::new("scene_types")
+            .num_columns(3)
+            .spacing([4.0, 4.0])
+            .show(ui, |ui| {
+                if icons::button(
+                    ui,
+                    Icon::Heatmap,
+                    Some("Heatmap"),
+                    false,
+                    "Back to a map of this variable",
+                )
+                .clicked()
+                {
+                    actions.push(Action::ToMap(id));
+                }
+                ui.end_row();
+                let points_ok = meta.is_some_and(|m| crate::scene::has_points(m, &s.var));
+                if let Some(k) = scene_buttons(
+                    ui,
+                    Some(s.kind),
+                    volume_ok(&s.var, s.x_dim, s.y_dim),
+                    points_ok,
+                ) && let Some(meta) = meta
+                {
+                    {
+                        let mut n = ScenePane::new(
+                            s.dataset,
+                            s.source_uid,
+                            meta,
+                            &s.var,
+                            k,
+                            s.x_dim,
+                            s.y_dim,
+                            s.indices.clone(),
+                            s.color.clone(),
+                        );
+                        n.coords = s.coords.clone();
+                        n.camera = s.camera;
+                        *s = n;
+                    }
+                }
+            });
+    });
+    if s.kind == SceneKind::Volume {
+        section(ui, "Axes", true, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Vertical");
+                let cur = s.z_dim;
+                egui::ComboBox::from_id_salt("scene_z")
+                    .selected_text(
+                        cur.map(|d| dim_label(&s.coords[d]))
+                            .unwrap_or_else(|| "—".into()),
+                    )
+                    .show_ui(ui, |ui| {
+                        for d in 0..s.var.ndim() {
+                            if d != s.x_dim && d != s.y_dim && s.var.dims[d].len > 1 {
+                                ui.selectable_value(&mut s.z_dim, Some(d), dim_label(&s.coords[d]));
+                            }
+                        }
+                    });
+            });
+        });
+    }
+    let names: Vec<String> = s.cf.dims.iter().map(|d| d.dim.clone()).collect();
+    dims(
+        ui,
+        id,
+        &names,
+        &s.coords,
+        &s.free_dims(),
+        &s.indices,
+        actions,
+    );
+    color(ui, registry, &mut s.color, s.range);
+    match s.kind {
+        SceneKind::Volume => section(ui, "Volume", true, |ui| {
+            egui::ComboBox::from_id_salt("vol_mode")
+                .width(200.0)
+                .selected_text(s.mode.label())
+                .show_ui(ui, |ui| {
+                    for m in VolumeMode::ALL {
+                        ui.selectable_value(&mut s.mode, m, m.label());
+                    }
+                });
+            if s.mode == VolumeMode::Dvr {
+                ui.horizontal(|ui| {
+                    ui.label("Density");
+                    ui.add(egui::Slider::new(&mut s.density, 0.05..=20.0).logarithmic(true));
+                });
+                ui.label(RichText::new("Opacity by value (drag the points)").small());
+                opacity_editor(ui, registry, s);
+                ui.horizontal_wrapped(|ui| {
+                    for (name, c) in OpacityCurve::presets() {
+                        if ui.selectable_label(s.curve == c, name).clicked() {
+                            s.curve = c;
+                        }
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.label("Samples per ray");
+                ui.add(egui::Slider::new(&mut s.steps, 32..=1024).logarithmic(true));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Vertical scale");
+                ui.add(egui::Slider::new(&mut s.exaggeration, 0.1..=8.0).logarithmic(true));
+            });
+            info_line(ui, s);
+        }),
+        SceneKind::Surface => section(ui, "Surface", true, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Height scale");
+                ui.add(egui::Slider::new(&mut s.exaggeration, 0.1..=8.0).logarithmic(true));
+            });
+            info_line(ui, s);
+        }),
+        SceneKind::Points => section(ui, "Points", true, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Size");
+                ui.add(egui::Slider::new(&mut s.point_size, 1.0..=20.0).suffix(" px"));
+            });
+            if let (Some(meta), Some(spec)) = (meta, s.points.as_mut()) {
+                let peers: Vec<String> = meta
+                    .all_variables()
+                    .filter(|v| {
+                        v.dtype.is_numeric()
+                            && v.dims
+                                .iter()
+                                .map(|d| &d.name)
+                                .eq(s.var.dims.iter().map(|d| &d.name))
+                    })
+                    .map(|v| v.path.clone())
+                    .collect();
+                egui::Grid::new("points_vars")
+                    .num_columns(2)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        for (label, slot) in [("East (x)", &mut spec.x), ("North (y)", &mut spec.y)]
+                        {
+                            ui.label(label);
+                            egui::ComboBox::from_id_salt(label)
+                                .selected_text(slot.trim_start_matches('/'))
+                                .show_ui(ui, |ui| {
+                                    for p in &peers {
+                                        ui.selectable_value(
+                                            slot,
+                                            p.clone(),
+                                            p.trim_start_matches('/'),
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+                        }
+                        ui.label("Up (z)");
+                        egui::ComboBox::from_id_salt("pz")
+                            .selected_text(
+                                spec.z
+                                    .as_deref()
+                                    .map(|z| z.trim_start_matches('/'))
+                                    .unwrap_or("—"),
+                            )
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut spec.z, None, "—");
+                                for p in &peers {
+                                    ui.selectable_value(
+                                        &mut spec.z,
+                                        Some(p.clone()),
+                                        p.trim_start_matches('/'),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                    });
+            }
+            info_line(ui, s);
+        }),
+    }
+    section(ui, "View", true, |ui| {
+        ui.checkbox(&mut s.show_box, "Bounding box");
+        if ui.button("Reset camera").clicked() {
+            s.camera = Default::default();
+        }
+        ui.label(
+            RichText::new("Drag to orbit, scroll to zoom, double-click to reset.")
+                .weak()
+                .small(),
+        );
+    });
+}
+
+fn info_line(ui: &mut Ui, s: &ScenePane) {
+    let text = match &s.data {
+        Some(SceneData::Surface(g)) => format!("{} × {} grid", g.width, g.height),
+        Some(SceneData::Volume(v)) => format!("{} × {} × {} voxels", v.nx, v.ny, v.nz),
+        Some(SceneData::Points { points, .. }) => format!("{} points", points.len()),
+        None => String::new(),
+    };
+    if !text.is_empty() {
+        ui.label(
+            RichText::new(format!("{text} (downsampled to fit the GPU when larger)"))
+                .weak()
+                .small(),
+        );
+    }
+}
+
+/// Drag the control points of the opacity curve over the colormap.
+fn opacity_editor(ui: &mut Ui, registry: &ColormapRegistry, s: &mut ScenePane) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().min(260.0), 70.0),
+        egui::Sense::hover(),
+    );
+    let p = ui.painter_at(rect.expand(6.0));
+    if let Some(i) = registry.index_of(&s.color.cmap) {
+        let mut faint = registry.get(i).clone();
+        for c in &mut faint.lut {
+            for k in c.iter_mut() {
+                *k = (*k as f32 * 0.55) as u8;
+            }
+        }
+        paint_gradient(&p, rect, &faint, s.color.reversed);
+    }
+    let to_screen = |q: [f32; 2]| {
+        egui::pos2(
+            rect.left() + q[0] * rect.width(),
+            rect.bottom() - q[1] * rect.height(),
+        )
+    };
+    let pts: Vec<egui::Pos2> = s.curve.0.iter().map(|q| to_screen(*q)).collect();
+    p.add(egui::Shape::line(
+        pts.clone(),
+        egui::Stroke::new(2.0, egui::Color32::WHITE),
+    ));
+    let n = s.curve.0.len();
+    for (k, c) in pts.iter().enumerate() {
+        let id = ui.scope_id().with(("opacity_pt", k));
+        let r = ui.interact(
+            egui::Rect::from_center_size(*c, egui::vec2(14.0, 14.0)),
+            id,
+            egui::Sense::drag(),
+        );
+        if r.dragged()
+            && let Some(pos) = r.interact_pointer_pos()
+        {
+            let x = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            let y = ((rect.bottom() - pos.y) / rect.height()).clamp(0.0, 1.0);
+            let lo = if k == 0 { 0.0 } else { s.curve.0[k - 1][0] };
+            let hi = if k + 1 == n { 1.0 } else { s.curve.0[k + 1][0] };
+            // Ends stay at 0 and 1; inner points stay between neighbours.
+            let x = if k == 0 {
+                0.0
+            } else if k + 1 == n {
+                1.0
+            } else {
+                x.clamp(lo, hi)
+            };
+            s.curve.0[k] = [x, y];
+        }
+        p.circle(
+            *c,
+            if r.hovered() || r.dragged() { 5.5 } else { 4.0 },
+            egui::Color32::WHITE,
+            egui::Stroke::new(1.0, egui::Color32::BLACK),
+        );
+    }
 }
 
 /// Layers drawn over the map, each with its own colormap, opacity and

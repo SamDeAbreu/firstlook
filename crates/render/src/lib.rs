@@ -6,8 +6,10 @@ pub mod colormap;
 pub mod heatmap;
 pub mod norm;
 pub mod projection;
+pub mod scene;
 
 pub use colormap::{Colormap, ColormapKind, ColormapRegistry};
 pub use heatmap::{GeoDraw, Grid2D, HeatmapPaint, HeatmapRenderer, HeatmapStyle, TileDraw};
 pub use norm::{Norm, NormKind};
 pub use projection::{CoordLut, ProjParams, Projection};
+pub use scene::{OrbitCamera, SceneContent, ScenePaint, SceneRenderer, Volume3D, VolumeMode};

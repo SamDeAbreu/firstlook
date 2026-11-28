@@ -22,6 +22,8 @@ pub struct PaneEntry {
 pub enum Pane {
     Map(Box<MapPane>),
     Line(Box<LinePane>),
+    /// Surface, volume or point cloud.
+    Scene(Box<crate::scene::ScenePane>),
     Empty,
 }
 
@@ -30,6 +32,7 @@ impl Pane {
         match self {
             Pane::Map(m) => m.var.name.clone(),
             Pane::Line(l) => l.title(),
+            Pane::Scene(s) => s.title(),
             Pane::Empty => "Empty".into(),
         }
     }

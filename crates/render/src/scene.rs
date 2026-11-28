@@ -1,0 +1,1013 @@
+//! 3-D scenes: height surfaces, ray-marched volumes and point clouds.
+//!
+//! Each scene pane is drawn into its own offscreen color + depth target in
+//! `prepare` (so 3-D content gets a depth buffer without one in egui's
+//! pass), then blitted into the pane in `paint`.
+
+use crate::colormap::ColormapRegistry;
+use crate::heatmap::{Grid2D, HeatmapStyle};
+use crate::norm::NormKind;
+use bytemuck::{Pod, Zeroable};
+use egui_wgpu::wgpu;
+use glam::{Mat4, Vec3};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// An orbiting camera looking at the origin.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrbitCamera {
+    /// Radians around the vertical axis.
+    pub yaw: f32,
+    /// Radians above the horizontal plane.
+    pub pitch: f32,
+    pub distance: f32,
+    pub fov_deg: f32,
+}
+
+impl Default for OrbitCamera {
+    fn default() -> Self {
+        OrbitCamera {
+            yaw: -0.6,
+            pitch: 0.55,
+            distance: 3.3,
+            fov_deg: 30.0,
+        }
+    }
+}
+
+impl OrbitCamera {
+    pub fn eye(&self) -> Vec3 {
+        let (cp, sp) = (self.pitch.cos(), self.pitch.sin());
+        Vec3::new(self.yaw.sin() * cp, sp, self.yaw.cos() * cp) * self.distance
+    }
+
+    /// (view-projection, its inverse) for a viewport of `aspect` = w / h.
+    pub fn matrices(&self, aspect: f32) -> (Mat4, Mat4) {
+        let view = Mat4::look_at_rh(self.eye(), Vec3::ZERO, Vec3::Y);
+        let proj = Mat4::perspective_rh(self.fov_deg.to_radians(), aspect.max(1e-3), 0.01, 100.0);
+        let vp = proj * view;
+        (vp, vp.inverse())
+    }
+
+    /// Turn by a drag of (dx, dy) points.
+    pub fn orbit(&mut self, dx: f32, dy: f32) {
+        self.yaw -= dx * 0.008;
+        self.pitch = (self.pitch + dy * 0.008).clamp(-1.55, 1.55);
+    }
+
+    pub fn zoom(&mut self, factor: f32) {
+        self.distance = (self.distance * factor).clamp(0.4, 20.0);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum VolumeMode {
+    /// Direct volume rendering: colors composited with an opacity curve.
+    Dvr,
+    /// Maximum intensity projection.
+    Mip,
+    /// Minimum intensity projection.
+    MinIp,
+    /// Mean along each ray.
+    Average,
+}
+
+impl VolumeMode {
+    pub const ALL: [VolumeMode; 4] = [
+        VolumeMode::Dvr,
+        VolumeMode::Mip,
+        VolumeMode::MinIp,
+        VolumeMode::Average,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VolumeMode::Dvr => "Volume rendering",
+            VolumeMode::Mip => "Maximum intensity",
+            VolumeMode::MinIp => "Minimum intensity",
+            VolumeMode::Average => "Average intensity",
+        }
+    }
+
+    fn id(self) -> u32 {
+        match self {
+            VolumeMode::Dvr => 0,
+            VolumeMode::Mip => 1,
+            VolumeMode::MinIp => 2,
+            VolumeMode::Average => 3,
+        }
+    }
+}
+
+/// A 3-D field: `data[(z * ny + y) * nx + x]`, z pointing up and y north.
+#[derive(Debug, Clone)]
+pub struct Volume3D {
+    pub nx: u32,
+    pub ny: u32,
+    pub nz: u32,
+    pub data: Arc<[f32]>,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum SceneContent {
+    /// Height and color from a 2-D field (`grid.data[y * w + x]`, y north).
+    Surface { grid: Grid2D },
+    Volume {
+        vol: Volume3D,
+        mode: VolumeMode,
+        steps: u32,
+        density: f32,
+        /// 256 opacities over the normalized value range.
+        opacity: Arc<[f32]>,
+    },
+    /// Points as (x, y, z, value) in world units (inside the box).
+    Points {
+        points: Arc<[[f32; 4]]>,
+        version: u64,
+        size_px: f32,
+    },
+}
+
+/// One scene paint (one pane).
+pub struct ScenePaint {
+    /// Unique per paint in a frame.
+    pub paint_id: u64,
+    /// Target size in physical pixels.
+    pub size_px: [u32; 2],
+    pub camera: OrbitCamera,
+    /// Half extents of the data box in world units.
+    pub half: [f32; 3],
+    pub style: HeatmapStyle,
+    pub content: SceneContent,
+    /// Bounding-box line color (sRGB, premultiplied by the renderer).
+    pub box_color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct Uniforms {
+    view_proj: [[f32; 4]; 4],
+    inv_view_proj: [[f32; 4]; 4],
+    eye: [f32; 4],
+    half: [f32; 4],
+    grid: [f32; 4],
+    frange: [f32; 2],
+    cmap_row: f32,
+    cmap_rows: f32,
+    linthresh: f32,
+    scale: u32,
+    levels: u32,
+    flags: u32,
+    mode: u32,
+    steps: u32,
+    density: f32,
+    opacity: f32,
+    point_px: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    _pad: f32,
+    line_color: [f32; 4],
+    opacity_lut: [[f32; 4]; 64],
+}
+
+const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+struct Target {
+    size: [u32; 2],
+    color: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    depth_view: wgpu::TextureView,
+    uniforms: wgpu::Buffer,
+    shared_bind: wgpu::BindGroup,
+    blit_bind: wgpu::BindGroup,
+    last_used: u64,
+}
+
+enum DataRes {
+    Texture {
+        texture: wgpu::Texture,
+        bind: wgpu::BindGroup,
+        last_used: u64,
+    },
+    Points {
+        buffer: wgpu::Buffer,
+        count: u32,
+        last_used: u64,
+    },
+}
+
+impl DataRes {
+    fn touch(&mut self, frame: u64) {
+        match self {
+            DataRes::Texture { last_used, .. } | DataRes::Points { last_used, .. } => {
+                *last_used = frame
+            }
+        }
+    }
+    fn last_used(&self) -> u64 {
+        match self {
+            DataRes::Texture { last_used, .. } | DataRes::Points { last_used, .. } => *last_used,
+        }
+    }
+}
+
+/// Pipelines and per-pane resources. Lives in egui-wgpu's callback resources.
+pub struct SceneRenderer {
+    surface: wgpu::RenderPipeline,
+    volume: wgpu::RenderPipeline,
+    points: wgpu::RenderPipeline,
+    bbox: wgpu::RenderPipeline,
+    blit: wgpu::RenderPipeline,
+    shared_layout: wgpu::BindGroupLayout,
+    tex2d_layout: wgpu::BindGroupLayout,
+    tex3d_layout: wgpu::BindGroupLayout,
+    blit_layout: wgpu::BindGroupLayout,
+    cmap_view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    blit_flag: wgpu::Buffer,
+    cmap_rows: u32,
+    targets: HashMap<u64, Target>,
+    data: HashMap<u64, DataRes>,
+    frame: u64,
+    new_frame: bool,
+}
+
+impl SceneRenderer {
+    pub fn install(rs: &egui_wgpu::RenderState, colormaps: &ColormapRegistry) {
+        let r = Self::new(&rs.device, &rs.queue, rs.target_format, colormaps);
+        rs.renderer.write().callback_resources.insert(r);
+    }
+
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: wgpu::TextureFormat,
+        colormaps: &ColormapRegistry,
+    ) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scene.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/scene.wgsl").into()),
+        });
+        let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("blit.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/blit.wgsl").into()),
+        });
+        let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
+        let tex = |binding, filterable, dim| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: vf,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable },
+                view_dimension: dim,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let shared_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scene shared"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: vf,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<Uniforms>() as u64
+                        ),
+                    },
+                    count: None,
+                },
+                tex(1, true, wgpu::TextureViewDimension::D2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: vf,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let tex2d_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scene height"),
+            entries: &[tex(0, false, wgpu::TextureViewDimension::D2)],
+        });
+        let tex3d_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scene volume"),
+            entries: &[tex(0, true, wgpu::TextureViewDimension::D3)],
+        });
+        let blit_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scene blit"),
+            entries: &[
+                tex(0, true, wgpu::TextureViewDimension::D2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: vf,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: vf,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(16),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let layout = |label, groups: &[Option<&wgpu::BindGroupLayout>]| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: groups,
+                immediate_size: 0,
+            })
+        };
+        let surface_layout = layout(
+            "scene surface",
+            &[Some(&shared_layout), Some(&tex2d_layout)],
+        );
+        let volume_layout = layout("scene volume", &[Some(&shared_layout), Some(&tex3d_layout)]);
+        let simple_layout = layout("scene simple", &[Some(&shared_layout)]);
+        let blit_pl = layout("scene blit", &[Some(&blit_layout)]);
+
+        let blend = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+        let depth = |write: bool, compare| {
+            Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(write),
+                depth_compare: Some(compare),
+                stencil: Default::default(),
+                bias: Default::default(),
+            })
+        };
+        let pipeline = |label: &str,
+                        pl: &wgpu::PipelineLayout,
+                        module: &wgpu::ShaderModule,
+                        vs: &str,
+                        fs: &str,
+                        buffers: &[Option<wgpu::VertexBufferLayout>],
+                        topology,
+                        format,
+                        depth_state: Option<wgpu::DepthStencilState>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(pl),
+                vertex: wgpu::VertexState {
+                    module,
+                    entry_point: Some(vs),
+                    compilation_options: Default::default(),
+                    buffers,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology,
+                    ..Default::default()
+                },
+                depth_stencil: depth_state,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let tl = wgpu::PrimitiveTopology::TriangleList;
+        let surface = pipeline(
+            "scene surface",
+            &surface_layout,
+            &shader,
+            "vs_surface",
+            "fs_surface",
+            &[],
+            tl,
+            COLOR_FORMAT,
+            depth(true, wgpu::CompareFunction::Less),
+        );
+        let volume = pipeline(
+            "scene volume",
+            &volume_layout,
+            &shader,
+            "vs_full",
+            "fs_volume",
+            &[],
+            tl,
+            COLOR_FORMAT,
+            depth(false, wgpu::CompareFunction::Always),
+        );
+        let point_attrs = [wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 0,
+            shader_location: 0,
+        }];
+        let points = pipeline(
+            "scene points",
+            &simple_layout,
+            &shader,
+            "vs_points",
+            "fs_points",
+            &[Some(wgpu::VertexBufferLayout {
+                array_stride: 16,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &point_attrs,
+            })],
+            tl,
+            COLOR_FORMAT,
+            depth(true, wgpu::CompareFunction::Less),
+        );
+        let bbox = pipeline(
+            "scene box",
+            &simple_layout,
+            &shader,
+            "vs_box",
+            "fs_box",
+            &[],
+            wgpu::PrimitiveTopology::LineList,
+            COLOR_FORMAT,
+            depth(false, wgpu::CompareFunction::LessEqual),
+        );
+        let blit = pipeline(
+            "scene blit",
+            &blit_pl,
+            &blit_shader,
+            "vs_blit",
+            "fs_blit",
+            &[],
+            tl,
+            target,
+            None,
+        );
+
+        // A copy of the colormap atlas.
+        let rows = colormaps.len().max(1) as u32;
+        let size = wgpu::Extent3d {
+            width: 256,
+            height: rows,
+            depth_or_array_layers: 1,
+        };
+        let cmap_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scene colormaps"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &cmap_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &colormaps.atlas_rgba(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256 * 4),
+                rows_per_image: Some(rows),
+            },
+            size,
+        );
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("scene linear"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let blit_flag = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scene blit flag"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(
+            &blit_flag,
+            0,
+            bytemuck::cast_slice(&[target.is_srgb() as u32, 0, 0, 0]),
+        );
+        SceneRenderer {
+            surface,
+            volume,
+            points,
+            bbox,
+            blit,
+            shared_layout,
+            tex2d_layout,
+            tex3d_layout,
+            blit_layout,
+            cmap_view: cmap_tex.create_view(&Default::default()),
+            sampler,
+            blit_flag,
+            cmap_rows: rows,
+            targets: HashMap::new(),
+            data: HashMap::new(),
+            frame: 0,
+            new_frame: true,
+        }
+    }
+
+    fn target(&mut self, device: &wgpu::Device, id: u64, size: [u32; 2]) {
+        if self.targets.get(&id).is_some_and(|t| t.size == size) {
+            return;
+        }
+        let extent = wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        };
+        let mk = |label, format| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        };
+        let color = mk("scene color", COLOR_FORMAT);
+        let depth = mk("scene depth", DEPTH_FORMAT);
+        let color_view = color.create_view(&Default::default());
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scene uniforms"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shared_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scene shared"),
+            layout: &self.shared_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.cmap_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        let blit_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scene blit"),
+            layout: &self.blit_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&color_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.blit_flag.as_entire_binding(),
+                },
+            ],
+        });
+        if let Some(old) = self.targets.insert(
+            id,
+            Target {
+                size,
+                depth_view: depth.create_view(&Default::default()),
+                color,
+                color_view,
+                uniforms,
+                shared_bind,
+                blit_bind,
+                last_used: self.frame,
+            },
+        ) {
+            old.color.destroy();
+        }
+    }
+
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, content: &SceneContent) {
+        let (key, res) = match content {
+            SceneContent::Surface { grid } => {
+                if self.data.contains_key(&grid.version) {
+                    return;
+                }
+                let size = wgpu::Extent3d {
+                    width: grid.width.max(1),
+                    height: grid.height.max(1),
+                    depth_or_array_layers: 1,
+                };
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("scene height"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R32Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                queue.write_texture(
+                    texture.as_image_copy(),
+                    bytemuck::cast_slice(&grid.data),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(size.width * 4),
+                        rows_per_image: Some(size.height),
+                    },
+                    size,
+                );
+                let view = texture.create_view(&Default::default());
+                let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("scene height"),
+                    layout: &self.tex2d_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    }],
+                });
+                (
+                    grid.version,
+                    DataRes::Texture {
+                        texture,
+                        bind,
+                        last_used: self.frame,
+                    },
+                )
+            }
+            SceneContent::Volume { vol, .. } => {
+                if self.data.contains_key(&vol.version) {
+                    return;
+                }
+                let size = wgpu::Extent3d {
+                    width: vol.nx.max(1),
+                    height: vol.ny.max(1),
+                    depth_or_array_layers: vol.nz.max(1),
+                };
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("scene volume"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D3,
+                    format: wgpu::TextureFormat::R16Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let half: Vec<u16> = vol.data.iter().map(|&v| f32_to_f16(v)).collect();
+                queue.write_texture(
+                    texture.as_image_copy(),
+                    bytemuck::cast_slice(&half),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(size.width * 2),
+                        rows_per_image: Some(size.height),
+                    },
+                    size,
+                );
+                let view = texture.create_view(&Default::default());
+                let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("scene volume"),
+                    layout: &self.tex3d_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    }],
+                });
+                (
+                    vol.version,
+                    DataRes::Texture {
+                        texture,
+                        bind,
+                        last_used: self.frame,
+                    },
+                )
+            }
+            SceneContent::Points {
+                points, version, ..
+            } => {
+                if self.data.contains_key(version) {
+                    return;
+                }
+                use wgpu::util::DeviceExt;
+                let data: &[[f32; 4]] = if points.is_empty() {
+                    &[[0.0; 4]]
+                } else {
+                    points
+                };
+                let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("scene points"),
+                    contents: bytemuck::cast_slice(data),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                (
+                    *version,
+                    DataRes::Points {
+                        buffer,
+                        count: points.len() as u32,
+                        last_used: self.frame,
+                    },
+                )
+            }
+        };
+        self.data.insert(key, res);
+    }
+
+    /// Drop targets and data not used for a while.
+    fn evict(&mut self) {
+        let frame = self.frame;
+        self.targets.retain(|_, t| {
+            let keep = frame.saturating_sub(t.last_used) < 120;
+            if !keep {
+                t.color.destroy();
+            }
+            keep
+        });
+        self.data.retain(|_, d| {
+            let keep = frame.saturating_sub(d.last_used()) < 120;
+            if !keep && let DataRes::Texture { texture, .. } = d {
+                texture.destroy();
+            }
+            keep
+        });
+    }
+}
+
+fn content_key(c: &SceneContent) -> u64 {
+    match c {
+        SceneContent::Surface { grid } => grid.version,
+        SceneContent::Volume { vol, .. } => vol.version,
+        SceneContent::Points { version, .. } => *version,
+    }
+}
+
+impl egui_wgpu::CallbackTrait for ScenePaint {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen: &egui_wgpu::ScreenDescriptor,
+        encoder: &mut wgpu::CommandEncoder,
+        resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        let Some(r) = resources.get_mut::<SceneRenderer>() else {
+            return vec![];
+        };
+        if r.new_frame {
+            r.new_frame = false;
+            r.frame += 1;
+            r.evict();
+        }
+        let size = [
+            self.size_px[0].clamp(1, 8192),
+            self.size_px[1].clamp(1, 8192),
+        ];
+        r.target(device, self.paint_id, size);
+        r.upload(device, queue, &self.content);
+        let frame = r.frame;
+        if let Some(d) = r.data.get_mut(&content_key(&self.content)) {
+            d.touch(frame);
+        }
+
+        let (vp, inv) = self.camera.matrices(size[0] as f32 / size[1] as f32);
+        let n = &self.style.norm;
+        let fwd = |v: f64| -> f32 {
+            (match n.kind {
+                NormKind::Linear => v,
+                NormKind::Log => v.max(1e-37).ln(),
+                NormKind::SymLog => v.signum() * (v.abs() / n.linthresh.max(1e-30)).ln_1p(),
+            }) as f32
+        };
+        let mut lut = [[0f32; 4]; 64];
+        let (grid, mode, steps, density, point_px) = match &self.content {
+            SceneContent::Surface { grid } => {
+                ([grid.width as f32, grid.height as f32, 1.0], 0, 0, 0.0, 0.0)
+            }
+            SceneContent::Volume {
+                vol,
+                mode,
+                steps,
+                density,
+                opacity,
+            } => {
+                for (i, v) in opacity.iter().take(256).enumerate() {
+                    lut[i / 4][i % 4] = *v;
+                }
+                (
+                    [vol.nx as f32, vol.ny as f32, vol.nz as f32],
+                    mode.id(),
+                    *steps,
+                    *density,
+                    0.0,
+                )
+            }
+            SceneContent::Points { size_px, .. } => ([0.0; 3], 0, 0, 0.0, *size_px),
+        };
+        let eye = self.camera.eye();
+        let u = Uniforms {
+            view_proj: vp.to_cols_array_2d(),
+            inv_view_proj: inv.to_cols_array_2d(),
+            eye: [eye.x, eye.y, eye.z, 1.0],
+            half: [self.half[0], self.half[1], self.half[2], 0.0],
+            grid: [grid[0], grid[1], grid[2], 0.0],
+            frange: [fwd(n.effective_vmin()), fwd(n.vmax)],
+            cmap_row: self.style.cmap_row.min(r.cmap_rows - 1) as f32,
+            cmap_rows: r.cmap_rows as f32,
+            linthresh: n.linthresh.max(1e-30) as f32,
+            scale: n.kind.as_u32(),
+            levels: n.levels,
+            flags: self.style.reversed as u32,
+            mode,
+            steps,
+            density,
+            opacity: self.style.opacity.clamp(0.0, 1.0),
+            point_px,
+            viewport_w: size[0] as f32,
+            viewport_h: size[1] as f32,
+            _pad: 0.0,
+            line_color: self.box_color,
+            opacity_lut: lut,
+        };
+        let Some(t) = r.targets.get_mut(&self.paint_id) else {
+            return vec![];
+        };
+        t.last_used = frame;
+        queue.write_buffer(&t.uniforms, 0, bytemuck::bytes_of(&u));
+        let t = &r.targets[&self.paint_id];
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("scene"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &t.color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &t.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_bind_group(0, &t.shared_bind, &[]);
+        let data = r.data.get(&content_key(&self.content));
+        match (&self.content, data) {
+            (SceneContent::Surface { grid }, Some(DataRes::Texture { bind, .. })) => {
+                if grid.width > 1 && grid.height > 1 {
+                    pass.set_pipeline(&r.surface);
+                    pass.set_bind_group(1, bind, &[]);
+                    pass.draw(0..(grid.width - 1) * (grid.height - 1) * 6, 0..1);
+                }
+            }
+            (SceneContent::Volume { .. }, Some(DataRes::Texture { bind, .. })) => {
+                pass.set_pipeline(&r.volume);
+                pass.set_bind_group(1, bind, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            (SceneContent::Points { .. }, Some(DataRes::Points { buffer, count, .. }))
+                if *count > 0 =>
+            {
+                pass.set_pipeline(&r.points);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..6, 0..*count);
+            }
+            _ => {}
+        }
+        if self.box_color[3] > 0.0 {
+            pass.set_pipeline(&r.bbox);
+            pass.draw(0..24, 0..1);
+        }
+        drop(pass);
+        vec![]
+    }
+
+    fn finish_prepare(
+        &self,
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        _encoder: &mut wgpu::CommandEncoder,
+        resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if let Some(r) = resources.get_mut::<SceneRenderer>() {
+            r.new_frame = true;
+        }
+        vec![]
+    }
+
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        pass: &mut wgpu::RenderPass<'static>,
+        resources: &egui_wgpu::CallbackResources,
+    ) {
+        let Some(r) = resources.get::<SceneRenderer>() else {
+            return;
+        };
+        let Some(t) = r.targets.get(&self.paint_id) else {
+            return;
+        };
+        pass.set_pipeline(&r.blit);
+        pass.set_bind_group(0, &t.blit_bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+/// IEEE 754 half-precision bits of `v` (round to nearest; NaN stays NaN).
+pub fn f32_to_f16(v: f32) -> u16 {
+    let b = v.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32;
+    let man = b & 0x7f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if man != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 0x1f {
+        return sign | 0x7c00; // overflow: infinity
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign; // underflow: zero
+        }
+        let m = (man | 0x80_0000) >> (1 - e);
+        let round = (m >> 12) & 1;
+        return sign | ((m >> 13) + round) as u16;
+    }
+    let half = sign as u32 | ((e as u32) << 10) | (man >> 13);
+    let round = (man >> 12) & 1;
+    (half + round) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uniform_size() {
+        assert_eq!(std::mem::size_of::<Uniforms>(), 1280);
+    }
+
+    #[test]
+    fn shaders_validate() {
+        for src in [
+            include_str!("shaders/scene.wgsl"),
+            include_str!("shaders/blit.wgsl"),
+        ] {
+            let module = naga::front::wgsl::parse_str(src).expect("WGSL parses");
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::empty(),
+            )
+            .validate(&module)
+            .expect("WGSL validates");
+        }
+    }
+
+    #[test]
+    fn half_floats() {
+        assert_eq!(f32_to_f16(0.0), 0);
+        assert_eq!(f32_to_f16(1.0), 0x3c00);
+        assert_eq!(f32_to_f16(-2.0), 0xc000);
+        assert_eq!(f32_to_f16(65504.0), 0x7bff);
+        assert_eq!(f32_to_f16(1e6), 0x7c00);
+        assert!(f32_to_f16(f32::NAN) & 0x7c00 == 0x7c00 && f32_to_f16(f32::NAN) & 0x3ff != 0);
+        assert_eq!(f32_to_f16(5.960_464_5e-8), 1); // smallest subnormal
+    }
+
+    #[test]
+    fn camera_looks_at_the_origin() {
+        let c = OrbitCamera::default();
+        let (vp, inv) = c.matrices(1.5);
+        let p = vp.project_point3(Vec3::ZERO);
+        assert!(p.x.abs() < 1e-5 && p.y.abs() < 1e-5);
+        let back = inv.project_point3(p);
+        assert!(back.length() < 1e-4);
+    }
+}

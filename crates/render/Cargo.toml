@@ -13,6 +13,7 @@ egui.workspace = true
 bytemuck.workspace = true
 log.workspace = true
 serde.workspace = true
+glam = { version = "0.29", features = ["bytemuck"] }
 
 [dev-dependencies]
 naga = { version = "30.0.1", features = ["wgsl-in"] }

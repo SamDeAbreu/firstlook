@@ -91,6 +91,7 @@ impl Behavior<PaneId> for Shell<'_> {
         match &mut entry.pane {
             Pane::Map(m) => map_view::show(&mut ctx, m, ui),
             Pane::Line(l) => line_view::show(&mut ctx, l, ui),
+            Pane::Scene(sc) => super::scene_view::show(&mut ctx, sc, ui),
             Pane::Empty => {
                 let rect = ui.available_rect_before_wrap();
                 let resp = ui.allocate_rect(rect, egui::Sense::click());

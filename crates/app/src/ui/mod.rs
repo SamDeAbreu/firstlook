@@ -15,6 +15,7 @@ mod map_view;
 mod notices;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod remote_ui;
+mod scene_view;
 mod top_bar;
 mod tree;
 pub(crate) mod widgets;
