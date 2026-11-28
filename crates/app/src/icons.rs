@@ -36,6 +36,10 @@ pub enum Icon {
     Play,
     Pause,
     Loop,
+    Maximize,
+    Restore,
+    PanelLeft,
+    PanelRight,
 }
 
 pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -299,6 +303,24 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(&[(8.0, 3.0), (8.0, 13.0)]);
             line(&[(10.2, 8.0), (12.8, 8.0)]);
             line(&[(11.5, 6.7), (11.5, 9.3)]);
+        }
+        Icon::Maximize => {
+            line(&[(2.5, 6.0), (2.5, 2.5), (6.0, 2.5)]);
+            line(&[(10.0, 2.5), (13.5, 2.5), (13.5, 6.0)]);
+            line(&[(13.5, 10.0), (13.5, 13.5), (10.0, 13.5)]);
+            line(&[(6.0, 13.5), (2.5, 13.5), (2.5, 10.0)]);
+        }
+        Icon::Restore => {
+            line(&[(2.5, 6.0), (6.0, 6.0), (6.0, 2.5)]);
+            line(&[(10.0, 2.5), (10.0, 6.0), (13.5, 6.0)]);
+            line(&[(13.5, 10.0), (10.0, 10.0), (10.0, 13.5)]);
+            line(&[(6.0, 13.5), (6.0, 10.0), (2.5, 10.0)]);
+        }
+        Icon::PanelLeft | Icon::PanelRight => {
+            let r = Rect::from_min_max(at(1.5, 3.0), at(14.5, 13.0));
+            p.rect_stroke(r, 1.5 * u, st, egui::StrokeKind::Middle);
+            let x = if icon == Icon::PanelLeft { 6.0 } else { 10.0 };
+            line(&[(x, 3.0), (x, 13.0)]);
         }
         Icon::SplitDown => {
             let r = Rect::from_min_max(at(2.0, 3.0), at(14.0, 13.0));

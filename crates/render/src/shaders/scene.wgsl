@@ -16,7 +16,8 @@ struct Uniforms {
     linthresh: f32,
     scale: u32,   // 0 linear, 1 log, 2 symlog
     levels: u32,
-    flags: u32,   // bit0 reversed, bit1 sRGB target (blit only)
+    // bit0 reversed, bit1 sRGB target (blit only), bit4 solid cut faces
+    flags: u32,
     mode: u32,    // volume: 0 DVR, 1 MIP, 2 MinIP, 3 average
     steps: u32,
     density: f32,
@@ -26,6 +27,9 @@ struct Uniforms {
     viewport_h: f32,
     _pad: f32,
     line_color: vec4<f32>,
+    // Crop box in world space.
+    clip_lo: vec4<f32>,
+    clip_hi: vec4<f32>,
     // Opacity transfer function: 256 values, 4 per vec4.
     opacity_lut: array<vec4<f32>, 64>,
 };
@@ -46,6 +50,17 @@ fn fwd(v: f32) -> f32 {
         return sign(v) * log(1.0 + abs(v) / u.linthresh);
     }
     return v;
+}
+
+/// Whether a value is drawn (missing values are not).
+fn shown(v: f32) -> bool {
+    return is_finite(v);
+}
+
+/// Whether a world position is inside the crop box (with a little slack).
+fn in_crop(p: vec3<f32>) -> bool {
+    let e = 1.0e-4;
+    return all(p >= u.clip_lo.xyz - vec3<f32>(e)) && all(p <= u.clip_hi.xyz + vec3<f32>(e));
 }
 
 fn normalize_value(v: f32) -> f32 {
@@ -148,7 +163,11 @@ fn vs_surface(@builtin(vertex_index) vi: u32) -> SurfOut {
 
 @fragment
 fn fs_surface(in: SurfOut) -> @location(0) vec4<f32> {
-    if (!is_finite(in.value)) {
+    if (!shown(in.value)) {
+        discard;
+    }
+    let w = in.world;
+    if (w.x < u.clip_lo.x - 1.0e-4 || w.x > u.clip_hi.x + 1.0e-4 || w.z < u.clip_lo.z - 1.0e-4 || w.z > u.clip_hi.z + 1.0e-4) {
         discard;
     }
     let base = cmap(normalize_value(in.value));
@@ -192,17 +211,40 @@ fn fs_volume(in: FullOut) -> @location(0) vec4<f32> {
     let a = unproject(vec3<f32>(ndc, 0.0));
     let b = unproject(vec3<f32>(ndc, 1.0));
     let dir = normalize(b - a);
-    // Slab intersection with the box.
+    // Slab intersection with the crop box.
     let inv = 1.0 / dir;
-    let t0 = (-u.half.xyz - a) * inv;
-    let t1 = (u.half.xyz - a) * inv;
-    let tmin = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), min(t0.z, t1.z));
+    let t0 = (u.clip_lo.xyz - a) * inv;
+    let t1 = (u.clip_hi.xyz - a) * inv;
+    let tn = min(t0, t1);
+    let tmin = max(max(tn.x, tn.y), tn.z);
     let tmax = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
-    if (tmax <= max(tmin, 0.0)) {
+    // A crop of zero thickness (a single slice) is still hit.
+    if (tmax < max(tmin, 0.0) - 1.0e-6) {
         discard;
     }
     let start = max(tmin, 0.0);
-    let len = tmax - start;
+    let len = max(tmax - start, 0.0);
+    // Solid cut faces: where the ray enters through a face the crop moved
+    // inward, show the value there, opaque.
+    if ((u.flags & 16u) != 0u && tmin > 0.0) {
+        let e = 1.0e-4;
+        var cut = false;
+        if (tn.x >= tmin - 1.0e-6) {
+            cut = (dir.x > 0.0 && u.clip_lo.x > -u.half.x + e) || (dir.x < 0.0 && u.clip_hi.x < u.half.x - e);
+        } else if (tn.y >= tmin - 1.0e-6) {
+            cut = (dir.y > 0.0 && u.clip_lo.y > -u.half.y + e) || (dir.y < 0.0 && u.clip_hi.y < u.half.y - e);
+        } else {
+            cut = (dir.z > 0.0 && u.clip_lo.z > -u.half.z + e) || (dir.z < 0.0 && u.clip_hi.z < u.half.z - e);
+        }
+        if (cut) {
+            let p = a + dir * (tmin + 1.0e-5);
+            let q = p / u.half.xyz * 0.5 + vec3<f32>(0.5);
+            let v = textureSampleLevel(vol_tex, lin_sampler, vec3<f32>(q.x, 1.0 - q.z, q.y), 0.0).r;
+            if (shown(v)) {
+                return vec4<f32>(cmap(normalize_value(v)), 1.0) * u.opacity;
+            }
+        }
+    }
     let n = max(u.steps, 8u);
     let dt = len / f32(n);
     // Opacity is defined per unit of the box's largest side, so the look
@@ -220,7 +262,7 @@ fn fs_volume(in: FullOut) -> @location(0) vec4<f32> {
         // Texture axes: x = data x, y = data y (world -z), z = vertical (world y).
         let uvw = vec3<f32>(q.x, 1.0 - q.z, q.y);
         let v = textureSampleLevel(vol_tex, lin_sampler, uvw, 0.0).r;
-        if (!is_finite(v)) {
+        if (!shown(v)) {
             continue;
         }
         let t = normalize_value(v);
@@ -263,6 +305,7 @@ struct PointOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) value: f32,
+    @location(2) world: vec3<f32>,
 };
 
 @vertex
@@ -279,13 +322,14 @@ fn vs_points(@builtin(vertex_index) vi: u32, pt: PointIn) -> PointOut {
     out.pos = clip;
     out.uv = c;
     out.value = pt.p.w;
+    out.world = pt.p.xyz;
     return out;
 }
 
 @fragment
 fn fs_points(in: PointOut) -> @location(0) vec4<f32> {
     let r = dot(in.uv, in.uv);
-    if (r > 1.0 || !is_finite(in.value)) {
+    if (r > 1.0 || !shown(in.value) || !in_crop(in.world)) {
         discard;
     }
     // A little shading so dense clouds read as spheres.
@@ -317,7 +361,9 @@ fn vs_box(@builtin(vertex_index) vi: u32) -> LineOut {
         vec3<f32>(1.0, 1.0, -1.0), vec3<f32>(1.0, 1.0, 1.0),
     );
     var out: LineOut;
-    out.pos = u.view_proj * vec4<f32>(e[vi] * u.half.xyz, 1.0);
+    let c = 0.5 * (u.clip_lo.xyz + u.clip_hi.xyz);
+    let h = 0.5 * (u.clip_hi.xyz - u.clip_lo.xyz);
+    out.pos = u.view_proj * vec4<f32>(c + e[vi] * h, 1.0);
     return out;
 }
 

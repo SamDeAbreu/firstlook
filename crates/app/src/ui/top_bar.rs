@@ -49,6 +49,29 @@ pub fn show(app: &mut FirstLookApp, root: &mut Ui) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icons::button(
                         ui,
+                        Icon::PanelRight,
+                        None,
+                        app.settings.show_controls,
+                        "Show or hide the plot controls on the right (Ctrl+Alt+B)",
+                    )
+                    .clicked()
+                    {
+                        app.settings.show_controls = !app.settings.show_controls;
+                    }
+                    if icons::button(
+                        ui,
+                        Icon::PanelLeft,
+                        None,
+                        app.settings.show_data,
+                        "Show or hide the Data panel on the left (Ctrl+B)",
+                    )
+                    .clicked()
+                    {
+                        app.settings.show_data = !app.settings.show_data;
+                    }
+                    ui.separator();
+                    if icons::button(
+                        ui,
                         Icon::Info,
                         Some("About"),
                         app.show_about,

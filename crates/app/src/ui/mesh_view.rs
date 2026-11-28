@@ -40,9 +40,16 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MeshPane, ui: &mut Ui) {
         && rect.width() > 1.0
         && rect.height() > 1.0
     {
-        let k = ((old.x / rect.width()).max(old.y / rect.height())) as f64;
-        view.scale *= k;
-        target.scale *= k;
+        let was_fit = m.fit(Rect::from_min_size(rect.min, old));
+        if target.close_to(&was_fit) {
+            // Still the automatic fit: fit the new size.
+            view = m.fit(rect);
+            target = view;
+        } else {
+            let k = ((old.x / rect.width()).max(old.y / rect.height())) as f64;
+            view.scale *= k;
+            target.scale *= k;
+        }
     }
     m.last_size = Some(rect.size());
     if resp.dragged() {

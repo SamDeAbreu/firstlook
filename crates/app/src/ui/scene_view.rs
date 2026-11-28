@@ -54,7 +54,9 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
                 density: s.density,
                 opacity: s.curve.lut(),
             },
-            SceneData::Points { points, version } => SceneContent::Points {
+            SceneData::Points {
+                points, version, ..
+            } => SceneContent::Points {
                 points: points.clone(),
                 version: *version,
                 size_px: s.point_size * ppp,
@@ -91,6 +93,8 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
                 },
                 content,
                 box_color: if s.show_box { line } else { [0.0; 4] },
+                crop: s.crop,
+                solid_cuts: s.solid_cuts,
             },
         ));
         // Compact colorbar.

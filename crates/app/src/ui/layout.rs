@@ -39,6 +39,7 @@ pub struct Shell<'a> {
     pub hover: &'a mut Option<HoverReadout>,
     pub picker: &'a mut Option<PaneId>,
     pub focused: Option<PaneId>,
+    pub maximized: Option<PaneId>,
     pub has_data: bool,
     /// The pane being animated, if any.
     pub playing: Option<PaneId>,
@@ -175,6 +176,18 @@ impl Behavior<PaneId> for Shell<'_> {
         if icons::small(ui, icons::Icon::Close, "Close this pane").clicked() {
             self.actions.push(Action::Close(active));
         }
+        let max = self.maximized == Some(active);
+        let (icon, tip) = if max {
+            (icons::Icon::Restore, "Show all panes again (Ctrl+M or Esc)")
+        } else {
+            (
+                icons::Icon::Maximize,
+                "Maximize: show only this pane (Ctrl+M)",
+            )
+        };
+        if icons::small(ui, icon, tip).clicked() {
+            self.actions.push(Action::Maximize(active));
+        }
         if icons::small(ui, icons::Icon::SplitDown, "Split: new pane below").clicked() {
             self.actions.push(Action::Split {
                 pane: active,
@@ -304,6 +317,35 @@ pub fn split(
                 }
             }
         }
+    }
+}
+
+/// Hide every tile that does not hold `pane`, and make it the active tab of
+/// its group, so it fills the canvas.
+pub fn maximize(tree: &mut egui_tiles::Tree<PaneId>, pane: PaneId) {
+    let Some(target) = tree.tiles.find_pane(&pane) else {
+        return;
+    };
+    activate(tree, pane);
+    let mut keep = std::collections::HashSet::new();
+    let mut t = Some(target);
+    while let Some(id) = t {
+        keep.insert(id);
+        t = tree.tiles.parent_of(id);
+    }
+    let all: Vec<egui_tiles::TileId> = tree.tiles.tile_ids().collect();
+    for id in all {
+        if !keep.contains(&id) {
+            tree.tiles.set_visible(id, false);
+        }
+    }
+}
+
+/// Show every tile again.
+pub fn restore(tree: &mut egui_tiles::Tree<PaneId>) {
+    let all: Vec<egui_tiles::TileId> = tree.tiles.tile_ids().collect();
+    for id in all {
+        tree.tiles.set_visible(id, true);
     }
 }
 

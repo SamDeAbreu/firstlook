@@ -52,6 +52,9 @@ pub struct Settings {
     /// Animation speed (steps per second) and whether it loops.
     pub play_fps: f32,
     pub play_loop: bool,
+    /// Side panels shown (Data on the left, plot controls on the right).
+    pub show_data: bool,
+    pub show_controls: bool,
     /// Remote connections used before (connect dialog, ssh:// URLs).
     #[cfg(not(target_arch = "wasm32"))]
     pub remote_profiles: Vec<remote::RemoteProfile>,
@@ -67,6 +70,8 @@ impl Default for Settings {
             cache_mb: 1024,
             play_fps: 6.0,
             play_loop: true,
+            show_data: true,
+            show_controls: true,
             #[cfg(not(target_arch = "wasm32"))]
             remote_profiles: Vec::new(),
         }
@@ -191,6 +196,8 @@ pub enum Action {
         cell: usize,
     },
     ToggleLink(PaneId),
+    /// Show only this pane (or restore the layout if it already is).
+    Maximize(PaneId),
     RemoveSeries {
         pane: PaneId,
         series: u64,
@@ -229,6 +236,8 @@ pub struct FirstLookApp {
     pub(crate) datasets: Vec<OpenDataset>,
     next_id: u64,
     pub(crate) tree: egui_tiles::Tree<PaneId>,
+    /// The pane shown alone (others hidden), if any.
+    pub(crate) maximized: Option<PaneId>,
     pub(crate) panes: HashMap<PaneId, PaneEntry>,
     next_pane: PaneId,
     next_series: u64,
@@ -335,6 +344,7 @@ impl FirstLookApp {
             datasets: Vec::new(),
             next_id: 1,
             tree: egui_tiles::Tree::empty(egui::Id::unique("firstlook_panes")),
+            maximized: None,
             panes: HashMap::new(),
             next_pane: 1,
             next_series: 1,
@@ -414,6 +424,7 @@ impl FirstLookApp {
     }
 
     fn add_pane(&mut self, pane: Pane) -> PaneId {
+        self.unmaximize();
         let id = self.next_pane;
         self.next_pane += 1;
         self.panes.insert(id, PaneEntry { pane, linked: true });
@@ -1357,7 +1368,10 @@ impl FirstLookApp {
                     ui::layout::split(&mut self.tree, pane, id, dir, 0.5);
                     self.focused = Some(id);
                 }
-                Action::Close(p) => self.close_pane(p),
+                Action::Close(p) => {
+                    self.unmaximize();
+                    self.close_pane(p)
+                }
                 Action::ToScene(p, kind) => self.open_scene(p, kind),
                 Action::ToMap(p) => self.scene_to_map(p),
                 Action::PickCell { pane, cell } => self.pick_cell(pane, cell),
@@ -1366,6 +1380,7 @@ impl FirstLookApp {
                         e.linked = !e.linked;
                     }
                 }
+                Action::Maximize(p) => self.toggle_maximize(p),
                 Action::RemoveSeries { pane, series } => self.remove_series(pane, series),
             }
         }
@@ -1756,11 +1771,51 @@ impl FirstLookApp {
         ctx.request_repaint();
     }
 
+    fn unmaximize(&mut self) {
+        if self.maximized.take().is_some() {
+            ui::layout::restore(&mut self.tree);
+        }
+    }
+
+    /// Show only `pane`, or restore every pane if it is already maximized.
+    pub(crate) fn toggle_maximize(&mut self, pane: PaneId) {
+        if self.maximized == Some(pane) || !self.panes.contains_key(&pane) {
+            ui::layout::restore(&mut self.tree);
+            self.maximized = None;
+        } else {
+            ui::layout::restore(&mut self.tree);
+            ui::layout::maximize(&mut self.tree, pane);
+            self.maximized = Some(pane);
+            self.focused = Some(pane);
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, KeyboardShortcut, Modifiers};
         let open = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
         if ctx.input_mut(|i| i.consume_shortcut(&open)) {
             self.open_dialog(ctx);
+        }
+        let data = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
+        let controls = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::ALT, Key::B);
+        let maximize = KeyboardShortcut::new(Modifiers::COMMAND, Key::M);
+        if ctx.input_mut(|i| i.consume_shortcut(&controls)) {
+            self.settings.show_controls = !self.settings.show_controls;
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&data)) {
+            self.settings.show_data = !self.settings.show_data;
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&maximize))
+            && let Some(f) = self.focused
+        {
+            self.toggle_maximize(f);
+        }
+        if self.maximized.is_some()
+            && !ctx.text_edit_focused()
+            && ctx.input(|i| i.key_pressed(Key::Escape))
+        {
+            ui::layout::restore(&mut self.tree);
+            self.maximized = None;
         }
         if ctx.text_edit_focused() {
             return;

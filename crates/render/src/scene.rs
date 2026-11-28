@@ -142,6 +142,10 @@ pub struct ScenePaint {
     pub content: SceneContent,
     /// Bounding-box line color (sRGB, premultiplied by the renderer).
     pub box_color: [f32; 4],
+    /// Part of the box drawn, as fractions (0–1) along east, north and up.
+    pub crop: [[f32; 2]; 3],
+    /// Draw where the crop box cuts the volume as solid slices.
+    pub solid_cuts: bool,
 }
 
 #[repr(C)]
@@ -168,6 +172,8 @@ struct Uniforms {
     viewport_h: f32,
     _pad: f32,
     line_color: [f32; 4],
+    clip_lo: [f32; 4],
+    clip_hi: [f32; 4],
     opacity_lut: [[f32; 4]; 64],
 }
 
@@ -823,6 +829,18 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
             SceneContent::Points { size_px, .. } => ([0.0; 3], 0, 0, 0.0, *size_px),
         };
         let eye = self.camera.eye();
+        // Crop box in world space: x east, y up, z south (north is -z).
+        let h = self.half;
+        let c = |f: f32| f.clamp(0.0, 1.0);
+        let (ex, nx, ux) = (self.crop[0], self.crop[1], self.crop[2]);
+        let lo_x = (c(ex[0].min(ex[1])) - 0.5) * 2.0 * h[0];
+        let hi_x = (c(ex[0].max(ex[1])) - 0.5) * 2.0 * h[0];
+        let lo_y = (c(ux[0].min(ux[1])) - 0.5) * 2.0 * h[1];
+        let hi_y = (c(ux[0].max(ux[1])) - 0.5) * 2.0 * h[1];
+        let lo_z = (0.5 - c(nx[0].max(nx[1]))) * 2.0 * h[2];
+        let hi_z = (0.5 - c(nx[0].min(nx[1]))) * 2.0 * h[2];
+        let clip_lo = [lo_x, lo_y, lo_z, 0.0];
+        let clip_hi = [hi_x, hi_y, hi_z, 0.0];
         let u = Uniforms {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: inv.to_cols_array_2d(),
@@ -835,7 +853,7 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
             linthresh: n.linthresh.max(1e-30) as f32,
             scale: n.kind.as_u32(),
             levels: n.levels,
-            flags: self.style.reversed as u32,
+            flags: self.style.reversed as u32 | (self.solid_cuts as u32) << 4,
             mode,
             steps,
             density,
@@ -845,6 +863,8 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
             viewport_h: size[1] as f32,
             _pad: 0.0,
             line_color: self.box_color,
+            clip_lo,
+            clip_hi,
             opacity_lut: lut,
         };
         let Some(t) = r.targets.get_mut(&self.paint_id) else {
@@ -971,7 +991,7 @@ mod tests {
 
     #[test]
     fn uniform_size() {
-        assert_eq!(std::mem::size_of::<Uniforms>(), 1280);
+        assert_eq!(std::mem::size_of::<Uniforms>(), 1312);
     }
 
     #[test]

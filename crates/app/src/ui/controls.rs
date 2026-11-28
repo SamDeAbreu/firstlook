@@ -471,6 +471,7 @@ fn scene_controls(
             info_line(ui, s);
         }),
     }
+    crop_controls(ui, s);
     section(ui, "View", true, |ui| {
         ui.checkbox(&mut s.show_box, "Bounding box");
         if ui.button("Reset camera").clicked() {
@@ -481,6 +482,77 @@ fn scene_controls(
                 .weak()
                 .small(),
         );
+    });
+}
+
+/// Crop box, per axis, shown in coordinate values.
+fn crop_controls(ui: &mut Ui, s: &mut ScenePane) {
+    section(ui, "Crop", true, |ui| {
+        let axes = if s.kind == SceneKind::Surface { 2 } else { 3 };
+        egui::Grid::new("crop_grid")
+            .num_columns(3)
+            .spacing([6.0, 4.0])
+            .show(ui, |ui| {
+                for k in 0..axes {
+                    let name = s.axis_name(k);
+                    let dir = ["east", "north", "up"][k];
+                    ui.label(RichText::new(name).strong())
+                        .on_hover_text(format!("Along the box's {dir} side"));
+                    let [mut lo, mut hi] = s.crop[k];
+                    let show = |f: f32| {
+                        s.axis_value(k, f)
+                            .unwrap_or_else(|| format!("{:.0} %", f * 100.0))
+                    };
+                    let (tlo, thi) = (show(lo), show(hi));
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().slider_width = 150.0;
+                        ui.add(egui::Slider::new(&mut lo, 0.0..=1.0).show_value(false));
+                        ui.add(egui::Slider::new(&mut hi, 0.0..=1.0).show_value(false));
+                    });
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(tlo).small());
+                        ui.label(RichText::new(thi).small());
+                    });
+                    // Keep the two ends apart; equal ends give a single slice.
+                    if lo > hi {
+                        if lo != s.crop[k][0] {
+                            hi = lo;
+                        } else {
+                            lo = hi;
+                        }
+                    }
+                    s.crop[k] = [lo, hi];
+                    ui.end_row();
+                }
+            });
+        ui.horizontal(|ui| {
+            if ui.button("Whole box").clicked() {
+                s.crop = crate::scene::FULL_CROP;
+            }
+            if s.kind == SceneKind::Volume {
+                for (k, label) in [
+                    (2usize, "Mid-level slice"),
+                    (1, "Mid north slice"),
+                    (0, "Mid east slice"),
+                ] {
+                    if ui
+                        .small_button(label)
+                        .on_hover_text(
+                            "Crop to the box's middle along this axis, showing that cross-section",
+                        )
+                        .clicked()
+                    {
+                        s.crop = crate::scene::FULL_CROP;
+                        s.crop[k] = [0.5, 0.5];
+                        s.solid_cuts = true;
+                    }
+                }
+            }
+        });
+        if s.kind == SceneKind::Volume {
+            ui.checkbox(&mut s.solid_cuts, "Show cut faces as solid slices")
+                .on_hover_text("Where the crop cuts into the volume, color the cut surface by value, like a cross-section");
+        }
     });
 }
 

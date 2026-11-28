@@ -30,6 +30,9 @@ pub fn show(app: &mut FirstLookApp, ctx: &egui::Context) {
                     egui::Grid::new("keys").num_columns(2).show(ui, |ui| {
                         for (k, v) in [
                             ("Ctrl+O", "Open files"),
+                            ("Ctrl+B", "Show or hide the Data panel"),
+                            ("Ctrl+Alt+B", "Show or hide the plot controls"),
+                            ("Ctrl+M", "Maximize the focused pane (again, or Esc, to restore)"),
                             ("Left / Right", "Previous / next step of the animation dimension (time)"),
                             ("Home / End", "First / last step"),
                             ("Up / Down", "Step the second free dimension (e.g. level)"),

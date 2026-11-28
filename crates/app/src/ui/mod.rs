@@ -27,21 +27,23 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     top_bar::show(app, ui);
     bottom_bar::show(app, ui);
-    egui::Panel::left("firstlook_data")
-        .resizable(true)
-        .default_size(300.0)
-        .size_range(200.0..=600.0)
-        .frame(widgets::side_frame(ui))
-        .show(ui, |ui| tree::show(app, ui));
+    if app.settings.show_data {
+        egui::Panel::left("firstlook_data")
+            .resizable(true)
+            .default_size(300.0)
+            .size_range(150.0..=700.0)
+            .frame(widgets::side_frame(ui))
+            .show(ui, |ui| tree::show(app, ui));
+    }
     let has_content = !matches!(
         app.focused_pane().map(|e| &e.pane),
         None | Some(crate::panes::Pane::Empty)
     ) || app.panes.len() > 1;
-    if has_content {
+    if has_content && app.settings.show_controls {
         egui::Panel::right("firstlook_controls")
             .resizable(true)
             .default_size(300.0)
-            .size_range(240.0..=520.0)
+            .size_range(200.0..=600.0)
             .frame(widgets::side_frame(ui))
             .show(ui, |ui| controls::show(app, ui));
     }
@@ -65,6 +67,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
                     hover: &mut app.hover,
                     picker: &mut app.picker,
                     focused: app.focused,
+                    maximized: app.maximized,
                     has_data: !app.datasets.is_empty(),
                     playing: app.playback.map(|p| p.pane),
                     looping: app.settings.play_loop,

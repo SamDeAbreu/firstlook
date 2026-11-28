@@ -104,6 +104,9 @@ pub enum SceneData {
     Points {
         points: Arc<[[f32; 4]]>,
         version: u64,
+        /// Range of the east, north and up position variables (up reversed
+        /// when it grows downward).
+        extent: [[f32; 2]; 3],
     },
 }
 
@@ -138,7 +141,14 @@ pub struct ScenePane {
     pub loading: Option<String>,
     pub error: Option<String>,
     pub show_box: bool,
+    /// Part of the box shown, as fractions (0–1) along east, north and up.
+    pub crop: [[f32; 2]; 3],
+    /// Draw the crop's cut faces of a volume as solid slices.
+    pub solid_cuts: bool,
 }
+
+/// The whole box.
+pub const FULL_CROP: [[f32; 2]; 3] = [[0.0, 1.0]; 3];
 
 impl ScenePane {
     /// A scene of `kind` from a map's variable, plotted dims and indices.
@@ -205,6 +215,8 @@ impl ScenePane {
             loading: None,
             error: None,
             show_box: true,
+            crop: FULL_CROP,
+            solid_cuts: true,
         }
     }
 
@@ -228,6 +240,61 @@ impl ScenePane {
         (0..self.var.ndim())
             .filter(|&d| d != self.x_dim && d != self.y_dim && Some(d) != self.z_dim)
             .collect()
+    }
+
+    /// The coordinate value at fraction `f` (0–1) along world axis `k`
+    /// (0 east, 1 north, 2 up), formatted; `None` when unknown.
+    pub fn axis_value(&self, k: usize, f: f32) -> Option<String> {
+        if let Some(SceneData::Points { extent, .. }) = &self.data {
+            let [a, b] = extent[k];
+            let v = a + (b - a) * f;
+            return Some(firstlook_core::coords::format_data_value(v as f64));
+        }
+        let d = match k {
+            0 => self.x_dim,
+            1 => self.y_dim,
+            _ => self.z_dim?,
+        };
+        let c = self.coords.get(d)?;
+        let n = c.len().max(1) - 1;
+        let i = (f.clamp(0.0, 1.0) as f64 * n as f64).round() as usize;
+        // Index order runs east, north and up, unless the axis was flipped.
+        let desc = match c.dim.kind {
+            AxisKind::Vertical { down: true } => c.ascending(),
+            _ => c.values.is_some() && !c.ascending(),
+        };
+        let i = if desc { n - i } else { i };
+        if c.dim.time.is_some() || c.labels.is_some() || c.values.is_none() {
+            return Some(c.format_index(i, true));
+        }
+        // Round to a few significant digits (uneven spacing such as depth
+        // levels would otherwise print every decimal).
+        let v = firstlook_core::coords::format_data_value(c.value(i));
+        Some(match &c.dim.units {
+            Some(u) => format!("{v} {}", firstlook_core::coords::short_units(u)),
+            None => v,
+        })
+    }
+
+    /// The name of world axis `k` (0 east, 1 north, 2 up).
+    pub fn axis_name(&self, k: usize) -> String {
+        if let Some(p) = &self.points {
+            let name = match k {
+                0 => Some(&p.x),
+                1 => Some(&p.y),
+                _ => p.z.as_ref(),
+            };
+            return name
+                .map(|n| n.trim_start_matches('/').to_string())
+                .unwrap_or_else(|| "—".into());
+        }
+        let d = match k {
+            0 => Some(self.x_dim),
+            1 => Some(self.y_dim),
+            _ => self.z_dim,
+        };
+        d.map(|d| self.var.dims[d].name.clone())
+            .unwrap_or_else(|| "value".into())
     }
 
     /// Half extents of the data box in world units.
@@ -562,6 +629,11 @@ fn load_points(
         SceneData::Points {
             points: pts.into(),
             version: next_version(),
+            extent: [
+                [rx.0, rx.1],
+                [ry.0, ry.1],
+                if down { [rz.1, rz.0] } else { [rz.0, rz.1] },
+            ],
         },
         vs,
     ))
