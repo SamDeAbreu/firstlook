@@ -7,6 +7,8 @@ mod bottom_bar;
 mod colorbar;
 mod controls;
 mod empty;
+#[cfg(not(target_arch = "wasm32"))]
+mod export_ui;
 pub(crate) mod geo_view;
 mod hover;
 pub(crate) mod layout;
@@ -70,6 +72,8 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
                     focused: app.focused,
                     maximized: app.maximized,
                     annotations: &app.annotations,
+                    exporting: app.exporting,
+                    rects: &mut app.pane_rects,
                     has_data: !app.datasets.is_empty(),
                     playing: app.playback.map(|p| p.pane),
                     looping: app.settings.play_loop,
@@ -82,10 +86,15 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
                 };
                 app.tree.ui(&mut shell, ui);
             }
-            notices::show(app, ui);
+            app.canvas_rect = Some((ui.max_rect(), ui.layer_id()));
+            if !app.exporting {
+                notices::show(app, ui);
+            }
         });
     about::show(app, &ctx);
     crate::derive::dialog(app, &ctx);
+    #[cfg(not(target_arch = "wasm32"))]
+    export_ui::dialog(app, &ctx);
     #[cfg(not(target_arch = "wasm32"))]
     {
         remote_ui::connect_dialog(app, &ctx);

@@ -45,6 +45,7 @@ pub enum Icon {
     ToolPolygon,
     ToolLine,
     ToolPen,
+    Export,
 }
 
 pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -357,6 +358,11 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             for &(x, y) in &pts[..5] {
                 p.circle_filled(at(x, y), 1.3 * u, color);
             }
+        }
+        Icon::Export => {
+            line(&[(8.0, 10.5), (8.0, 2.0)]);
+            line(&[(4.5, 5.5), (8.0, 2.0), (11.5, 5.5)]);
+            line(&[(2.5, 9.5), (2.5, 14.0), (13.5, 14.0), (13.5, 9.5)]);
         }
         Icon::ToolPen => {
             line(&[

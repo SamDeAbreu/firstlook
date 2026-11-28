@@ -4,6 +4,8 @@
 
 pub mod annotations;
 mod derive;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod export;
 pub mod icons;
 pub mod jobs;
 pub mod mesh_pane;
@@ -87,6 +89,11 @@ const MAX_RECENT: usize = 12;
 #[derive(Debug, Clone)]
 pub(crate) enum SaveKind {
     View,
+    #[cfg(not(target_arch = "wasm32"))]
+    Image {
+        target: export::Target,
+        format: export::ImageFormat,
+    },
 }
 
 /// An animation along a pane's stepping dimension.
@@ -146,6 +153,8 @@ pub enum Msg {
         dataset: DatasetId,
         result: Result<firstlook_core::Variable, String>,
     },
+    /// An export finished (the path written, or an error).
+    Exported { result: Result<String, String> },
     /// A view's files are open and its derived variables defined.
     ViewReady {
         datasets: Vec<DatasetId>,
@@ -290,6 +299,17 @@ pub struct FirstLookApp {
     pub(crate) annotations: Vec<annotations::Annotation>,
     /// A view being restored (waiting for its files).
     pub(crate) pending_view: Option<view::PendingView>,
+    /// Where panes and the canvas were drawn last frame (for export).
+    pub(crate) pane_rects: ui::layout::PaneRects,
+    pub(crate) canvas_rect: Option<(egui::Rect, egui::LayerId)>,
+    /// Drawing a clean frame for an export.
+    pub(crate) exporting: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) export_dialog: Option<export::ExportDialog>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) capture: Option<export::Capture>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) last_export: export::ExportDialog,
     /// Paths chosen in save dialogs, and what to save there.
     save_rx: std::sync::mpsc::Receiver<(SaveKind, PathBuf)>,
     save_tx: std::sync::mpsc::Sender<(SaveKind, PathBuf)>,
@@ -403,6 +423,15 @@ impl FirstLookApp {
             maximized: None,
             annotations: Vec::new(),
             pending_view: None,
+            pane_rects: Default::default(),
+            canvas_rect: None,
+            exporting: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            export_dialog: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            capture: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_export: Default::default(),
             save_rx,
             save_tx,
             panes: HashMap::new(),
@@ -1336,6 +1365,10 @@ impl FirstLookApp {
                 }
                 Msg::Defined { dataset, result } => self.on_defined(dataset, result),
                 Msg::ViewReady { datasets, errors } => self.finish_view(datasets, errors),
+                Msg::Exported { result } => match result {
+                    Ok(p) => self.notify(NoticeKind::Info, format!("Exported {p}")),
+                    Err(e) => self.notify(NoticeKind::Error, format!("Export failed: {e}")),
+                },
                 Msg::SectionDefined {
                     dataset,
                     from,
@@ -2181,6 +2214,12 @@ impl FirstLookApp {
     ) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            // For scripted use (and tests): save into this folder without
+            // asking.
+            if let Some(dir) = std::env::var_os("FIRSTLOOK_SAVE_DIR") {
+                self.save_to(kind, PathBuf::from(dir).join(default_name));
+                return;
+            }
             let tx = self.save_tx.clone();
             let ctx = self.egui_ctx.clone();
             let title = title.to_string();
@@ -2239,6 +2278,82 @@ impl FirstLookApp {
                 #[cfg(target_arch = "wasm32")]
                 let _ = json;
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            SaveKind::Image { target, format } => {
+                let mut path = path;
+                if path.extension().is_none() {
+                    path.set_extension(format.ext());
+                }
+                self.capture = Some(export::Capture::new(target, format, path));
+                self.egui_ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Drive an image capture: a clean frame, its shapes, then the
+    /// screenshot of the next frame; encoding runs on a job.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn export_tick(&mut self, ctx: &egui::Context) {
+        let Some(c) = &mut self.capture else { return };
+        c.frames += 1;
+        let place = match c.target {
+            export::Target::Pane(p) => self.pane_rects.get(&p).copied(),
+            export::Target::All => self.canvas_rect,
+        };
+        let Some((rect, layer)) = place else {
+            self.capture = None;
+            self.notify(
+                NoticeKind::Error,
+                "Nothing to export: the pane is not on screen.",
+            );
+            return;
+        };
+        c.rect = Some(rect);
+        // The shapes of this frame (identical in the screenshotted one).
+        c.shapes = ctx.graphics(|g| {
+            g.get(layer)
+                .map(|pl| {
+                    pl.all_entries()
+                        .filter(|s| s.clip_rect.intersects(rect))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        if !c.requested {
+            c.requested = true;
+            let slot = c.image.clone();
+            let repaint = ctx.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                egui::ScreenshotCallback::new(move |img| {
+                    *slot.lock().unwrap() = Some(img);
+                    repaint.request_repaint();
+                }),
+            ));
+            ctx.request_repaint();
+            return;
+        }
+        let img = c.image.lock().unwrap().take();
+        match img {
+            Some(img) => {
+                let c = self.capture.take().unwrap();
+                let ppp = ctx.pixels_per_point();
+                let (format, path, shapes) = (c.format, c.path, c.shapes);
+                self.jobs.spawn(move || {
+                    let crop = export::crop(&img, rect, ppp);
+                    let result = export::write(format, &path, &crop, &shapes, rect, ppp)
+                        .map(|_| path.display().to_string());
+                    Some(Msg::Exported { result })
+                });
+            }
+            None if c.frames > 240 => {
+                self.capture = None;
+                self.notify(
+                    NoticeKind::Error,
+                    "The screenshot for the export never arrived.",
+                );
+            }
+            None => ctx.request_repaint(),
         }
     }
 
@@ -2283,6 +2398,11 @@ impl FirstLookApp {
         let controls = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::ALT, Key::B);
         let maximize = KeyboardShortcut::new(Modifiers::COMMAND, Key::M);
         let save = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
+        #[cfg(not(target_arch = "wasm32"))]
+        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::E)))
+        {
+            self.export_dialog = Some(self.last_export.clone());
+        }
         if ctx.input_mut(|i| i.consume_shortcut(&save)) {
             self.save_dialog(
                 SaveKind::View,
@@ -2474,8 +2594,15 @@ impl eframe::App for FirstLookApp {
         self.playback_tick(&ctx);
         self.store.begin_frame();
         self.hover = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.exporting = self.capture.is_some();
+        }
+        self.pane_rects.clear();
         self.notices.retain(|n| n.at.elapsed().as_secs_f32() < 6.0);
         ui::show(self, ui);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.export_tick(&ctx);
         self.apply_actions();
         self.request_series();
         self.pump_tiles();

@@ -462,13 +462,17 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
         }
         None => {}
     }
-    let strip = super::tools::toolbar(
-        ui,
-        rect,
-        ui.scope_id().with(("map_tools", ctx.id)),
-        &mut m.tool,
-        &mut m.draft,
-    );
+    let strip = if ctx.exporting {
+        egui::Rect::NOTHING
+    } else {
+        super::tools::toolbar(
+            ui,
+            rect,
+            ui.scope_id().with(("map_tools", ctx.id)),
+            &mut m.tool,
+            &mut m.draft,
+        )
+    };
     let at = resp.interact_pointer_pos().map(|p| mp.to_index(p));
     cell_menu(ctx, m, &resp, at, nx, ny);
     if resp.clicked()
@@ -506,6 +510,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
         && !resp.dragged()
         && !over_bar
         && !egui::Popup::is_any_open(ui.ctx())
+        && !ctx.exporting
     {
         let idx = mp.to_index(pos);
         if idx[0] >= 0.0 && idx[1] >= 0.0 && idx[0] < nx as f64 && idx[1] < ny as f64 {

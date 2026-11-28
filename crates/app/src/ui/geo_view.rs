@@ -512,13 +512,17 @@ pub fn show(
         }
         None => {}
     }
-    let strip = super::tools::toolbar(
-        ui,
-        rect,
-        ui.scope_id().with(("map_tools", ctx.id)),
-        &mut m.tool,
-        &mut m.draft,
-    );
+    let strip = if ctx.exporting {
+        egui::Rect::NOTHING
+    } else {
+        super::tools::toolbar(
+            ui,
+            rect,
+            ui.scope_id().with(("map_tools", ctx.id)),
+            &mut m.tool,
+            &mut m.draft,
+        )
+    };
     let at = resp
         .interact_pointer_pos()
         .and_then(|p| index_at(&view, rect, &params, &lut, p));
@@ -557,6 +561,7 @@ pub fn show(
         && !resp.dragged()
         && !over_bar
         && !egui::Popup::is_any_open(ui.ctx())
+        && !ctx.exporting
         && let Some(idx) = index_at(&view, rect, &params, &lut, pos)
         && idx[0] >= 0.0
         && idx[1] >= 0.0

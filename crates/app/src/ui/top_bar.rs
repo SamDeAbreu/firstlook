@@ -44,6 +44,18 @@ pub fn show(app: &mut FirstLookApp, root: &mut Ui) {
                 super::remote_ui::remote_menu(app, ui);
                 derive_button(app, ui);
                 view_menu(app, ui);
+                #[cfg(not(target_arch = "wasm32"))]
+                if icons::button(
+                    ui,
+                    Icon::Export,
+                    Some("Export"),
+                    app.export_dialog.is_some(),
+                    "Export an image (PNG, JPEG, WebP, SVG, PDF) of a pane or the whole view (Ctrl+E)",
+                )
+                .clicked()
+                {
+                    super::export_ui::open(app);
+                }
                 ui.add_space(6.0);
                 path_field(app, ui);
 

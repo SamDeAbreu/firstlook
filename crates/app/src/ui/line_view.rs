@@ -216,6 +216,7 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
     if let Some(ptr) = resp.hover_pos()
         && plot.expand(6.0).contains(ptr)
         && !resp.dragged()
+        && !ctx.exporting
     {
         let xv = inv(ptr.x, a, b);
         painter.line_segment(

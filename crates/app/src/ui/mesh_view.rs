@@ -270,6 +270,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MeshPane, ui: &mut Ui) {
     }
     if let Some(pos) = resp.hover_pos()
         && !resp.dragged()
+        && !ctx.exporting
         && let Some(c) = cell_at(pos)
         && let Some(g) = &m.geom
     {

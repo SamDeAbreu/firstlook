@@ -29,7 +29,13 @@ pub struct PaneCtx<'a> {
     pub looping: bool,
     /// Shapes to draw over maps and 3-D views.
     pub annotations: &'a [crate::annotations::Annotation],
+    /// Drawing a frame for export: leave out tool strips, hover cards and
+    /// other interactive overlays.
+    pub exporting: bool,
 }
+
+/// Where each pane was drawn this frame (and on which layer), for export.
+pub type PaneRects = HashMap<PaneId, (egui::Rect, egui::LayerId)>;
 
 pub struct Shell<'a> {
     pub panes: &'a mut HashMap<PaneId, PaneEntry>,
@@ -43,6 +49,8 @@ pub struct Shell<'a> {
     pub focused: Option<PaneId>,
     pub maximized: Option<PaneId>,
     pub annotations: &'a [crate::annotations::Annotation],
+    pub exporting: bool,
+    pub rects: &'a mut PaneRects,
     pub has_data: bool,
     /// The pane being animated, if any.
     pub playing: Option<PaneId>,
@@ -90,7 +98,9 @@ impl Behavior<PaneId> for Shell<'_> {
             prefetch_ahead,
             looping,
             annotations: self.annotations,
+            exporting: self.exporting,
         };
+        self.rects.insert(id, (ui.max_rect(), ui.layer_id()));
         let bg = crate::theme::canvas_bg(ui.visuals().dark_mode);
         ui.painter().rect_filled(ui.max_rect(), 0.0, bg);
         match &mut entry.pane {
@@ -125,7 +135,7 @@ impl Behavior<PaneId> for Shell<'_> {
             *self.picker = None;
         }
         // Outline the focused pane when there is more than one.
-        if self.focused == Some(id) && self.panes.len() > 1 {
+        if self.focused == Some(id) && self.panes.len() > 1 && !self.exporting {
             ui.painter().rect_stroke(
                 ui.max_rect().shrink(1.0),
                 0.0,
@@ -176,6 +186,9 @@ impl Behavior<PaneId> for Shell<'_> {
         let Some(active) = tabs.active.and_then(|t| tiles.get_pane(&t)).copied() else {
             return;
         };
+        if self.exporting {
+            return;
+        }
         ui.add_space(4.0);
         if icons::small(ui, icons::Icon::Close, "Close this pane").clicked() {
             self.actions.push(Action::Close(active));
