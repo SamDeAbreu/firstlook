@@ -2963,7 +2963,11 @@ pub fn native_options() -> eframe::NativeOptions {
             .with_title("FirstLook")
             .with_inner_size([1400.0, 880.0])
             .with_min_inner_size([720.0, 480.0])
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+                    .unwrap_or_default(),
+            ),
         ..Default::default()
     }
 }

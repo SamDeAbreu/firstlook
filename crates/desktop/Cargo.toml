@@ -26,3 +26,10 @@ firstlook-protocol.workspace = true
 
 [dev-dependencies]
 firstlook-remote.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_Console"] }
+
+# The exe's icon and version information on Windows.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

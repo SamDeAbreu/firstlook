@@ -1,3 +1,6 @@
+// Release builds on Windows are GUI programs (no console window); command
+// line uses attach to the terminal they were started from (see main).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! The `firstlook` binary: the desktop app, plus the `agent` subcommand that
 //! runs next to the data on a remote machine.
 
@@ -36,6 +39,16 @@ enum Command {
 }
 
 fn main() {
+    #[cfg(windows)]
+    {
+        // Print --help, --version and subcommand output in the calling
+        // terminal, if there is one.
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        // SAFETY: a plain Win32 call; failure (no parent console) is fine.
+        unsafe {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
         "info,wgpu_core=warn,wgpu_hal=warn,naga=warn,eframe=warn,egui_wgpu=warn",
     ))

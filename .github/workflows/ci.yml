@@ -144,14 +144,27 @@ jobs:
       - name: Smoke-test the Windows binary
         shell: bash
         run: dist/firstlook/firstlook.exe --version
+      - name: Build the installer (Inno Setup)
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          $version = (cargo pkgid -p firstlook).Split('#')[-1].Split('@')[-1]
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=$version /DSourceDir=..\..\dist\firstlook packaging\windows\firstlook.iss
+          Get-ChildItem dist\FirstLook-Setup-*.exe
       - uses: actions/upload-artifact@v4
         with:
           name: firstlook-windows-x86_64
           path: firstlook-windows-x86_64.zip
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firstlook-windows-installer
+          path: dist/FirstLook-Setup-*.exe
           retention-days: 30
       - uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/v')
         with:
           files: |
             firstlook-windows-x86_64.zip
+            dist/FirstLook-Setup-*.exe
             firstlook-linux-x86_64.tar.gz
