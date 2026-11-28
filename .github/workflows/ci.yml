@@ -113,8 +113,9 @@ jobs:
           retention-days: 30
 
   release:
-    name: Release binaries
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Packages the Windows zip on every push (as a downloadable artifact of
+    # the run) and publishes a GitHub release for `v*` tags.
+    name: Windows package (and release on tags)
     needs: [test, lint, wasm, linux-agent]
     runs-on: windows-latest
     permissions:
@@ -140,7 +141,16 @@ jobs:
           cp target/release/firstlook.exe linux/firstlook-linux-x86_64 dist/firstlook/
           (cd dist && 7z a ../firstlook-windows-x86_64.zip firstlook)
           cp linux/firstlook-linux-x86_64.tar.gz .
+      - name: Smoke-test the Windows binary
+        shell: bash
+        run: dist/firstlook/firstlook.exe --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firstlook-windows-x86_64
+          path: firstlook-windows-x86_64.zip
+          retention-days: 30
       - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
           files: |
             firstlook-windows-x86_64.zip

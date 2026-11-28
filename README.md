@@ -195,7 +195,7 @@ Bouchet facts below come from YCRC's documentation ([Bouchet](https://docs.ycrc.
 
    FirstLook reads this file, so `bouchet` appears in its host list, and plain `ssh bouchet` works in PowerShell too.
 5. **Optional: avoid typing the key passphrase.** Start the OpenSSH agent once (as administrator: `Get-Service ssh-agent | Set-Service -StartupType Automatic; Start-Service ssh-agent`), then run `ssh-add`. FirstLook uses the agent, or Pageant if you use PuTTY.
-6. **Get FirstLook.** Download `firstlook-windows-x86_64.zip` from the [releases](https://github.com/SamDeAbreu/nc-dataview/releases) and unzip it anywhere. The zip contains `firstlook.exe` and `firstlook-linux-x86_64`, the build FirstLook installs on Bouchet for you. Keep them in the same folder. Milestone 8 replaces the zip with an installer.
+6. **Get FirstLook.** Download `firstlook-windows-x86_64.zip` from the [releases](https://github.com/SamDeAbreu/nc-dataview/releases), or, between releases, from the latest successful [CI run](https://github.com/SamDeAbreu/nc-dataview/actions/workflows/ci.yml) (signed in to GitHub: open the run, then **Artifacts → firstlook-windows-x86_64**; GitHub wraps it in a second zip). Unzip it anywhere. The zip contains `firstlook.exe` and `firstlook-linux-x86_64`, the build FirstLook installs on Bouchet for you. Keep them in the same folder. Milestone 8 replaces the zip with an installer.
 
 ### Each session
 
