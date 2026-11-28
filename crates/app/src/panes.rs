@@ -24,6 +24,8 @@ pub enum Pane {
     Line(Box<LinePane>),
     /// Surface, volume or point cloud.
     Scene(Box<crate::scene::ScenePane>),
+    /// Curvilinear or unstructured grid on a map.
+    Mesh(Box<crate::mesh_pane::MeshPane>),
     Empty,
 }
 
@@ -33,6 +35,7 @@ impl Pane {
             Pane::Map(m) => m.var.name.clone(),
             Pane::Line(l) => l.title(),
             Pane::Scene(s) => s.title(),
+            Pane::Mesh(m) => m.title(),
             Pane::Empty => "Empty".into(),
         }
     }
@@ -184,13 +187,7 @@ impl MapPane {
             && cf.dims[x].kind == AxisKind::Longitude
             && cf.dims[y].kind == AxisKind::Latitude;
         let mut color = ColorSettings::default();
-        let signed = var
-            .attr_str(firstlook_core::analysis::SIGNED_ATTR)
-            .is_some()
-            || var.attr_str("standard_name").is_some_and(|sn| {
-                sn.contains("anomaly") || sn.contains("velocity") || sn.contains("wind")
-            });
-        if signed {
+        if is_signed(var) {
             color.cmap = "balance".into();
             color.symmetric = true;
         }
@@ -250,10 +247,7 @@ impl MapPane {
             return false;
         }
         let mut color = ColorSettings::default();
-        let signed = v.attr_str(firstlook_core::analysis::SIGNED_ATTR).is_some()
-            || v.attr_str("standard_name").is_some_and(|sn| {
-                sn.contains("anomaly") || sn.contains("velocity") || sn.contains("wind")
-            });
+        let signed = is_signed(v);
         color.cmap = if signed { "balance" } else { "magma" }.into();
         color.symmetric = signed;
         color.opacity = 0.7;
@@ -701,6 +695,24 @@ pub fn translate_index(from: &Coord, i: usize, to: &Coord) -> usize {
         Some(f) => (f.round().max(0.0) as usize).min(n - 1),
         None => i.min(n - 1),
     }
+}
+
+/// Whether a variable takes both signs around a meaningful zero (anomalies,
+/// winds, currents, vorticity, divergence), so it gets a diverging colormap
+/// centred on zero.
+pub fn is_signed(v: &Variable) -> bool {
+    const WORDS: [&str; 7] = [
+        "anomaly",
+        "velocity",
+        "wind",
+        "current",
+        "vorticity",
+        "divergence",
+        "tendency",
+    ];
+    v.attr_str(firstlook_core::analysis::SIGNED_ATTR).is_some()
+        || v.attr_str("standard_name")
+            .is_some_and(|sn| WORDS.iter().any(|w| sn.contains(w)))
 }
 
 #[cfg(test)]

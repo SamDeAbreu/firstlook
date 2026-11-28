@@ -29,7 +29,7 @@ pub fn coast_stroke(dark: bool) -> Stroke {
     }
 }
 
-fn graticule_stroke(dark: bool) -> Stroke {
+pub(crate) fn graticule_stroke(dark: bool) -> Stroke {
     if dark {
         Stroke::new(0.7, Color32::from_rgba_unmultiplied(255, 255, 255, 45))
     } else {
@@ -527,7 +527,7 @@ pub fn show(
 
 /// The map's edge in plane coordinates: the globe's horizon, the polar
 /// views' equator, or the frame of a world map.
-fn outline(p: &ProjParams) -> Vec<[f64; 2]> {
+pub(crate) fn outline(p: &ProjParams) -> Vec<[f64; 2]> {
     use firstlook_render::Projection as P;
     let circle = |r: f64| -> Vec<[f64; 2]> {
         (0..180)

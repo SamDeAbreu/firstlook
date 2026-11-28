@@ -6,7 +6,7 @@
 use firstlook_core::cf::{AxisKind, Calendar, VarCf};
 use firstlook_core::coords::{read_coord, read_decoded_f32};
 use firstlook_core::open::open_path;
-use firstlook_core::{CancelToken, DimSlice, Hyperslab};
+use firstlook_core::{CancelToken, DataSource, DimSlice, Hyperslab};
 use std::path::PathBuf;
 
 fn sample(name: &str) -> Option<PathBuf> {
@@ -83,4 +83,85 @@ fn roms_example() {
     assert_eq!(salt.ndim(), 4);
     let cf = VarCf::analyze(&meta, salt);
     assert!(cf.suggest_xy().is_some());
+}
+
+#[test]
+fn curvilinear_samples_as_meshes() {
+    use firstlook_core::mesh::{MeshKind, detect, load};
+    for (file, var, cells) in [
+        ("rasm.nc", "/Tair", 205 * 275),
+        ("ROMS_example.nc", "/zeta", 191 * 371),
+    ] {
+        let Some(path) = sample(file) else { continue };
+        let src = open_path(&path).unwrap();
+        let meta = src.metadata();
+        let v = meta.variable(var).unwrap().clone();
+        let spec = detect(&meta, &v).unwrap_or_else(|| panic!("{file}: not detected"));
+        assert_eq!(spec.kind, MeshKind::Curvilinear, "{file}");
+        let g = load(src.as_ref(), &meta, &spec, 1 << 20, &CancelToken::new()).unwrap();
+        assert_eq!(g.ncells, cells, "{file}");
+        // Every cell centre maps back to its cell.
+        let mut misses = 0;
+        for c in (0..g.ncells).step_by(97) {
+            let [lon, lat] = g.centers[c];
+            if g.cell_at(lon, lat) != Some(c) {
+                misses += 1;
+            }
+        }
+        assert!(
+            misses <= g.ncells / 97 / 100 + 1,
+            "{file}: {misses} lookups missed"
+        );
+    }
+}
+
+#[test]
+fn gradient_on_a_curvilinear_ocean_grid() {
+    // ROMS sea-surface height with land masked: the gradient is defined
+    // wherever the water has enough neighbours, missing on land, and of a
+    // plausible size (|∇ζ| well under 1e-3).
+    use firstlook_core::analysis::{Axes, DerivedSource, DerivedSpec, Op};
+    use firstlook_core::tiles::new_block_cache;
+    let Some(path) = sample("ROMS_example.nc") else {
+        return;
+    };
+    let src = DerivedSource::new(open_path(&path).unwrap(), new_block_cache(64 << 20), None);
+    let v = src
+        .define(&DerivedSpec {
+            name: String::new(),
+            op: Op::GradientMagnitude {
+                var: "/zeta".into(),
+                axes: Axes {
+                    x: String::new(),
+                    y: String::new(),
+                    z: None,
+                },
+                accuracy: 2,
+            },
+        })
+        .unwrap();
+    assert_eq!(v.units(), Some("meter m-1"));
+    let slab = Hyperslab(vec![
+        DimSlice::index(0),
+        DimSlice::range(0, 191),
+        DimSlice::range(0, 371),
+    ]);
+    let zeta = read_decoded_f32(
+        &src,
+        &src.metadata().variable("/zeta").unwrap().clone(),
+        &slab,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    let grad = src.read_f64(&v.path, &slab, &CancelToken::new()).unwrap();
+    let water = zeta.data.iter().filter(|x| x.is_finite()).count();
+    let got = grad.data.iter().filter(|x| x.is_finite()).count();
+    assert!(got as f64 > 0.95 * water as f64, "{got} of {water}");
+    for (z, g) in zeta.data.iter().zip(grad.data.iter()) {
+        if !z.is_finite() {
+            assert!(g.is_nan());
+        } else if g.is_finite() {
+            assert!(*g < 1e-4, "{g}");
+        }
+    }
 }

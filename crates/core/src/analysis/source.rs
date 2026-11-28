@@ -13,10 +13,12 @@
 
 use super::fd;
 use super::geometry::{AxisGeom, AxisPhys, EARTH_RADIUS_M, axes_for};
+use super::mesh_ops::MeshOps;
 use super::spectral;
 use super::units::{self, Units};
 use super::{Component, DERIVED_ATTR, DerivedSpec, Field, Method, Op, Step};
 use crate::error::{Error, Result};
+use crate::mesh::MeshSpec;
 use crate::model::{
     AttrValue, Attribute, DType, DatasetMeta, Dimension, Storage, Variable, join_path, parent_path,
 };
@@ -25,7 +27,7 @@ use crate::source::{CancelToken, DataSource, Location, NdArray, SharedSource};
 use crate::tiles::{BlockCache, block_shape, get_block};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Opens another file (by its path on the machine holding the data) for
 /// differences between files.
@@ -58,6 +60,21 @@ pub struct DerivedSource {
     state: RwLock<State>,
     others: Mutex<HashMap<String, SharedSource>>,
     geoms: Mutex<HashMap<String, Arc<Vec<AxisGeom>>>>,
+    /// Grid of each variable on a curvilinear or unstructured mesh.
+    mesh_specs: Mutex<HashMap<String, Option<MeshSpec>>>,
+    /// Least-squares stencils per grid, built once.
+    mesh_ops: Mutex<HashMap<String, MeshSlot>>,
+}
+
+type MeshSlot = Arc<OnceLock<std::result::Result<Arc<MeshOps>, String>>>;
+
+/// Horizontal operators that work on meshes.
+#[derive(Clone, Copy)]
+enum MeshOp {
+    Grad { y: bool },
+    GradMag,
+    Div,
+    Vort,
 }
 
 impl std::fmt::Debug for DerivedSource {
@@ -82,7 +99,32 @@ impl DerivedSource {
             }),
             others: Mutex::new(HashMap::new()),
             geoms: Mutex::new(HashMap::new()),
+            mesh_specs: Mutex::new(HashMap::new()),
+            mesh_ops: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The mesh a variable lives on, if it is not a rectilinear grid.
+    fn mesh_spec(&self, var: &Variable) -> Option<MeshSpec> {
+        if let Some(m) = self.mesh_specs.lock().get(&var.path) {
+            return m.clone();
+        }
+        let m = crate::mesh::detect(&self.meta_with_hidden(), var);
+        self.mesh_specs.lock().insert(var.path.clone(), m.clone());
+        m
+    }
+
+    fn mesh_ops(&self, spec: &MeshSpec, cancel: &CancelToken) -> Result<Arc<MeshOps>> {
+        let key = format!("{spec:?}");
+        let slot = self.mesh_ops.lock().entry(key).or_default().clone();
+        slot.get_or_init(|| {
+            let meta = self.base.metadata();
+            crate::mesh::load(self.base.as_ref(), &meta, spec, usize::MAX, cancel)
+                .map(|g| Arc::new(MeshOps::new(&g, self.radius)))
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(Error::Other)
     }
 
     pub fn base(&self) -> &SharedSource {
@@ -202,6 +244,33 @@ impl DerivedSource {
                 )));
             }
         }
+        // On curvilinear and unstructured grids, horizontal derivatives are
+        // taken over the cells, not along index dimensions.
+        let mesh = self.mesh_spec(&primary);
+        let mesh_dims: Vec<String> = mesh
+            .as_ref()
+            .map(|m| {
+                m.dims
+                    .iter()
+                    .map(|&d| primary.dims[d].name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let on_mesh = |name: &str| mesh_dims.iter().any(|d| d == name);
+        let mesh_axes = |axes: &super::Axes| -> Result<()> {
+            for n in [&axes.x, &axes.y] {
+                if !n.is_empty() && !on_mesh(n) {
+                    return Err(Error::Other(format!(
+                        "{} is on a {}: horizontal derivatives are taken over its cells ({}), and {n} is not one of them",
+                        primary.name,
+                        mesh.as_ref().map(|m| m.kind.label()).unwrap_or_default(),
+                        mesh_dims.join(", ")
+                    )));
+                }
+            }
+            Ok(())
+        };
+        let metre_inv = Units::symbol("m", -1);
         let check_acc = |a: u8| -> Result<()> {
             if matches!(a, 2 | 4 | 6) {
                 Ok(())
@@ -230,6 +299,14 @@ impl DerivedSource {
                 let mut letters = Vec::new();
                 for s in steps {
                     let d = dim_index(&s.dim)?;
+                    if on_mesh(&s.dim) {
+                        return Err(Error::Other(format!(
+                            "{} indexes the cells of a {}, so ∂/∂{} has no meaning; use the gradient, divergence or vorticity, which work on the cells",
+                            s.dim,
+                            mesh.as_ref().map(|m| m.kind.label()).unwrap_or_default(),
+                            s.dim
+                        )));
+                    }
                     if !(1..=8).contains(&s.order) {
                         return Err(Error::Other("derivative order must be 1 to 8".into()));
                     }
@@ -287,19 +364,17 @@ impl DerivedSource {
                 ..
             } => {
                 check_acc(*accuracy)?;
-                let (x, y) = (dim_index(&axes.x)?, dim_index(&axes.y)?);
-                let per = g[x].unit.clone().inverse();
-                let _ = y;
+                let (per, lx, ly) = if mesh.is_some() {
+                    mesh_axes(axes)?;
+                    (metre_inv.clone(), "x".to_string(), "y".to_string())
+                } else {
+                    let (x, y) = (dim_index(&axes.x)?, dim_index(&axes.y)?);
+                    (g[x].unit.clone().inverse(), g[x].letter(), g[y].letter())
+                };
                 let n = short(var);
                 let (name, lname) = match &spec.op {
-                    Op::Gradient { y: true, .. } => (
-                        format!("d{n}_d{}", g[y].letter()),
-                        format!("∂{n}/∂{}", g[y].letter()),
-                    ),
-                    Op::Gradient { .. } => (
-                        format!("d{n}_d{}", g[x].letter()),
-                        format!("∂{n}/∂{}", g[x].letter()),
-                    ),
+                    Op::Gradient { y: true, .. } => (format!("d{n}_d{ly}"), format!("∂{n}/∂{ly}")),
+                    Op::Gradient { .. } => (format!("d{n}_d{lx}"), format!("∂{n}/∂{lx}")),
                     _ => (format!("grad_{n}"), format!("|∇{n}|")),
                 };
                 (name, lname, units::times(in_units.as_deref(), &per))
@@ -311,12 +386,18 @@ impl DerivedSource {
                 accuracy,
             } => {
                 check_acc(*accuracy)?;
-                let x = dim_index(&axes.x)?;
-                dim_index(&axes.y)?;
+                let per = if mesh.is_some() {
+                    mesh_axes(axes)?;
+                    metre_inv.clone()
+                } else {
+                    let x = dim_index(&axes.x)?;
+                    dim_index(&axes.y)?;
+                    g[x].unit.clone().inverse()
+                };
                 (
                     format!("div_{}_{}", short(u), short(v)),
                     format!("∇·({}, {})", short(u), short(v)),
-                    units::times(in_units.as_deref(), &g[x].unit.clone().inverse()),
+                    units::times(in_units.as_deref(), &per),
                 )
             }
             Op::Vorticity {
@@ -326,12 +407,18 @@ impl DerivedSource {
                 accuracy,
             } => {
                 check_acc(*accuracy)?;
-                let x = dim_index(&axes.x)?;
-                dim_index(&axes.y)?;
+                let per = if mesh.is_some() {
+                    mesh_axes(axes)?;
+                    metre_inv.clone()
+                } else {
+                    let x = dim_index(&axes.x)?;
+                    dim_index(&axes.y)?;
+                    g[x].unit.clone().inverse()
+                };
                 (
                     format!("vort_{}_{}", short(u), short(v)),
                     format!("ζ = ∂{}/∂x − ∂{}/∂y", short(v), short(u)),
-                    units::times(in_units.as_deref(), &g[x].unit.clone().inverse()),
+                    units::times(in_units.as_deref(), &per),
                 )
             }
             Op::Curl {
@@ -343,30 +430,42 @@ impl DerivedSource {
                 accuracy,
             } => {
                 check_acc(*accuracy)?;
-                let x = dim_index(&axes.x)?;
-                dim_index(&axes.y)?;
-                let z = dim_index(axes.z.as_deref().ok_or_else(|| {
-                    Error::Other("the 3-D curl needs a vertical dimension".into())
-                })?)?;
+                let (xper, zper) = if mesh.is_some() {
+                    mesh_axes(axes)?;
+                    if *component != Component::Z {
+                        return Err(Error::Other(format!(
+                            "on a {}, only the vertical component of the curl (the vorticity) is available",
+                            mesh.as_ref().map(|m| m.kind.label()).unwrap_or_default()
+                        )));
+                    }
+                    (metre_inv.clone(), Units::one())
+                } else {
+                    let x = dim_index(&axes.x)?;
+                    dim_index(&axes.y)?;
+                    let z = dim_index(axes.z.as_deref().ok_or_else(|| {
+                        Error::Other("the 3-D curl needs a vertical dimension".into())
+                    })?)?;
+                    (g[x].unit.clone().inverse(), g[z].unit.clone().inverse())
+                };
                 let (u, v, w) = (short(u), short(v), short(w));
                 let (c, lname, base, per) = match component {
                     Component::X => (
                         "x",
                         format!("(∇×V)_x = ∂{w}/∂y − ∂{v}/∂z"),
                         inputs[2].units(),
-                        g[x].unit.clone().inverse(),
+                        xper.clone(),
                     ),
                     Component::Y => (
                         "y",
                         format!("(∇×V)_y = ∂{u}/∂z − ∂{w}/∂x"),
                         inputs[0].units(),
-                        g[z].unit.clone().inverse(),
+                        zper.clone(),
                     ),
                     Component::Z => (
                         "z",
                         format!("(∇×V)_z = ∂{v}/∂x − ∂{u}/∂y"),
                         inputs[0].units(),
-                        g[x].unit.clone().inverse(),
+                        xper.clone(),
                     ),
                 };
                 (
@@ -488,7 +587,13 @@ impl DerivedSource {
                 value: AttrValue::Str("true".into()),
             });
         }
-        for keep in ["coordinates", "grid_mapping", "standard_name_of_input"] {
+        for keep in [
+            "coordinates",
+            "grid_mapping",
+            "standard_name_of_input",
+            "mesh",
+            "location",
+        ] {
             if let Some(a) = primary.attr(keep) {
                 attrs.push(Attribute {
                     name: keep.into(),
@@ -611,6 +716,24 @@ impl DerivedSource {
                 .position(|x| x.name == name)
                 .ok_or_else(|| Error::Other(format!("no dimension {name}")))
         };
+        let mesh_op = match &d.spec.op {
+            Op::Gradient { var, y, .. } => Some((MeshOp::Grad { y: *y }, vec![var.as_str()])),
+            Op::GradientMagnitude { var, .. } => Some((MeshOp::GradMag, vec![var.as_str()])),
+            Op::Divergence { u, v, .. } => Some((MeshOp::Div, vec![u.as_str(), v.as_str()])),
+            Op::Vorticity { u, v, .. } => Some((MeshOp::Vort, vec![u.as_str(), v.as_str()])),
+            Op::Curl {
+                u,
+                v,
+                component: Component::Z,
+                ..
+            } => Some((MeshOp::Vort, vec![u.as_str(), v.as_str()])),
+            _ => None,
+        };
+        if let Some((op, inputs)) = mesh_op
+            && let Some(spec) = self.mesh_spec(&self.variable(inputs[0])?)
+        {
+            return self.eval_mesh(&spec, op, &inputs, region, cancel);
+        }
         match &d.spec.op {
             Op::Derivative {
                 var,
@@ -733,6 +856,110 @@ impl DerivedSource {
                 .map(|x| x * scale + offset)
                 .collect()),
         }
+    }
+
+    /// A horizontal operator on a curvilinear or unstructured grid: read the
+    /// requested cells and their neighbours, then apply the least-squares
+    /// stencils.
+    fn eval_mesh(
+        &self,
+        spec: &MeshSpec,
+        op: MeshOp,
+        inputs: &[&str],
+        region: &Region,
+        cancel: &CancelToken,
+    ) -> Result<Vec<f64>> {
+        let ops = self.mesh_ops(spec, cancel)?;
+        let md = &spec.dims;
+        let req: Vec<Vec<usize>> = md
+            .iter()
+            .map(|&d| region[d].iter().map(|&i| i.max(0) as usize).collect())
+            .collect();
+        let need = ops.needed(&req);
+        let mut r2 = region.clone();
+        for (k, &d) in md.iter().enumerate() {
+            r2[d] = need[k].iter().map(|&i| i as isize).collect();
+        }
+        let vals: Vec<Vec<f64>> = inputs
+            .iter()
+            .map(|p| self.input(p, &r2, cancel))
+            .collect::<Result<_>>()?;
+        cancel.check()?;
+        // Strides of the read block, and each needed cell's offset in it.
+        let s2 = shape_of(&r2);
+        let mut stride2 = vec![1usize; s2.len()];
+        for d in (0..s2.len().saturating_sub(1)).rev() {
+            stride2[d] = stride2[d + 1] * s2[d + 1];
+        }
+        let mut pos: Vec<Vec<u32>> = ops.shape.iter().map(|&n| vec![u32::MAX; n]).collect();
+        for (k, list) in need.iter().enumerate() {
+            for (p, &i) in list.iter().enumerate() {
+                pos[k][i] = p as u32;
+            }
+        }
+        let cell_offset = |c: usize| -> Option<usize> {
+            let mut off = 0;
+            for (k, i) in ops.dims_of(c).into_iter().enumerate() {
+                let p = pos[k][i];
+                if p == u32::MAX {
+                    return None;
+                }
+                off += p as usize * stride2[md[k]];
+            }
+            Some(off)
+        };
+        let shape = shape_of(region);
+        let total: usize = shape.iter().product();
+        let rank = shape.len();
+        let out = super::mesh_ops::par_ranges(total, |range| {
+            let mut out = Vec::with_capacity(range.len());
+            let mut idx = vec![0usize; rank];
+            let mut cell_idx = vec![0usize; md.len()];
+            for flat in range {
+                if flat % 4096 == 0 && cancel.is_cancelled() {
+                    out.push(f64::NAN);
+                    continue;
+                }
+                let mut r = flat;
+                for d in (0..rank).rev() {
+                    idx[d] = r % shape[d];
+                    r /= shape[d];
+                }
+                // Offset of the non-mesh position in the read block (same
+                // indices: only mesh dimensions were widened).
+                let mut base = 0;
+                for d in 0..rank {
+                    if !md.contains(&d) {
+                        base += idx[d] * stride2[d];
+                    }
+                }
+                for (k, &d) in md.iter().enumerate() {
+                    cell_idx[k] = req[k][idx[d]];
+                }
+                let c = ops.cell_of(&cell_idx);
+                let at = |which: usize, c: usize| -> Option<f64> {
+                    let v = vals[which][base + cell_offset(c)?];
+                    v.is_finite().then_some(v)
+                };
+                out.push(
+                    match op {
+                        MeshOp::Grad { y } => ops
+                            .grad::<1>(c, &|n| at(0, n).map(|v| [v]))
+                            .map(|g| g[y as usize][0]),
+                        MeshOp::GradMag => ops
+                            .grad::<1>(c, &|n| at(0, n).map(|v| [v]))
+                            .map(|g| g[0][0].hypot(g[1][0])),
+                        MeshOp::Div | MeshOp::Vort => ops
+                            .grad::<3>(c, &|n| Some(ops.to_vector(n, at(0, n)?, at(1, n)?)))
+                            .map(|g| ops.div_or_vort(c, g, matches!(op, MeshOp::Vort))),
+                    }
+                    .unwrap_or(f64::NAN),
+                );
+            }
+            out
+        });
+        cancel.check()?;
+        Ok(out)
     }
 
     fn field(

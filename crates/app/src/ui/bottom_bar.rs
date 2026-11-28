@@ -46,6 +46,9 @@ fn timeline(app: &mut FirstLookApp, ui: &mut Ui) {
         }),
         Some(Pane::Scene(s)) => crate::panes::animation_dim(&s.cf, &s.free_dims())
             .map(|d| (d, s.indices[d], s.coords[d].clone())),
+        Some(Pane::Mesh(m)) => m
+            .animation_dim()
+            .map(|d| (d, m.indices[d], m.coords[d].clone())),
         _ => None,
     };
     let Some((d, idx, coord)) = info else {

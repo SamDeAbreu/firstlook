@@ -5,6 +5,7 @@
 mod derive;
 pub mod icons;
 pub mod jobs;
+pub mod mesh_pane;
 pub mod panes;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod remote;
@@ -110,6 +111,17 @@ pub enum Msg {
         key: TileKey,
         result: Result<(Tile, f64), String>,
     },
+    /// A grid's geometry (shared by panes of the same grid).
+    MeshGeom {
+        key: String,
+        result: Result<std::sync::Arc<mesh_pane::MeshGeom>, String>,
+    },
+    /// One plane of values for a mesh pane.
+    MeshValues {
+        pane: PaneId,
+        key: String,
+        result: Result<Vec<f32>, String>,
+    },
     /// Data for a 3-D pane.
     Scene {
         pane: PaneId,
@@ -173,6 +185,11 @@ pub enum Action {
     ToScene(PaneId, scene::SceneKind),
     /// Back from a 3-D view to a map.
     ToMap(PaneId),
+    /// A click on a cell of a curvilinear/unstructured map.
+    PickCell {
+        pane: PaneId,
+        cell: usize,
+    },
     ToggleLink(PaneId),
     RemoveSeries {
         pane: PaneId,
@@ -237,6 +254,9 @@ pub struct FirstLookApp {
     pub(crate) picker: Option<PaneId>,
     /// Animation in progress.
     pub(crate) playback: Option<Playback>,
+    /// Geometries of curvilinear/unstructured grids, by grid.
+    pub(crate) mesh_cache: HashMap<String, std::sync::Arc<mesh_pane::MeshGeom>>,
+    mesh_loading: std::collections::HashSet<String>,
     pub(crate) hover: Option<HoverReadout>,
     pub(crate) opening: Vec<PathBuf>,
     pub(crate) frame_ms: f32,
@@ -295,6 +315,7 @@ impl FirstLookApp {
         if let Some(rs) = cc.wgpu_render_state.as_ref() {
             HeatmapRenderer::install(rs, &colormaps);
             firstlook_render::SceneRenderer::install(rs, &colormaps);
+            firstlook_render::MeshRenderer::install(rs, &colormaps);
             has_gpu = true;
             let info = rs.adapter.get_info();
             log::info!(
@@ -336,6 +357,8 @@ impl FirstLookApp {
             derive: None,
             picker: None,
             playback: None,
+            mesh_cache: HashMap::new(),
+            mesh_loading: Default::default(),
             hover: None,
             opening: Vec::new(),
             frame_ms: 0.0,
@@ -565,7 +588,14 @@ impl FirstLookApp {
             return;
         }
         let two_d = var.dims.iter().filter(|d| d.len > 1).count() >= 2;
-        let pane = if target == Target::AddSeries || !two_d {
+        let mesh = (target != Target::AddSeries)
+            .then(|| firstlook_core::mesh::detect(&meta, &var))
+            .flatten();
+        let pane = if let Some(spec) = mesh {
+            Some(Pane::Mesh(Box::new(mesh_pane::MeshPane::new(
+                dataset, uid, &meta, &var, spec,
+            ))))
+        } else if target == Target::AddSeries || !two_d {
             None
         } else {
             let mut m = MapPane::new(dataset, uid, &meta, &var);
@@ -682,6 +712,163 @@ impl FirstLookApp {
         let (d, p) = (s.dataset, s.var.path.clone());
         self.focused = Some(pane);
         self.plot_variable(d, &p, Target::Focused);
+    }
+
+    /// Start geometry and value reads for mesh panes.
+    fn pump_meshes(&mut self) {
+        let mut geoms = Vec::new();
+        let mut values = Vec::new();
+        for (id, e) in &mut self.panes {
+            let Pane::Mesh(m) = &mut e.pane else { continue };
+            if m.geom.is_none() {
+                let key = m.geom_key();
+                if let Some(g) = self.mesh_cache.get(&key) {
+                    m.geom = Some(g.clone());
+                    m.needs_fit = true;
+                } else if !self.mesh_loading.contains(&key) && m.error.is_none() {
+                    self.mesh_loading.insert(key.clone());
+                    geoms.push((m.dataset, m.spec.clone(), key));
+                }
+                continue;
+            }
+            let key = m.values_key();
+            if m.values_key.as_ref() != Some(&key) && m.loading.as_ref() != Some(&key) {
+                m.loading = Some(key.clone());
+                values.push((*id, m.dataset, key));
+            }
+        }
+        for (dataset, spec, key) in geoms {
+            let Some(ds) = self.dataset(dataset) else {
+                continue;
+            };
+            let (src, meta) = (ds.source.clone(), ds.meta.clone());
+            self.jobs.spawn(move || {
+                let result =
+                    mesh_pane::load_geom(src.as_ref(), &meta, &spec).map(std::sync::Arc::new);
+                Some(Msg::MeshGeom { key, result })
+            });
+        }
+        for (id, dataset, key) in values {
+            let Some(ds) = self.dataset(dataset) else {
+                continue;
+            };
+            let src = ds.source.clone();
+            let Some(Pane::Mesh(m)) = self.panes.get(&id).map(|e| &e.pane) else {
+                continue;
+            };
+            let (var, spec, indices) = (m.var.clone(), m.spec.clone(), m.indices.clone());
+            let Some(g) = m.geom.clone() else { continue };
+            self.jobs.spawn(move || {
+                let result =
+                    mesh_pane::load_values(src.as_ref(), &var, &spec, &g.geometry, &indices);
+                Some(Msg::MeshValues {
+                    pane: id,
+                    key,
+                    result,
+                })
+            });
+        }
+    }
+
+    fn on_mesh_geom(
+        &mut self,
+        key: String,
+        result: Result<std::sync::Arc<mesh_pane::MeshGeom>, String>,
+    ) {
+        self.mesh_loading.remove(&key);
+        match result {
+            Ok(g) => {
+                self.mesh_cache.insert(key, g);
+            }
+            Err(e) => {
+                for p in self.panes.values_mut() {
+                    if let Pane::Mesh(m) = &mut p.pane
+                        && m.geom_key() == key
+                    {
+                        m.error = Some(format!("Could not read the grid: {e}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_mesh_values(&mut self, pane: PaneId, key: String, result: Result<Vec<f32>, String>) {
+        let Some(Pane::Mesh(m)) = self.panes.get_mut(&pane).map(|e| &mut e.pane) else {
+            return;
+        };
+        if m.loading.as_ref() != Some(&key) {
+            return;
+        }
+        m.loading = None;
+        match result {
+            Ok(v) => {
+                let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+                for x in v.iter().filter(|x| x.is_finite()) {
+                    lo = lo.min(*x);
+                    hi = hi.max(*x);
+                }
+                m.stats = (lo <= hi).then_some((lo, hi));
+                m.robust = firstlook_core::stats::quantile_range(&v, 0.02, 0.98, 1 << 18);
+                m.values = Some(mesh_pane::values(v));
+                m.values_key = Some(key);
+            }
+            Err(e) => {
+                m.error = Some(e);
+                m.values_key = Some(key);
+            }
+        }
+    }
+
+    /// Time series at a clicked cell of a mesh pane.
+    fn pick_cell(&mut self, pane: PaneId, cell: usize) {
+        let Some(Pane::Mesh(m)) = self.panes.get(&pane).map(|e| &e.pane) else {
+            return;
+        };
+        let Some(g) = m.geom.clone() else { return };
+        let Some(along) = m.animation_dim() else {
+            self.notify(
+                NoticeKind::Info,
+                format!(
+                    "{} has no other dimension to plot a series along.",
+                    m.var.name
+                ),
+            );
+            return;
+        };
+        let mut fixed = m.indices.clone();
+        for (&d, i) in m.spec.dims.iter().zip(g.geometry.cell_indices(cell)) {
+            fixed[d] = i;
+        }
+        let [lon, lat] = g.geometry.centers[cell];
+        let label = format!(
+            "{} at {:.2}°{}, {:.2}°{}",
+            m.var.name,
+            lat.abs(),
+            if lat >= 0.0 { "N" } else { "S" },
+            lon.abs(),
+            if lon >= 0.0 { "E" } else { "W" }
+        );
+        let (dataset, var, cf) = (m.dataset, m.var.clone(), m.cf.clone());
+        let line = self.line_pane_for(Some(pane));
+        if let Some(id) = self.add_series(
+            line,
+            dataset,
+            &var,
+            cf,
+            along,
+            fixed,
+            SeriesKind::Point,
+            label,
+        ) {
+            let color = self.series_color(line, id);
+            if let Some(Pane::Mesh(m)) = self.panes.get_mut(&pane).map(|e| &mut e.pane) {
+                m.markers.push(mesh_pane::CellMarker {
+                    series: id,
+                    cell,
+                    color,
+                });
+            }
+        }
     }
 
     /// Start reads for 3-D panes whose view changed.
@@ -871,15 +1058,15 @@ impl FirstLookApp {
     }
 
     fn load_map_coords(&mut self, pane: PaneId) {
-        let Some(Pane::Map(m)) = self.panes.get(&pane).map(|e| &e.pane) else {
-            return;
+        let (dataset, dims, var) = match self.panes.get(&pane).map(|e| &e.pane) {
+            Some(Pane::Map(m)) => (m.dataset, m.cf.dims.clone(), m.var.path.clone()),
+            Some(Pane::Mesh(m)) => (m.dataset, m.cf.dims.clone(), m.var.path.clone()),
+            _ => return,
         };
-        let Some(ds) = self.dataset(m.dataset) else {
+        let Some(ds) = self.dataset(dataset) else {
             return;
         };
         let (source, meta) = (ds.source.clone(), ds.meta.clone());
-        let dims = m.cf.dims.clone();
-        let var = m.var.path.clone();
         self.jobs.spawn(move || {
             let coords = dims
                 .iter()
@@ -1070,6 +1257,8 @@ impl FirstLookApp {
                 }
                 Msg::Defined { dataset, result } => self.on_defined(dataset, result),
                 Msg::Scene { pane, key, result } => self.on_scene(pane, key, result),
+                Msg::MeshGeom { key, result } => self.on_mesh_geom(key, result),
+                Msg::MeshValues { pane, key, result } => self.on_mesh_values(pane, key, result),
                 Msg::Removed {
                     dataset,
                     path,
@@ -1081,12 +1270,14 @@ impl FirstLookApp {
                     result,
                 } => self.on_derive_axes(dataset, &var, result),
                 Msg::Coords { pane, var, coords } => {
-                    if let Some(Pane::Map(m)) = self.panes.get_mut(&pane).map(|e| &mut e.pane)
-                        && m.var.path == var
-                    {
-                        m.coords = coords;
-                        m.coords_loaded = true;
-                        m.needs_fit = true;
+                    match self.panes.get_mut(&pane).map(|e| &mut e.pane) {
+                        Some(Pane::Map(m)) if m.var.path == var => {
+                            m.coords = coords;
+                            m.coords_loaded = true;
+                            m.needs_fit = true;
+                        }
+                        Some(Pane::Mesh(m)) if m.var.path == var => m.coords = coords,
+                        _ => {}
                     }
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1169,6 +1360,7 @@ impl FirstLookApp {
                 Action::Close(p) => self.close_pane(p),
                 Action::ToScene(p, kind) => self.open_scene(p, kind),
                 Action::ToMap(p) => self.scene_to_map(p),
+                Action::PickCell { pane, cell } => self.pick_cell(pane, cell),
                 Action::ToggleLink(p) => {
                     if let Some(e) = self.panes.get_mut(&p) {
                         e.linked = !e.linked;
@@ -1339,6 +1531,7 @@ impl FirstLookApp {
             Pane::Map(m) => Some((m.coords.clone(), m.free_dims())),
             Pane::Line(l) => l.primary().map(|s| (s.coords.clone(), s.free_dims())),
             Pane::Scene(s) => Some((s.coords.clone(), s.free_dims())),
+            Pane::Mesh(m) => Some((m.coords.clone(), m.free_dims())),
             Pane::Empty => None,
         }
     }
@@ -1359,6 +1552,9 @@ impl FirstLookApp {
             }
             Some(Pane::Scene(s)) if dim < s.indices.len() => {
                 s.indices[dim] = index.min(s.var.dims[dim].len.saturating_sub(1));
+            }
+            Some(Pane::Mesh(m)) if dim < m.indices.len() => {
+                m.indices[dim] = index.min(m.var.dims[dim].len.saturating_sub(1));
             }
             _ => {}
         }
@@ -1400,6 +1596,7 @@ impl FirstLookApp {
                 .primary()
                 .and_then(|s| s.fixed.get(dim).map(|&i| (i, s.var.dims[dim].len))),
             Some(Pane::Scene(s)) => s.indices.get(dim).map(|&i| (i, s.var.dims[dim].len)),
+            Some(Pane::Mesh(m)) => m.indices.get(dim).map(|&i| (i, m.var.dims[dim].len)),
             _ => None,
         };
         if let Some((i, n)) = cur {
@@ -1469,6 +1666,7 @@ impl FirstLookApp {
         let dim = match self.panes.get(&pane).map(|e| &e.pane) {
             Some(Pane::Map(m)) => m.animation_dim(),
             Some(Pane::Scene(s)) => panes::animation_dim(&s.cf, &s.free_dims()),
+            Some(Pane::Mesh(m)) => m.animation_dim(),
             Some(Pane::Line(l)) => l.primary().and_then(|s| {
                 let free = s.free_dims();
                 panes::animation_dim(&s.cf, &free)
@@ -1509,6 +1707,7 @@ impl FirstLookApp {
                 }
             },
             Pane::Scene(s) => (s.indices[pb.dim], s.var.dims[pb.dim].len),
+            Pane::Mesh(m) => (m.indices[pb.dim], m.var.dims[pb.dim].len),
             Pane::Empty => {
                 self.playback = None;
                 return;
@@ -1543,6 +1742,7 @@ impl FirstLookApp {
                 Pane::Map(m) => m.ready_ahead >= 1,
                 // 3-D panes read each step whole: wait until it is in.
                 Pane::Scene(s) => s.loading.is_none(),
+                Pane::Mesh(m) => m.loading.is_none(),
                 _ => true,
             });
         if ready {
@@ -1732,6 +1932,7 @@ impl eframe::App for FirstLookApp {
         self.request_series();
         self.pump_tiles();
         self.pump_scenes();
+        self.pump_meshes();
         self.store.end_frame();
         #[cfg(not(target_arch = "wasm32"))]
         self.remote_tick();

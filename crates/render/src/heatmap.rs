@@ -157,7 +157,7 @@ impl HeatmapRenderer {
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("heatmap.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/heatmap.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(heatmap_source().into()),
         });
         let shared_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("heatmap shared"),
@@ -442,6 +442,15 @@ impl HeatmapRenderer {
     }
 }
 
+/// The heatmap shader with the shared projection functions.
+pub(crate) fn heatmap_source() -> String {
+    format!(
+        "{}\n{}",
+        include_str!("shaders/heatmap.wgsl"),
+        include_str!("shaders/projection.wgsl")
+    )
+}
+
 fn make_lut(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -678,7 +687,7 @@ mod tests {
 
     #[test]
     fn shader_parses_and_validates() {
-        let src = include_str!("shaders/heatmap.wgsl");
+        let src = &super::heatmap_source();
         let module = naga::front::wgsl::parse_str(src).expect("WGSL parses");
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),

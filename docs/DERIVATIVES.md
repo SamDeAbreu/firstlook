@@ -18,7 +18,7 @@ FirstLook will compute nth-order spatial and temporal derivatives, gradients, di
 
 1. **Finite differences are the default** for every derivative. Centred stencils of 2nd order, with a 4th-order option, use the true coordinate spacing. They become one-sided at domain edges and next to missing values, and repeated or mixed derivatives compose. This fits lazy and remote reading: a derivative request reads the visible window plus a halo of n to 2n cells, so it stays fast on 10+ GB files and over SSH.
 2. **Spectral is optional and offered only when it is valid**: a periodic, uniformly spaced axis with no missing values in the slice. Global longitude on a regular grid and periodic simulation boxes qualify. When it is selected, FirstLook reads the whole axis, applies the FFT derivative with an optional spectral filter, and says so in the plot title. It is never chosen automatically when it isn't valid.
-3. **Spherical geometry.** On longitude/latitude grids, derivatives are taken in metres on the sphere (a·cos φ·dλ east, a·dφ north, with a = 6,371,229 m by default and overridable). Divergence and curl include the metric terms. Curvilinear grids use their 2-D coordinates through the chain rule (milestone 7).
+3. **Spherical geometry.** On longitude/latitude grids, derivatives are taken in metres on the sphere (a·cos φ·dλ east, a·dφ north, with a = 6,371,229 m by default and overridable). Divergence and curl include the metric terms. Curvilinear and unstructured grids use a per-cell least-squares fit instead (milestone 7, below).
 4. **Curl.**
    - Vertical vorticity ζ = ∂v/∂x − ∂u/∂y comes from any pair of horizontal vector components. FirstLook pairs u and v automatically through `standard_name` (eastward/northward wind, current, stress) and also lets you pick them by hand.
    - The full 3-D curl is available when a vertical component and a vertical coordinate exist.
@@ -82,3 +82,59 @@ Inputs pass through the block cache as 32-bit floats, as most files store them. 
 ### Performance
 
 Derived variables are computed block by block on the tile workers. Each block reads its input blocks, plus halo blocks, through the shared block cache. On the benchmark machine, the cold overview of ∂/∂x of the 800 MB-per-step plane takes 2.8 s (first tile 0.28 s), against 1.2 s for the field itself (see [BENCHMARKS.md](BENCHMARKS.md)). For remote files the agent computes derived variables next to the data, so only tiles cross the network.
+
+## As built (milestone 7): curvilinear and unstructured grids
+
+On grids whose cells are not a longitude × latitude product (curvilinear ocean grids such as ROMS and NEMO, cubed-sphere tiles, UGRID, MPAS and ICON meshes), the dimensions only index the cells. A derivative "along `nCells`" or "along `xi_rho`" therefore has no physical meaning, so FirstLook refuses it and explains why. The gradient, |∇f|, divergence, vorticity and the vertical component of the curl are taken over the cells instead. Derivatives along the other dimensions (time, level) work as before.
+
+The code is in `crates/core/src/analysis/mesh_ops.rs`. The tests are in `crates/core/tests/meshes.rs` and `public_samples.rs`.
+
+### Method
+
+For each cell, its neighbours are the cells sharing a corner with it:
+- **Curvilinear grids:** the 8 surrounding cells, plus cells across cubed-sphere tile edges, matched by their snapped shared corners.
+- **Unstructured meshes:** cells found through the connectivity or the bounds.
+
+Each neighbour is placed in the cell's tangent plane, in metres east and north, by gnomonic projection. A weighted least-squares fit (weights 1/distance²) of f(neighbour) − f(cell) then gives the gradient:
+- **Quadratic fit** (5 unknowns), when the cell has 6 or more neighbours. This keeps the gradient second-order accurate on irregular and skewed stencils.
+- **Linear fit**, otherwise.
+
+The fit's weights are computed once per grid and kept (12 bytes per neighbour entry with the neighbour list, so about 170 bytes per triangle cell with 12 neighbours; a 20-million-cell ICON grid needs about 3.5 GB on the agent). After that, each plane costs one sparse product per field.
+
+| Situation | What happens |
+|---|---|
+| Missing neighbours (land, masks) | The fit is redone over the neighbours that have values |
+| Neighbours on a line (a one-cell-wide channel or inlet) | The gradient across the channel is unknown, so the cell is missing; the spread across must be at least 5 % of the spread along |
+| Too few neighbours | Missing |
+
+**Vector operators.** u and v are taken as eastward and northward components at the cell centres. They are turned into 3-D vectors (u ê + v n̂), each Cartesian component's gradient is fitted, and the result is projected back onto the cell's tangent plane:
+- div = ê·∂V/∂x + n̂·∂V/∂y
+- ζ = n̂·∂V/∂x − ê·∂V/∂y
+
+This is the covariant derivative on the sphere. It equals the usual metric terms (div = ∂u/∂x + ∂v/∂y − v tan φ / a, ζ = ∂v/∂x − ∂u/∂y + u tan φ / a), but has no pole singularity, so cells at or around a pole are handled like any other.
+
+Grid-relative vectors are not rotated yet: ROMS u/v on a rotated grid, and staggered u/v points, which have different shapes. FirstLook pairs only same-shape eastward/northward components.
+
+### Accuracy
+
+The synthetic files from `scripts/gen_meshes.py` hold the Rossby–Haurwitz wave (Williamson et al. 1992, test case 6) and a smooth scalar. Each grid type has a test:
+
+| Grid (test file) | Cells | ζ relative RMS error | ∂T/∂x, ∂T/∂y relative RMS error | div / ζ (exactly 0) |
+|---|---|---|---|---|
+| UGRID triangles | 5,120 | 2.0 % | 1.4 %, 0.5 % | 0.04 % |
+| ICON triangles (cell bounds) | 5,120 | 2.0 % | 1.4 %, 0.5 % | 0.04 % |
+| MPAS hexagons/pentagons | 2,562 | 2.3 % | 1.6 %, 0.6 % | 0.03 % |
+| Cubed sphere, 6 × 24 × 24 | 3,456 | 2.1 % | 1.5 %, 0.6 % | 0.1 % |
+
+These grids are coarse: about 300 km between cell centres. One refinement (spacing halved) cuts every error by 4.0× on every grid, which confirms second-order convergence. At three refinements (about 40 km) the vorticity error is 0.04 %. To repeat this:
+
+```bash
+python3 scripts/gen_meshes.py /tmp/finer --level 5 --cube 48
+FIRSTLOOK_MESH_DATA=/tmp/finer cargo test -p firstlook-core --test meshes -- --nocapture
+```
+
+On the ROMS sample (land masked, 0.65–3 km cells), |∇ζ| is defined for more than 95 % of water cells and stays below 10⁻⁴. One-cell channels are left missing rather than given spurious values; before that check existed, they gave values of 10⁻².
+
+### Performance
+
+On a 4-core machine with 327,680 triangles, the stencils are built and the first vorticity plane computed in 0.6 s; further planes take about 0.25 s. Stencils are built once per grid, in parallel, and shared by every derived variable on that grid. A point time series reads only the picked cell and its neighbours. For remote files all of this runs on the agent.

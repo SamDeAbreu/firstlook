@@ -1,0 +1,226 @@
+//! Map panes for curvilinear and unstructured grids: the cells are drawn as
+//! polygons through a map projection (`firstlook_render::MeshRenderer`).
+
+use crate::panes::animation_dim;
+use crate::state::{ColorSettings, DatasetId};
+use egui::Color32;
+use firstlook_core::Variable;
+use firstlook_core::cf::VarCf;
+use firstlook_core::coords::Coord;
+use firstlook_core::mesh::{MeshGeometry, MeshSpec};
+use firstlook_core::model::DatasetMeta;
+use firstlook_render::{MeshTriangles, MeshValues, ProjParams, Projection};
+use std::sync::Arc;
+
+/// Most cells drawn: larger curvilinear grids are thinned.
+pub const MAX_CELLS: usize = 2_000_000;
+
+/// A grid's geometry with its triangles, shared by panes of the same grid.
+pub struct MeshGeom {
+    pub geometry: MeshGeometry,
+    pub triangles: MeshTriangles,
+}
+
+/// A picked cell, drawn as a marker.
+#[derive(Debug, Clone, Copy)]
+pub struct CellMarker {
+    pub series: u64,
+    pub cell: usize,
+    pub color: Color32,
+}
+
+pub struct MeshPane {
+    pub dataset: DatasetId,
+    pub source_uid: u64,
+    pub var: Variable,
+    pub cf: VarCf,
+    pub coords: Vec<Coord>,
+    pub spec: MeshSpec,
+    pub indices: Vec<usize>,
+    pub geom: Option<Arc<MeshGeom>>,
+    pub geom_loading: bool,
+    pub values: Option<MeshValues>,
+    pub values_key: Option<String>,
+    pub loading: Option<String>,
+    pub color: ColorSettings,
+    pub range: (f64, f64),
+    pub stats: Option<(f32, f32)>,
+    pub robust: Option<(f64, f64)>,
+    pub projection: ProjParams,
+    pub geo_view: Option<crate::panes::GeoView>,
+    pub geo_target: Option<crate::panes::GeoView>,
+    pub needs_fit: bool,
+    /// Pane size at the last frame, to keep the view when it changes.
+    pub last_size: Option<egui::Vec2>,
+    pub coastlines: bool,
+    pub graticule: bool,
+    pub markers: Vec<CellMarker>,
+    pub error: Option<String>,
+}
+
+impl MeshPane {
+    pub fn new(
+        dataset: DatasetId,
+        source_uid: u64,
+        meta: &DatasetMeta,
+        var: &Variable,
+        spec: MeshSpec,
+    ) -> MeshPane {
+        let cf = VarCf::analyze(meta, var);
+        let coords = cf.dims.iter().cloned().map(Coord::index_only).collect();
+        let mut color = ColorSettings::default();
+        if crate::panes::is_signed(var) {
+            color.cmap = "balance".into();
+            color.symmetric = true;
+        }
+        MeshPane {
+            dataset,
+            source_uid,
+            var: var.clone(),
+            cf,
+            coords,
+            spec,
+            indices: vec![0; var.ndim()],
+            geom: None,
+            geom_loading: false,
+            values: None,
+            values_key: None,
+            loading: None,
+            color,
+            range: (0.0, 1.0),
+            stats: None,
+            robust: None,
+            projection: ProjParams::new(Projection::PlateCarree),
+            geo_view: None,
+            geo_target: None,
+            needs_fit: true,
+            last_size: None,
+            coastlines: true,
+            graticule: true,
+            markers: vec![],
+            error: None,
+        }
+    }
+
+    /// Identifies the grid (for the geometry cache).
+    pub fn geom_key(&self) -> String {
+        format!(
+            "{}|{}|{}|{:?}|{:?}",
+            self.source_uid,
+            self.spec.lon,
+            self.spec.lat,
+            self.spec.lon_bnds,
+            self.spec.conn.as_ref().map(|c| &c.cells)
+        )
+    }
+
+    /// Identifies the plane of values shown.
+    pub fn values_key(&self) -> String {
+        let fixed: Vec<usize> = (0..self.var.ndim())
+            .filter(|d| !self.spec.dims.contains(d))
+            .map(|d| self.indices[d])
+            .collect();
+        format!("{}|{:?}", self.var.path, fixed)
+    }
+
+    pub fn free_dims(&self) -> Vec<usize> {
+        (0..self.var.ndim())
+            .filter(|d| !self.spec.dims.contains(d))
+            .collect()
+    }
+
+    pub fn animation_dim(&self) -> Option<usize> {
+        animation_dim(&self.cf, &self.free_dims())
+    }
+
+    pub fn title(&self) -> String {
+        self.var.name.clone()
+    }
+
+    /// The extent of the cells in plane coordinates, fitted to `rect`.
+    pub fn fit(&self, rect: egui::Rect) -> crate::panes::GeoView {
+        let p = &self.projection;
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        if let Some(g) = &self.geom {
+            let step = (g.geometry.ncells / 20_000).max(1);
+            for c in (0..g.geometry.ncells).step_by(step) {
+                let [lon, lat] = g.geometry.centers[c];
+                if let Some(q) = p.forward(lon, lat) {
+                    x0 = x0.min(q[0]);
+                    x1 = x1.max(q[0]);
+                    y0 = y0.min(q[1]);
+                    y1 = y1.max(q[1]);
+                }
+            }
+        }
+        if !(x1 > x0 && y1 > y0) {
+            let e = p.extent();
+            (x0, y0, x1, y1) = (e[0], e[1], e[2], e[3]);
+        }
+        let (w, h) = (rect.width().max(1.0) as f64, rect.height().max(1.0) as f64);
+        crate::panes::GeoView {
+            center: [(x0 + x1) / 2.0, (y0 + y1) / 2.0],
+            scale: ((x1 - x0) / w).max((y1 - y0) / h) * 1.08,
+        }
+    }
+}
+
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 50);
+
+pub fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Read a grid's geometry and triangulate its cells.
+pub fn load_geom(
+    src: &dyn firstlook_core::DataSource,
+    meta: &DatasetMeta,
+    spec: &MeshSpec,
+) -> Result<MeshGeom, String> {
+    let g = firstlook_core::mesh::load(
+        src,
+        meta,
+        spec,
+        MAX_CELLS,
+        &firstlook_core::CancelToken::new(),
+    )
+    .map_err(|e| e.to_string())?;
+    let triangles = MeshTriangles::from_polygons(
+        next_id(),
+        g.ncells,
+        |c| g.polygon(c).to_vec(),
+        |c| g.centers[c][0] as f32,
+    );
+    Ok(MeshGeom {
+        geometry: g,
+        triangles,
+    })
+}
+
+/// Read one plane of values (cells in geometry order).
+pub fn load_values(
+    src: &dyn firstlook_core::DataSource,
+    var: &Variable,
+    spec: &MeshSpec,
+    geom: &MeshGeometry,
+    indices: &[usize],
+) -> Result<Vec<f32>, String> {
+    let slab = geom.slab(spec, var, indices);
+    let a = firstlook_core::coords::read_decoded_f32(
+        src,
+        var,
+        &slab,
+        &firstlook_core::CancelToken::new(),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut v = a.data.to_vec();
+    v.resize(geom.ncells, f32::NAN);
+    Ok(v)
+}
+
+pub fn values(data: Vec<f32>) -> MeshValues {
+    MeshValues {
+        version: next_id(),
+        data: data.into(),
+    }
+}

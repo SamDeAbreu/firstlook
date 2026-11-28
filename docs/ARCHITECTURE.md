@@ -74,6 +74,33 @@ screen pixel ──GeoView──▶ map-plane point ──inverse projection─�
 - **Interaction.** Hover, picks and area selections go through the same screen → (lon, lat) → cell path.
 - **Unprojected grids.** These keep the index-space view (axes in coordinate values). Coastlines are mapped into it through the same lookup.
 
+## Curvilinear and unstructured grids
+
+`core::mesh::detect` recognises a variable whose horizontal cells are not a longitude × latitude product:
+
+| Kind | Recognised by |
+|---|---|
+| Curvilinear | 2-D (or tiled 3-D) longitude/latitude in `coordinates`; six square tiles are reported as a cubed sphere |
+| UGRID | a `mesh` attribute naming a topology with `face_node_connectivity`; face values |
+| MPAS | `nCells` with `lonCell`, `latCell`, `verticesOnCell`, `nEdgesOnCell`, `lonVertex`, `latVertex` |
+| Cell bounds (ICON, FESOM, CF) | 1-D longitude/latitude in `coordinates` with 2-D `bounds` |
+
+`core::mesh::load` turns the grid into a `MeshGeometry`:
+- **Cell centres.**
+- **One polygon per cell in longitude/latitude**, unwrapped around the centre. A corner at a pole is split in two, and a cell around a pole is closed along it, so every polygon covers its cell on a plate carrée.
+- **Neighbours**, from shared corners.
+- **Bins** for point lookup.
+
+Curvilinear grids without bounds get corners by averaging the four surrounding centres as 3-D unit vectors, which stays valid over the poles. On cubed spheres, corners along tile edges are snapped together, so tiles meet without cracks and cells become neighbours across tile edges. Grids above 2 million cells are thinned for display only; derivatives always use the full grid.
+
+A mesh pane (`mesh_pane.rs`, `ui/mesh_view.rs`) reads one whole plane of values per step (thinned the same way) and draws it with `render::mesh::MeshRenderer`:
+- **Triangulation.** The polygons are fanned into triangles once per grid.
+- **Projection.** The vertex shader projects each corner forward with the shared WGSL projection code (`shaders/projection.wgsl`, the same formulas the heatmap shader inverts).
+- **Values.** Values sit in a 4096-wide float texture indexed by cell. Normalisation and colormap work as in the heatmap.
+- **Wrap-around.** For cylindrical and pseudo-cylindrical projections, the mesh is drawn three times, shifted by ±360°. The fragment shader discards anything outside the map, so cells crossing the antimeridian appear on both sides.
+
+Hover and picks invert the projection on the CPU and find the cell with `MeshGeometry::cell_at`. A click plots that cell's time series; the hover card outlines the cell and lists its indices.
+
 ## 3-D views
 
 A volume, surface or point-cloud pane (`scene.rs`, `ui/scene_view.rs`) reads its data once per view on a background job. It reads a downsampled hyperslab through `read_decoded_f32`, so derived variables and remote files work unchanged. The data is then reordered to east, north and up: depth and pressure axes are flipped, as are descending coordinates. `render::scene::SceneRenderer` draws each pane in `prepare` into its own offscreen color and depth texture, then blits that image into egui's pass, so 3-D content gets depth testing without a depth buffer in egui's render pass.
@@ -116,6 +143,8 @@ FirstLookApp ── Derive dialog ── DerivedSpec (serde) ── DataSource::
 Evaluating per block gives the same values as evaluating the whole field. The coordinates behind each dimension (`geometry.rs`) are read once per variable: radians on the sphere, metres, pascals, or calendar-aware time.
 
 `RemoteSource::define` sends the spec to the agent, adds the returned `Variable` to its metadata, and records the spec. After a reconnect it defines everything again on the new agent before the next read. Differences between files open the second file through a `Resolver`: `open_path` on the machine holding the data.
+
+Derivatives on curvilinear and unstructured grids are least-squares fits over each cell's neighbours (`analysis/mesh_ops.rs`). The stencils are built once per grid and shared. A request reads the requested cells and their neighbours, so a point series stays cheap. See [DERIVATIVES.md](DERIVATIVES.md).
 
 ## Remote mode
 

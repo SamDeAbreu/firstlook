@@ -12,6 +12,7 @@ pub mod cache;
 pub mod cf;
 pub mod coords;
 pub mod error;
+pub mod mesh;
 pub mod model;
 pub mod open;
 pub mod selection;

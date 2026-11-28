@@ -9,6 +9,7 @@
 
 pub mod fd;
 mod geometry;
+mod mesh_ops;
 mod source;
 pub mod spectral;
 pub mod units;

@@ -52,6 +52,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
         }
         Pane::Line(l) => line_controls(ui, id, l, &mut actions),
         Pane::Scene(s) => scene_controls(ui, id, s, &registry, meta.as_deref(), &mut actions),
+        Pane::Mesh(m) => mesh_controls(ui, id, m, &registry, &mut actions),
         Pane::Empty => {
             ui.label(RichText::new("Empty pane").strong());
             ui.label(RichText::new("Click a variable in the Data panel to show it here. Right-click a variable to open it in a new pane.").weak());
@@ -134,6 +135,101 @@ fn plot_type_map(
             });
     });
     to_line
+}
+
+/// Controls of a curvilinear/unstructured map.
+fn mesh_controls(
+    ui: &mut Ui,
+    id: PaneId,
+    m: &mut crate::mesh_pane::MeshPane,
+    registry: &ColormapRegistry,
+    actions: &mut Vec<Action>,
+) {
+    ui.label(RichText::new(m.var.display_name()).strong().size(14.5));
+    ui.label(RichText::new(&m.var.path).weak().small());
+    if let Some(g) = &m.geom {
+        ui.label(
+            RichText::new(format!(
+                "{} · {} cells{}",
+                m.spec.kind.label(),
+                g.geometry.ncells,
+                if g.geometry.stride.iter().any(|s| *s > 1) {
+                    " (thinned to fit the GPU)"
+                } else {
+                    ""
+                }
+            ))
+            .weak()
+            .small(),
+        );
+    }
+    ui.add_space(4.0);
+    section(ui, "Map", true, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Projection");
+            let mut pick = None;
+            egui::ComboBox::from_id_salt("mesh_proj")
+                .width(180.0)
+                .height(400.0)
+                .selected_text(m.projection.proj.label())
+                .show_ui(ui, |ui| {
+                    for p in Projection::ALL {
+                        if ui
+                            .selectable_label(m.projection.proj == p, p.label())
+                            .clicked()
+                        {
+                            pick = Some(p);
+                        }
+                    }
+                });
+            if let Some(p) = pick {
+                m.projection = ProjParams {
+                    lon0: m.projection.lon0,
+                    ..ProjParams::new(p)
+                };
+                m.geo_view = None;
+                m.needs_fit = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Centre");
+            let mut changed = ui
+                .add(
+                    egui::DragValue::new(&mut m.projection.lon0)
+                        .range(-180.0..=180.0)
+                        .suffix("° lon"),
+                )
+                .changed();
+            if m.projection.proj.uses_lat0() {
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut m.projection.lat0)
+                            .range(-90.0..=90.0)
+                            .suffix("° lat"),
+                    )
+                    .changed();
+            }
+            if changed && !m.projection.proj.rotates() {
+                m.needs_fit = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut m.coastlines, "Coastlines");
+            ui.checkbox(&mut m.graticule, "Graticule");
+        });
+        ui.label(RichText::new("Click a cell for its time series. Drag to pan (or turn the globe), scroll to zoom.").weak().small());
+    });
+    let names: Vec<String> = m.cf.dims.iter().map(|d| d.dim.clone()).collect();
+    dims(
+        ui,
+        id,
+        &names,
+        &m.coords,
+        &m.free_dims(),
+        &m.indices,
+        actions,
+    );
+    color(ui, registry, &mut m.color, m.range);
 }
 
 /// A third dimension longer than one is needed for a volume.
@@ -608,6 +704,7 @@ fn map_projection(m: &mut MapPane, ui: &mut Ui) {
                 let mut pick: Option<Option<Projection>> = None;
                 egui::ComboBox::from_id_salt("projection")
                     .width(180.0)
+                    .height(400.0)
                     .selected_text(label)
                     .show_ui(ui, |ui| {
                         if ui

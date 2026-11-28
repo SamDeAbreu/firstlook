@@ -89,6 +89,9 @@ pub struct DeriveForm {
     /// Dimensions where spectral derivatives are valid (periodic, uniform);
     /// `None` while the coordinates load.
     pub spectral_ok: Option<Vec<String>>,
+    /// On a curvilinear or unstructured grid: its name and the dimensions
+    /// indexing its cells (horizontal derivatives are taken over the cells).
+    pub mesh: Option<(String, Vec<String>)>,
     pub error: Option<String>,
     pub busy: bool,
 }
@@ -121,15 +124,36 @@ impl DeriveForm {
         let (u, vv, w) =
             guess_vector(&ds.meta, var).unwrap_or((var.to_string(), var.to_string(), None));
         let conv = conversions_for(v.units());
+        let mesh = firstlook_core::mesh::detect(&ds.meta, v).map(|m| {
+            (
+                m.kind.label().to_string(),
+                m.dims.iter().map(|&d| dims[d].clone()).collect::<Vec<_>>(),
+            )
+        });
+        // On a mesh, x and y are the cells; steps go along the other dims.
+        let (x, y) = if mesh.is_some() {
+            (String::new(), String::new())
+        } else {
+            (x, y)
+        };
+        let first_step = match &mesh {
+            Some((_, md)) => dims
+                .iter()
+                .find(|d| !md.contains(d))
+                .cloned()
+                .unwrap_or_default(),
+            None => x.clone(),
+        };
+        let vector = guess_vector(&ds.meta, var).is_some();
         Some(DeriveForm {
             dataset,
             var: var.to_string(),
-            kind: if guess_vector(&ds.meta, var).is_some() {
-                Kind::Vorticity
-            } else {
-                Kind::Derivative
+            kind: match (vector, mesh.is_some()) {
+                (true, _) => Kind::Vorticity,
+                (false, true) => Kind::GradMag,
+                (false, false) => Kind::Derivative,
             },
-            steps: vec![(x.clone(), 1)],
+            steps: vec![(first_step, 1)],
             spectral: false,
             filter: false,
             accuracy: 2,
@@ -147,6 +171,7 @@ impl DeriveForm {
             units: conv.first().map(|c| c.0.to_string()).unwrap_or_default(),
             name: String::new(),
             spectral_ok: None,
+            mesh,
             error: None,
             busy: false,
         })
@@ -478,6 +503,13 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
         return;
     };
     let dims: Vec<String> = var.dims.iter().map(|d| d.name.clone()).collect();
+    let mesh = app.derive.as_ref().and_then(|f| f.mesh.clone());
+    // Derivative steps cannot run along the dimensions indexing mesh cells.
+    let step_dims: Vec<String> = dims
+        .iter()
+        .filter(|d| !mesh.as_ref().is_some_and(|(_, md)| md.contains(d)))
+        .cloned()
+        .collect();
     let same_shape: Vec<String> = meta
         .all_variables()
         .filter(|v| v.shape() == var.shape() && v.dtype.is_numeric())
@@ -530,11 +562,14 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                 .selected_text(f.kind.label())
                 .show_ui(ui, |ui| {
                     for k in Kind::ALL {
+                        if mesh.is_some() && (k == Kind::Curl || (k == Kind::Derivative && step_dims.is_empty())) {
+                            continue;
+                        }
                         ui.selectable_value(&mut f.kind, k, k.label());
                     }
                 });
             ui.add_space(6.0);
-            let dim_combo = |ui: &mut egui::Ui, id: &str, value: &mut String, allow_none: bool| {
+            let dim_combo_in = |ui: &mut egui::Ui, id: &str, value: &mut String, allow_none: bool, dims: &[String]| {
                 egui::ComboBox::from_id_salt(id)
                     .width(120.0)
                     .selected_text(if value.is_empty() { "—".to_string() } else { value.clone() })
@@ -542,10 +577,23 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                         if allow_none {
                             ui.selectable_value(value, String::new(), "—");
                         }
-                        for d in &dims {
+                        for d in dims {
                             ui.selectable_value(value, d.clone(), d);
                         }
                     });
+            };
+            let dim_combo = |ui: &mut egui::Ui, id: &str, value: &mut String, allow_none: bool| dim_combo_in(ui, id, value, allow_none, &dims);
+            let mesh_note = |ui: &mut egui::Ui| {
+                if let Some((label, md)) = &mesh {
+                    ui.label(
+                        RichText::new(format!(
+                            "Over the cells of the {label} ({}): a least-squares fit to each cell's neighbours, east and north in metres.",
+                            md.join(", ")
+                        ))
+                        .weak()
+                        .small(),
+                    );
+                }
             };
             let var_combo = |ui: &mut egui::Ui, id: &str, value: &mut String| {
                 egui::ComboBox::from_id_salt(id)
@@ -564,7 +612,7 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                     for (i, (d, o)) in f.steps.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
                             ui.label(if i == 0 { "∂ along" } else { "then ∂ along" });
-                            dim_combo(ui, &format!("step_dim_{i}"), d, false);
+                            dim_combo_in(ui, &format!("step_dim_{i}"), d, false, &step_dims);
                             ui.label("order");
                             ui.add(egui::DragValue::new(o).range(1..=8));
                             if n > 1 && crate::icons::small(ui, crate::icons::Icon::Close, "Remove this step").clicked() {
@@ -581,8 +629,8 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                             .on_hover_text("e.g. ∂²/∂x∂t: one step along x, one along time")
                             .clicked()
                     {
-                        let next = dims.iter().find(|d| !f.steps.iter().any(|s| &s.0 == *d)).cloned();
-                        f.steps.push((next.unwrap_or_else(|| dims[0].clone()), 1));
+                        let next = step_dims.iter().find(|d| !f.steps.iter().any(|s| &s.0 == *d)).cloned();
+                        f.steps.push((next.unwrap_or_else(|| step_dims[0].clone()), 1));
                     }
                     ui.add_space(4.0);
                     let spectral_valid = f
@@ -610,13 +658,17 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                     !f.spectral
                 }
                 Kind::GradX | Kind::GradY | Kind::GradMag => {
-                    ui.horizontal(|ui| {
-                        ui.label("x");
-                        dim_combo(ui, "gx", &mut f.x, false);
-                        ui.label("y");
-                        dim_combo(ui, "gy", &mut f.y, false);
-                    });
-                    true
+                    if mesh.is_some() {
+                        mesh_note(ui);
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label("x");
+                            dim_combo(ui, "gx", &mut f.x, false);
+                            ui.label("y");
+                            dim_combo(ui, "gy", &mut f.y, false);
+                        });
+                    }
+                    mesh.is_none()
                 }
                 Kind::Divergence | Kind::Vorticity | Kind::Curl => {
                     egui::Grid::new("vec_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
@@ -631,12 +683,14 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                             var_combo(ui, "vw", &mut f.w);
                             ui.end_row();
                         }
-                        ui.label("x, y dimensions");
-                        ui.horizontal(|ui| {
-                            dim_combo(ui, "vx", &mut f.x, false);
-                            dim_combo(ui, "vy", &mut f.y, false);
-                        });
-                        ui.end_row();
+                        if mesh.is_none() {
+                            ui.label("x, y dimensions");
+                            ui.horizontal(|ui| {
+                                dim_combo(ui, "vx", &mut f.x, false);
+                                dim_combo(ui, "vy", &mut f.y, false);
+                            });
+                            ui.end_row();
+                        }
                         if f.kind == Kind::Curl {
                             ui.label("Vertical dimension");
                             dim_combo(ui, "vz", &mut f.z, true);
@@ -650,12 +704,15 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                             ui.end_row();
                         }
                     });
-                    if f.kind == Kind::Curl {
+                    if mesh.is_some() {
+                        mesh_note(ui);
+                        ui.label(RichText::new("u and v must be eastward and northward components at the cell centres; the spherical metric terms are included.").weak().small());
+                    } else if f.kind == Kind::Curl {
                         ui.label(RichText::new("Shallow-atmosphere approximation on the sphere. The vertical derivative is taken in the vertical coordinate's units (Pa on pressure levels).").weak().small());
                     } else {
                         ui.label(RichText::new("On longitude/latitude grids the spherical metric terms are included.").weak().small());
                     }
-                    true
+                    mesh.is_none()
                 }
                 Kind::Mean | Kind::Anomaly => {
                     ui.horizontal(|ui| {

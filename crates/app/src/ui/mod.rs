@@ -12,6 +12,7 @@ mod hover;
 pub(crate) mod layout;
 pub(crate) mod line_view;
 mod map_view;
+mod mesh_view;
 mod notices;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod remote_ui;

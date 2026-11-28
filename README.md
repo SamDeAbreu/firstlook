@@ -4,7 +4,7 @@ A fast, GPU-rendered viewer for NetCDF and HDF5 data: climate and ocean model ou
 
 FirstLook's features, layout and visual design are modeled on [Octant](https://github.com/ndvis/octant) (see [NOTICE](NOTICE)). It is written in Rust with [egui](https://github.com/emilk/egui) and [wgpu](https://wgpu.rs/), and statically links netCDF-C and HDF5, so the binaries need no separately installed libraries.
 
-> **Status: milestone 6 of 9.** Local files open and browse instantly, large fields load progressively at screen resolution through a bounded cache, and several plots share one window: maps, time series picked from them, and area means. **Remote mode** connects to a cluster over SSH, starts a data agent on a compute node through Slurm, and plots files that never leave the cluster. **Analysis** derives new variables on the fly: derivatives of any order along any axis, mixed partials, gradient, divergence, vorticity and 3-D curl on the sphere, means, anomalies, differences between runs, and unit conversions. **Maps** use eight projections or a globe with coastlines, 270 colormaps, overlays, and buffered animation. **3-D views** show volumes, surfaces and point clouds. See the [roadmap](#roadmap).
+> **Status: milestone 7 of 9.** Local files open and browse instantly, large fields load progressively at screen resolution through a bounded cache, and several plots share one window: maps, time series picked from them, and area means. **Remote mode** connects to a cluster over SSH, starts a data agent on a compute node through Slurm, and plots files that never leave the cluster. **Analysis** derives new variables on the fly: derivatives of any order along any axis, mixed partials, gradient, divergence, vorticity and 3-D curl on the sphere, means, anomalies, differences between runs, and unit conversions. **Maps** use eight projections or a globe with coastlines, 270 colormaps, overlays, and buffered animation. **3-D views** show volumes, surfaces and point clouds. **Curvilinear and unstructured grids** (ROMS/NEMO-style ocean grids, cubed spheres, UGRID, MPAS, ICON) are drawn cell by cell on any projection, with derivatives computed on the cells. See the [roadmap](#roadmap).
 
 ![FirstLook: two linked maps, a picked point and an area mean, with their time series](docs/screenshots/m2-multipane.png)
 
@@ -16,11 +16,13 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
 
 ![A 3-D ocean temperature field rendered as a volume, with the opacity curve editor](docs/screenshots/m6-volume.png)
 
+![Vorticity derived on an MPAS mesh (right) beside the exact field (left), on the globe](docs/screenshots/m7-mpas-vorticity.png)
+
 ## What works now
 
 - **Files**: NetCDF-3 (classic, 64-bit offset, CDF5), NetCDF-4, and plain HDF5. Open them from the command line, with **Open** (Ctrl+O), by dragging them onto the window, by pasting a path into the top bar, or from **Recent**. You can have several files open at once.
 - **Data tree** (left panel): groups, data variables and coordinates, with a search box that also matches attributes. The details pane lists dimensions, shape, dtype, chunk shape, compression filters, uncompressed size, and every variable and global attribute.
-- **CF conventions**: `scale_factor`/`add_offset`, `_FillValue`, `missing_value`, `valid_min`/`valid_max`/`valid_range`, `_Unsigned`, and netCDF's default fill. Time decoding supports every CF calendar (`standard`/`gregorian` with the 1582 switch, `proleptic_gregorian`, `julian`, `noleap`/`365_day`, `all_leap`/`366_day`, `360_day`, `none`), plus time zones and calendar months. Coordinates are found through dimension scoping in groups. Axes are detected from `axis`, `units`, `standard_name` and `positive`, with name heuristics as a fallback. FirstLook also recognizes `coordinates`, `bounds` and `grid_mapping` (curvilinear rendering arrives in milestone 7).
+- **CF conventions**: `scale_factor`/`add_offset`, `_FillValue`, `missing_value`, `valid_min`/`valid_max`/`valid_range`, `_Unsigned`, and netCDF's default fill. Time decoding supports every CF calendar (`standard`/`gregorian` with the 1582 switch, `proleptic_gregorian`, `julian`, `noleap`/`365_day`, `all_leap`/`366_day`, `360_day`, `none`), plus time zones and calendar months. Coordinates are found through dimension scoping in groups. Axes are detected from `axis`, `units`, `standard_name` and `positive`, with name heuristics as a fallback. FirstLook also follows `coordinates`, `bounds`, `grid_mapping` and UGRID `mesh` attributes.
 - **Heatmap**: values are uploaded once as a float texture. Normalization and colormap lookup run on the GPU, so changing limits, colormaps or scales costs nothing. Linear, log and symmetric-log scales; discrete levels; bilinear smoothing that never blends missing cells; opacity; min–max, 2–98 % robust, or manual limits; centering on zero.
 - **Sensible defaults**: the most interesting variable is plotted on open. Longitude/latitude become X/Y, geographic grids keep their aspect ratio, latitude points north whatever its storage order, and time is the dimension you step through.
 - **Navigation**: scroll or pinch to zoom at the pointer, drag to pan, double-click or **R** for an animated reset. **Left/Right** step time and **Up/Down** step the next dimension (such as level).
@@ -36,6 +38,25 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
   - **Overlays:** Natural Earth coastlines (public domain, 1:110m and 1:50m when zoomed in) and a graticule. Coastlines also show on unprojected lon/lat maps.
   - **Navigation:** drag to pan, or to turn the globe and azimuthal views; scroll to zoom; double-click to reset. You can also set the centre longitude and latitude directly.
   - **Interaction:** hover values, point picks, area means and markers all work through the projection.
+- **Curvilinear and unstructured grids**, plotted automatically when a variable lives on one:
+
+  ![A ROMS ocean grid (curvilinear) with the hover card](docs/screenshots/m7-roms-curvilinear.png)
+
+  | Grid | Recognised by | Examples |
+  |---|---|---|
+  | Curvilinear | 2-D longitude/latitude in `coordinates` | ROMS, NEMO, WRF, RASM, rotated-pole and tripolar ocean grids |
+  | Cubed sphere | six square tiles of longitude/latitude (`nf × Ydim × Xdim`) | FV3, GEOS |
+  | UGRID | a `mesh` topology with face–node connectivity | FESOM, ADCIRC, SCHISM, xugrid output |
+  | MPAS | `lonCell`, `verticesOnCell`, `nEdgesOnCell`, … | MPAS-Atmosphere, MPAS-Ocean |
+  | Cell bounds | 1-D longitude/latitude with 2-D `bounds` | ICON, CF cell-bounds files |
+
+  - **Drawing:** every cell is drawn as its own polygon on the GPU, through any projection or the globe. Missing cells are transparent, cells crossing the antimeridian or covering a pole are handled, and cubed-sphere tiles meet without seams.
+  - **Large grids:** curvilinear grids above 2 million cells are thinned for display only.
+  - **Interaction:** hover shows the value, position and cell indices, and outlines the cell. A click plots the cell's time series. Stepping, linking and animation work as on regular maps.
+
+  ![RASM's curvilinear Arctic grid on a north polar stereographic map](docs/screenshots/m7-rasm-polar.png)
+
+  ![A cubed-sphere field on the globe](docs/screenshots/m7-cubed-sphere.png)
 - **Overlays**: up to four more variables of the same grid drawn over a map or globe. Add them from the **Overlays** section or a variable's context menu. Each has its own colormap, opacity and limits. Missing values stay transparent, so a land-only or ice-only field shows the base layer around it. The hover card lists every layer's value.
 
   ![An overlay of eastward wind over temperature](docs/screenshots/m6-overlay.png)
@@ -77,6 +98,7 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
   | Comparisons | difference between two variables, also from another open file (another run) |
   | Units | conversions with presets (K → °C, Pa → hPa, kg m⁻² s⁻¹ → mm day⁻¹, m s⁻¹ → knot, …) |
 
+  - **On curvilinear and unstructured grids** the gradient, divergence and vorticity are least-squares fits over each cell's neighbours (second-order accurate, valid at the poles). Index "derivatives" along `nCells` or `xi_rho` are refused, because they have no meaning.
   - **Units and geometry.** Results are in physical units on the sphere: per metre with the spherical metric terms, and per day or per hour along time, counted in the file's calendar. Units are worked out from the inputs, so vorticity from winds in m s⁻¹ is in s⁻¹.
   - **Method.** Finite differences use the true grid spacing (2nd, 4th or 6th order) and step around missing values and edges. Spectral (FFT) derivatives are offered only along periodic, uniform axes. See [docs/DERIVATIVES.md](docs/DERIVATIVES.md).
   - **Vector components** are paired automatically from `standard_name` (`eastward_wind`/`northward_wind`, …) or names (`u`/`v`, `u10`/`v10`, `uo`/`vo`).
@@ -217,17 +239,18 @@ Running the agent on a login node (*On the login node*) is meant only for quick 
 ```text
 crates/
   core/      data model, CF decoding, DataSource trait, netCDF/HDF5 reader (netCDF-C, static),
-             block cache, multi-resolution tiles, series reads, analysis (derived variables)
+             block cache, multi-resolution tiles, series reads, curvilinear/unstructured meshes,
+             analysis (derived variables)
   protocol/  versioned binary protocol between the app and the agent: framing, LZ4, float shuffling
-  render/    wgpu renderers (heatmap), colormaps, normalization
+  render/    wgpu renderers (heatmap, meshes, 3-D scenes), projections, coastlines, colormaps
   app/       egui UI shared by desktop and browser
   agent/     `firstlook agent --stdio`: serves files, tiles and series next to the data
   remote/    SSH client (russh: config, keys, agents, Duo), Slurm launcher, remote DataSource
   desktop/   the `firstlook` binary
   bench/     `firstlook-bench`: synthetic multi-GB files and performance measurements
-scripts/     fixture, colormap and sample-download scripts; bouchet/agent-job.sh;
+scripts/     fixture, colormap, coastline, mesh (gen_meshes.py) and sample-download scripts; bouchet/agent-job.sh;
              dev/local-sshd.sh (a cluster-like sshd with a fake Slurm, for testing remote mode)
-tests/data/  small committed sample files (made by scripts/make_fixtures.py)
+tests/data/  small committed sample files (made by scripts/make_fixtures.py; meshes/ by scripts/gen_meshes.py)
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how data flows from a file to the screen.
@@ -264,7 +287,7 @@ CI (GitHub Actions) builds and tests on Linux and Windows, runs remote mode end 
 4. ✅ **Analysis**: anomaly, differences, unit conversion, and **nth-order spatial and temporal derivatives (including mixed partials), gradient, divergence, vertical vorticity and full 3-D curl, in physical units on the sphere** (finite differences by default, spectral where valid; see [docs/DERIVATIVES.md](docs/DERIVATIVES.md)), computed on the agent for remote data
 5. ✅ Globe and map projections, coastlines, more than 200 colormaps, animation with remote prefetch
 6. ✅ Volume rendering, surfaces, point clouds, overlays
-7. Curvilinear and unstructured grids (UGRID, MPAS, ICON, cubed-sphere), including derivatives on them
+7. ✅ Curvilinear and unstructured grids (UGRID, MPAS, ICON, cubed-sphere), including derivatives on them
 8. Export (PNG/JPEG/WebP/SVG/PDF of single plots and whole multi-panel views, MP4/GIF, CSV/NetCDF), view links, Windows installer, Linux build for Bouchet
 9. WASM front end and `firstlook serve` with token auth and a Bouchet tunnel script
 
