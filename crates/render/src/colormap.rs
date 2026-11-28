@@ -168,6 +168,41 @@ fn parse(mut b: &[u8]) -> Result<Vec<Colormap>, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn more_than_200_unique_maps_of_every_kind() {
+        let r = ColormapRegistry::builtin();
+        assert!(r.len() > 200, "{}", r.len());
+        let mut names: Vec<String> = r.all().iter().map(|m| m.name.to_lowercase()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), r.len(), "duplicate names");
+        for k in [
+            ColormapKind::Sequential,
+            ColormapKind::Diverging,
+            ColormapKind::Cyclic,
+            ColormapKind::Qualitative,
+            ColormapKind::Misc,
+        ] {
+            assert!(r.all().iter().any(|m| m.kind == k), "{k:?}");
+        }
+        for n in [
+            "viridis",
+            "balance",
+            "batlow",
+            "RdBu",
+            "CET_L20",
+            "rainforest",
+        ] {
+            assert!(r.index_of(n).is_some(), "{n}");
+        }
+        assert!(
+            r.all()
+                .iter()
+                .all(|m| !m.license.is_empty() && m.lut.len() == 256)
+        );
+    }
+
     use super::*;
 
     #[test]

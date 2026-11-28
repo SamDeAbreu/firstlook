@@ -37,64 +37,168 @@ pub fn paint_gradient_levels(p: &Painter, rect: Rect, cm: &Colormap, reversed: b
     p.add(mesh);
 }
 
-/// A list of colormaps grouped by kind; clicking one selects it.
+/// Colormaps with a search box and kind/family filters; clicking one
+/// selects it. Only visible rows are drawn.
 pub fn colormap_picker(ui: &mut Ui, registry: &ColormapRegistry, c: &mut ColorSettings) {
+    let id = ui.make_persistent_id("cmap_picker_state");
+    let (mut query, mut kind_filter, mut family): (String, Option<ColormapKind>, String) =
+        ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut query)
+                .hint_text(format!("Search {} colormaps…", registry.len()))
+                .desired_width(170.0),
+        );
+        egui::ComboBox::from_id_salt("cmap_family")
+            .width(120.0)
+            .selected_text(if family.is_empty() {
+                "All sources"
+            } else {
+                family.as_str()
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut family, String::new(), "All sources");
+                let mut fams: Vec<&str> = registry
+                    .all()
+                    .iter()
+                    .map(|m| family_short(&m.family))
+                    .collect();
+                fams.dedup();
+                let mut seen = std::collections::BTreeSet::new();
+                for f in fams {
+                    if seen.insert(f) {
+                        ui.selectable_value(&mut family, f.to_string(), f);
+                    }
+                }
+            });
+    });
+    ui.horizontal_wrapped(|ui| {
+        if ui.selectable_label(kind_filter.is_none(), "All").clicked() {
+            kind_filter = None;
+        }
+        for k in KINDS {
+            if ui
+                .selectable_label(kind_filter == Some(k), k.label())
+                .clicked()
+            {
+                kind_filter = Some(k);
+            }
+        }
+    });
+    let q = query.trim().to_lowercase();
+    // Kind sections in order; within each, the registry order (by source).
+    let mut rows: Vec<Row> = Vec::new();
+    for k in KINDS {
+        if kind_filter.is_some_and(|f| f != k) {
+            continue;
+        }
+        let maps: Vec<usize> = registry
+            .all()
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.kind == k)
+            .filter(|(_, m)| family.is_empty() || family_short(&m.family) == family)
+            .filter(|(_, m)| {
+                q.is_empty()
+                    || m.name.to_lowercase().contains(&q)
+                    || m.family.to_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if !maps.is_empty() {
+            rows.push(Row::Header(k, maps.len()));
+            rows.extend(maps.into_iter().map(Row::Map));
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(id, (query, kind_filter, family)));
+    if rows.is_empty() {
+        ui.label(RichText::new("No colormap matches.").weak());
+        return;
+    }
     egui::ScrollArea::vertical()
         .max_height(360.0)
-        .show(ui, |ui| {
-            for kind in [
-                ColormapKind::Sequential,
-                ColormapKind::Diverging,
-                ColormapKind::Cyclic,
-                ColormapKind::Misc,
-                ColormapKind::Qualitative,
-            ] {
-                let maps: Vec<&Colormap> =
-                    registry.all().iter().filter(|m| m.kind == kind).collect();
-                if maps.is_empty() {
-                    continue;
-                }
-                ui.label(RichText::new(kind.label()).weak().small());
-                for m in maps {
-                    let selected = m.name.eq_ignore_ascii_case(&c.cmap);
-                    let (rect, resp) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), 20.0),
-                        egui::Sense::click(),
-                    );
-                    if selected || resp.hovered() {
-                        let fill = if selected {
-                            ui.visuals().selection.bg_fill
-                        } else {
-                            ui.visuals().widgets.hovered.weak_bg_fill
-                        };
-                        ui.painter().rect_filled(rect, 4.0, fill);
+        .auto_shrink([false, true])
+        .show_rows(ui, 20.0, rows.len(), |ui, range| {
+            for row in &rows[range] {
+                match *row {
+                    Row::Header(k, n) => {
+                        let (rect, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), 20.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().text(
+                            pos2(rect.left() + 2.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            format!("{} ({n})", k.label()),
+                            FontId::proportional(11.5),
+                            ui.visuals().weak_text_color(),
+                        );
                     }
-                    let sw = Rect::from_min_size(
-                        rect.min + vec2(4.0, 4.0),
-                        vec2(110.0, rect.height() - 8.0),
-                    );
-                    paint_gradient(ui.painter(), sw, m, c.reversed);
-                    ui.painter().text(
-                        pos2(sw.right() + 8.0, rect.center().y),
-                        Align2::LEFT_CENTER,
-                        &m.name,
-                        FontId::proportional(12.5),
-                        ui.visuals().text_color(),
-                    );
-                    let resp =
-                        resp.on_hover_text(format!("{} ({}, {})", m.name, m.family, m.license));
-                    if resp.clicked() {
-                        c.cmap = m.name.clone();
+                    Row::Map(i) => {
+                        let m = registry.get(i);
+                        let selected = m.name.eq_ignore_ascii_case(&c.cmap);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), 20.0),
+                            egui::Sense::click(),
+                        );
+                        if selected || resp.hovered() {
+                            let fill = if selected {
+                                ui.visuals().selection.bg_fill
+                            } else {
+                                ui.visuals().widgets.hovered.weak_bg_fill
+                            };
+                            ui.painter().rect_filled(rect, 4.0, fill);
+                        }
+                        let sw = Rect::from_min_size(
+                            rect.min + vec2(4.0, 4.0),
+                            vec2(110.0, rect.height() - 8.0),
+                        );
+                        paint_gradient(ui.painter(), sw, m, c.reversed);
+                        ui.painter().text(
+                            pos2(sw.right() + 8.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            &m.name,
+                            FontId::proportional(12.5),
+                            ui.visuals().text_color(),
+                        );
+                        ui.painter().text(
+                            pos2(rect.right() - 4.0, rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            family_short(&m.family),
+                            FontId::proportional(10.5),
+                            ui.visuals().weak_text_color(),
+                        );
+                        let resp = resp
+                            .on_hover_text(format!("{} — {} ({})", m.name, m.family, m.license));
+                        if resp.clicked() {
+                            c.cmap = m.name.clone();
+                        }
                     }
                 }
-                ui.add_space(4.0);
             }
-            ui.label(
-                RichText::new("More than 200 colormaps arrive in milestone 5.")
-                    .weak()
-                    .small(),
-            );
         });
+}
+
+const KINDS: [ColormapKind; 5] = [
+    ColormapKind::Sequential,
+    ColormapKind::Diverging,
+    ColormapKind::Cyclic,
+    ColormapKind::Misc,
+    ColormapKind::Qualitative,
+];
+
+enum Row {
+    Header(ColormapKind, usize),
+    Map(usize),
+}
+
+/// Short source name for the picker ("cmocean", "ColorBrewer", …).
+fn family_short(f: &str) -> &str {
+    let f = f.split(" (").next().unwrap_or(f);
+    match f {
+        "Scientific Colour Maps" => "Crameri",
+        _ => f,
+    }
 }
 
 pub fn norm_of(plot: &Plot) -> Norm {

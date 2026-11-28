@@ -67,12 +67,21 @@ pub fn show(app: &mut FirstLookApp, ctx: &egui::Context) {
                     ui.label("zlib: © Jean-loup Gailly and Mark Adler, zlib license.");
                     ui.label("egui_tiles (pane layout): © Rerun Technologies AB, MIT OR Apache-2.0.");
                 });
-                super::widgets::section(ui, "Colormaps", false, |ui| {
+                super::widgets::section(ui, &format!("Colormaps ({})", app.colormaps.len()), false, |ui| {
+                    ui.label(RichText::new("Sampled from their original packages; hover a source for its maps.").weak().small());
+                    // One row per source and license, in registry order.
+                    let mut groups: Vec<(String, String, Vec<String>)> = Vec::new();
+                    for m in app.colormaps.all() {
+                        match groups.iter_mut().find(|g| g.0 == m.family && g.1 == m.license) {
+                            Some(g) => g.2.push(m.name.clone()),
+                            None => groups.push((m.family.clone(), m.license.clone(), vec![m.name.clone()])),
+                        }
+                    }
                     egui::Grid::new("cmaps").num_columns(3).striped(true).show(ui, |ui| {
-                        for m in app.colormaps.all() {
-                            ui.label(&m.name);
-                            ui.label(RichText::new(&m.family).weak());
-                            ui.label(RichText::new(&m.license).weak());
+                        for (fam, lic, names) in &groups {
+                            ui.label(fam).on_hover_text(names.join(", "));
+                            ui.label(RichText::new(lic).weak());
+                            ui.label(RichText::new(format!("{} maps", names.len())).weak());
                             ui.end_row();
                         }
                     });
