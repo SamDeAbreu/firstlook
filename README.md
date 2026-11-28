@@ -4,7 +4,7 @@ A fast, GPU-rendered viewer for NetCDF and HDF5 data: climate and ocean model ou
 
 FirstLook's features, layout and visual design are modeled on [Octant](https://github.com/ndvis/octant) (see [NOTICE](NOTICE)). It is written in Rust with [egui](https://github.com/emilk/egui) and [wgpu](https://wgpu.rs/), and statically links netCDF-C and HDF5, so the binaries need no separately installed libraries.
 
-> **Status: milestone 5 of 9.** Local files open and browse instantly, large fields load progressively at screen resolution through a bounded cache, and several plots share one window: maps, time series picked from them, and area means. **Remote mode** connects to a cluster over SSH, starts a data agent on a compute node through Slurm, and plots files that never leave the cluster. **Analysis** derives new variables on the fly: derivatives of any order along any axis, mixed partials, gradient, divergence, vorticity and 3-D curl on the sphere, means, anomalies, differences between runs, and unit conversions. **Maps** use eight projections or a globe with coastlines, 270 colormaps, and buffered animation. See the [roadmap](#roadmap).
+> **Status: milestone 6 of 9.** Local files open and browse instantly, large fields load progressively at screen resolution through a bounded cache, and several plots share one window: maps, time series picked from them, and area means. **Remote mode** connects to a cluster over SSH, starts a data agent on a compute node through Slurm, and plots files that never leave the cluster. **Analysis** derives new variables on the fly: derivatives of any order along any axis, mixed partials, gradient, divergence, vorticity and 3-D curl on the sphere, means, anomalies, differences between runs, and unit conversions. **Maps** use eight projections or a globe with coastlines, 270 colormaps, overlays, and buffered animation. **3-D views** show volumes, surfaces and point clouds. See the [roadmap](#roadmap).
 
 ![FirstLook: two linked maps, a picked point and an area mean, with their time series](docs/screenshots/m2-multipane.png)
 
@@ -13,6 +13,8 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
 ![Relative vorticity derived from u and v, beside v](docs/screenshots/m4-vorticity.png)
 
 ![A temperature field on the globe, with coastlines and graticule](docs/screenshots/m5-globe.png)
+
+![A 3-D ocean temperature field rendered as a volume, with the opacity curve editor](docs/screenshots/m6-volume.png)
 
 ## What works now
 
@@ -34,6 +36,20 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
   - **Overlays:** Natural Earth coastlines (public domain, 1:110m and 1:50m when zoomed in) and a graticule. Coastlines also show on unprojected lon/lat maps.
   - **Navigation:** drag to pan, or to turn the globe and azimuthal views; scroll to zoom; double-click to reset. You can also set the centre longitude and latitude directly.
   - **Interaction:** hover values, point picks, area means and markers all work through the projection.
+- **Overlays**: up to four more variables of the same grid drawn over a map or globe. Add them from the **Overlays** section or a variable's context menu. Each has its own colormap, opacity and limits. Missing values stay transparent, so a land-only or ice-only field shows the base layer around it. The hover card lists every layer's value.
+
+  ![An overlay of eastward wind over temperature](docs/screenshots/m6-overlay.png)
+- **3-D views** (Plot type **Volume**, **Surface** or **Points**; drag to orbit, scroll to zoom, double-click to reset):
+  - **Volume** for fields with a third dimension (depth, level). Modes:
+    - direct volume rendering, with an opacity curve you drag (presets for high values, low values, both ends and more);
+    - maximum, minimum and average intensity projections.
+    The vertical axis can be scaled, and depth and pressure axes are drawn pointing down.
+  - **Surface**: the slice as a lit 3-D surface, with height and color from the value.
+  - **Points**: values placed by longitude/latitude and depth (or time) variables of the same shape, such as Argo or other point data. Use the context menu → **Open as a point cloud**, or the Points plot type.
+  - **Sizes**: data is read once per view and downsampled to fit the GPU (512² surfaces, up to 256³ volume voxels, 2 million points).
+  - **Stepping**: 3-D views step and animate through the remaining dimensions like maps.
+
+  ![Float observations as a point cloud](docs/screenshots/m6-points.png)
 - **Animation**: **Play** (or Space) in the bottom bar steps through time (or the next dimension) at a chosen speed, with optional looping. Linked panes follow. Playback is buffered:
   - Upcoming steps are prefetched: 8 for local files and 24 for remote files, limited to what fits in memory.
   - A step is shown only once it is fully loaded. Until then the bar says "buffering", so frames never appear half-drawn.
@@ -121,6 +137,8 @@ firstlook ssh://bouchet/~/data/run1.nc   # open a remote file (connects first)
 | New pane | The split buttons in a pane's tab bar, or right-click a variable → Open in a new pane |
 | Rearrange panes | Drag a pane's tab; drag the gaps between panes to resize |
 | Globe / projections | **Globe** under Plot type, or **Map → Projection**; drag turns the globe |
+| Volume / surface / points | **Plot type** buttons in the controls; drag to orbit, scroll to zoom |
+| Overlay another variable | Right-click it → **Add as an overlay on the focused map**, or **Overlays** in the controls |
 | Play / pause an animation | Space, or the play button in the bottom bar |
 | Derive a variable | Right-click it → **Derive…**, or **Derive** in the top bar |
 | Remove a derived variable | Right-click it → **Remove this derived variable** |
@@ -245,7 +263,7 @@ CI (GitHub Actions) builds and tests on Linux and Windows, runs remote mode end 
 3. ✅ Protocol crate, `firstlook agent`, and remote mode over SSH (connect dialog, Slurm launch, Duo/2FA, binary upload, remote file browser, automatic reconnect), and parallel chunk decompression
 4. ✅ **Analysis**: anomaly, differences, unit conversion, and **nth-order spatial and temporal derivatives (including mixed partials), gradient, divergence, vertical vorticity and full 3-D curl, in physical units on the sphere** (finite differences by default, spectral where valid; see [docs/DERIVATIVES.md](docs/DERIVATIVES.md)), computed on the agent for remote data
 5. ✅ Globe and map projections, coastlines, more than 200 colormaps, animation with remote prefetch
-6. Volume rendering, surfaces, point clouds, overlays
+6. ✅ Volume rendering, surfaces, point clouds, overlays
 7. Curvilinear and unstructured grids (UGRID, MPAS, ICON, cubed-sphere), including derivatives on them
 8. Export (PNG/JPEG/WebP/SVG/PDF of single plots and whole multi-panel views, MP4/GIF, CSV/NetCDF), view links, Windows installer, Linux build for Bouchet
 9. WASM front end and `firstlook serve` with token auth and a Bouchet tunnel script

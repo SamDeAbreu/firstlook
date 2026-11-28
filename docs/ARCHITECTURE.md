@@ -74,6 +74,22 @@ screen pixel ──GeoView──▶ map-plane point ──inverse projection─�
 - **Interaction.** Hover, picks and area selections go through the same screen → (lon, lat) → cell path.
 - **Unprojected grids.** These keep the index-space view (axes in coordinate values). Coastlines are mapped into it through the same lookup.
 
+## 3-D views
+
+A volume, surface or point-cloud pane (`scene.rs`, `ui/scene_view.rs`) reads its data once per view on a background job. It reads a downsampled hyperslab through `read_decoded_f32`, so derived variables and remote files work unchanged. The data is then reordered to east, north and up: depth and pressure axes are flipped, as are descending coordinates. `render::scene::SceneRenderer` draws each pane in `prepare` into its own offscreen color and depth texture, then blits that image into egui's pass, so 3-D content gets depth testing without a depth buffer in egui's render pass.
+
+| View | GPU data | Drawing |
+|---|---|---|
+| Surface | `R32Float` height texture | One triangle pair per cell, placed by the vertex shader; normals from neighbours; missing cells discarded |
+| Volume | `R16Float` 3-D texture (filterable) | Full-pane pass: each pixel's ray is clipped to the box and sampled; front-to-back compositing with the opacity curve (per box length, so it does not depend on the step count), or max/min/mean |
+| Points | Vertex buffer of (x, y, z, value) | Instanced billboards a fixed number of pixels wide |
+
+The colormap atlas and normalisation are shared with the heatmap shader, so colormaps, log scales and limits behave the same.
+
+## Overlays
+
+A map's overlays are planes of other variables on the same x/y grid. Their other dimensions follow the base variable's indices, matched by dimension name. Each overlay goes through the same tile requests, statistics and `HeatmapPaint` as the base, drawn after it with its own style, and its missing values stay transparent.
+
 ## Animation
 
 `FirstLookApp::playback_tick` advances the played pane's stepping dimension at the chosen rate, and linked panes follow through `set_index`. While playing, panes prefetch the next steps: `PREFETCH_LOCAL` or `PREFETCH_REMOTE` of them, capped so the buffer fits the tile cache. Requests are prioritised by distance. Each map pane records `ready_ahead`, how many consecutive next steps are fully loaded. The tick only advances when every visible pane that follows has the next step ready, so frames are never half drawn.
