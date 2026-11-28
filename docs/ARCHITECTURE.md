@@ -140,6 +140,20 @@ Annotations (`annotations.rs`) are one list on the app, in data coordinates. Eac
 
 `FirstLookApp::playback_tick` advances the played pane's stepping dimension at the chosen rate, and linked panes follow through `set_index`. While playing, panes prefetch the next steps: `PREFETCH_LOCAL` or `PREFETCH_REMOTE` of them, capped so the buffer fits the tile cache. Requests are prioritised by distance. Each map pane records `ready_ahead`, how many consecutive next steps are fully loaded. The tick only advances when every visible pane that follows has the next step ready, so frames are never half drawn.
 
+## Views and export
+
+**Views** (`view.rs`) are a `ViewState`: the open files by location (`location_key`: an absolute local path or `ssh://host/path`), each file's derived variables (`DataSource::derived_specs`, in definition order), the panes with their settings, and the `egui_tiles` layout. It is JSON, saved as a `.firstlook` file, or deflated and base64url-encoded into a `firstlook://view/…` link. Opening one records a `PendingView`, opens the files, defines the derived variables in a background job, then `finish_view` rebuilds the panes and the layout once everything is ready (`Msg::ViewReady`). A view never holds data.
+
+**Images** (`export/mod.rs`): an export sets `exporting`, which hides tool strips, hover cards, focus borders, tab buttons and notices for one frame. Each pane records where it drew (`Rects`), and the next frame is captured with `ViewportCommand::Screenshot`. Raster formats crop the screenshot. SVG (`export/svg.rs`) converts the egui shapes painted in that rectangle: text with per-glyph positions, clip rectangles as clip paths, meshes as triangles. Only what the GPU drew itself (tiles, globes, 3-D scenes) is embedded as a raster crop of the screenshot. PDF is that SVG through `svg2pdf`, with egui's fonts loaded so text stays text.
+
+**Animations** (`AnimCapture`, `export/anim.rs`): the app steps the focused pane, waits until `export_ready` (every pane has its tiles for that step, or the 3-D data), captures a clean frame and sends it to an encoder thread. Color limits are frozen for the duration. GIF goes through `image`; MP4 is H.264 from OpenH264 (built from source by the `openh264` crate) muxed by `mp4`, converting the encoder's Annex B output to length-prefixed samples with the SPS and PPS in the `avcC` box.
+
+**Data** (`export/data.rs`) reads the shown plane at full resolution through `read_decoded_f32` (so derived variables and remote files work), and writes CSV or NetCDF-4 through `firstlook_core::backends::netcdf::write_netcdf`, keeping coordinates and CF attributes.
+
+## Packaging
+
+The Windows installer is an Inno Setup script (`packaging/windows/firstlook.iss`) run in CI: a per-user install, `firstlook://` and `.firstlook` registered to the app, and *Open with* entries for data files. `crates/desktop/build.rs` embeds the icon and version information. Release builds use the Windows GUI subsystem and attach to the parent console, if any, for `--help` and `info`. The Linux build is made in a manylinux 2.28 container; `scripts/bouchet/install.sh` installs it with a launcher that defaults to the OpenGL backend for remote desktops without a GPU.
+
 ## Coordinates and orientation
 
 The canvas works in *source index space*: cell `i` spans `[i, i+1)`. A `Mapping` converts between screen points and indices with per-axis signs, so that coordinates always grow rightward and upward whatever their storage order. Tick labels are computed in coordinate space (calendar-aware for time, degree-friendly for lon/lat) and placed through `Coord::index_of`.

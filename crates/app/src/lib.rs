@@ -328,6 +328,7 @@ pub struct FirstLookApp {
     pub(crate) anim_capture: Option<export::AnimCapture>,
     /// Paths chosen in save dialogs, and what to save there.
     save_rx: std::sync::mpsc::Receiver<(SaveKind, PathBuf)>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     save_tx: std::sync::mpsc::Sender<(SaveKind, PathBuf)>,
     pub(crate) panes: HashMap<PaneId, PaneEntry>,
     next_pane: PaneId,
@@ -2470,6 +2471,7 @@ impl FirstLookApp {
     }
 
     /// The current index of `dim` in a pane.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn pane_index(&self, pane: PaneId, dim: usize) -> Option<usize> {
         match &self.panes.get(&pane)?.pane {
             Pane::Map(m) => m.indices.get(dim).copied(),

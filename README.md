@@ -121,11 +121,25 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
   - **Behaves like a stored variable.** A derived variable appears in the Data panel with a ∂ mark and can be mapped, picked, averaged, linked and derived again. It is computed block by block as you look, so it works on multi-GB files. For remote files it is computed on the cluster.
   - **Plots.** Signed results open in a new pane with a diverging colormap centred on zero.
 - **Non-blocking**: all I/O runs on background threads. Requests nobody needs any more (after a pan, zoom or step) are cancelled, and long series reads show progress and can be cancelled.
+- **Export** (**Export** in the top bar, Ctrl+E): the focused pane or the whole view, every pane as laid out.
+  - **Images**: PNG, JPEG, WebP, and vector SVG and PDF. In SVG and PDF, axes, text, lines, coastlines, colorbars and annotations are vectors, and the data itself is embedded as an image. Exports are at screen resolution, so maximize the pane (Ctrl+M) or enlarge the window for more pixels.
+  - **Animations**: MP4 (H.264) or looping GIF, stepping the focused pane's time (or other) dimension over a range you choose, every n steps, at a frame rate you choose. Each frame waits until every pane has drawn that step fully, and color limits are frozen so colors mean the same in every frame.
+  - **Data**: CSV or NetCDF. A map writes the plane it shows at full resolution with its coordinates and attributes, a line plot writes every series, and a mesh pane writes its cells with their centres. For cluster data, this is the only time data is copied to your computer.
+
+  ![The Export dialog over a map](docs/screenshots/m8-export.png)
+- **Views and links** (**View** in the top bar): save the whole session (open files, derived variables, panes and their layout, steps, colormaps, projections, annotations) as a `.firstlook` file (Ctrl+S), or copy it as a `firstlook://view/…` link to paste into a chat or a notebook. Opening either (double-click, the path bar, or `firstlook LINK`) reopens the same files, recomputes the derived variables and rebuilds the panes. Views hold file locations (local paths or `ssh://host/path`), never data, so whoever opens one needs access to the same files.
 - Dark (default) and light themes, an About dialog with licenses and shortcuts, and `firstlook info FILE` for an `ncdump -h`-style listing.
 
 ## Install
 
-Prebuilt binaries are attached to GitHub releases (tags `v*`): `firstlook-windows-x86_64.zip` (the app, plus the Linux build it installs on clusters) and `firstlook-linux-x86_64.tar.gz`. The Linux build is made against glibc 2.28, so it runs on RHEL/Rocky 8 and later without root. Every CI run also attaches it as the artifact `firstlook-linux-x86_64`. Milestone 8 adds a Windows installer.
+Prebuilt binaries are attached to GitHub releases (tags `v*`):
+
+- **Windows**: `FirstLook-Setup-VERSION-x86_64.exe`, an installer that needs no administrator rights. It installs for your user only (under `%LOCALAPPDATA%\Programs\FirstLook`), adds a Start menu entry, optionally a desktop icon and **Open with** entries for `.nc`, `.nc4`, `.cdf`, `.h5`, `.hdf5` and `.he5`, and registers `.firstlook` views and `firstlook://` links so they open in FirstLook. Uninstall from Windows Settings → Apps. `firstlook-windows-x86_64.zip` holds the same files for running without installing. Both include the Linux build that FirstLook installs on clusters.
+- **Linux**: `firstlook-linux-x86_64.tar.gz`. It is built against glibc 2.28, so it runs on RHEL/Rocky 8 and later without root. [`scripts/bouchet/install.sh`](scripts/bouchet/install.sh) installs it in your home directory (see [the desktop app on Bouchet](#the-desktop-app-on-bouchet)).
+
+Between releases, every CI run on this branch attaches the same files as the artifacts `firstlook-windows-installer`, `firstlook-windows-x86_64` and `firstlook-linux-x86_64` (signed in to GitHub: open the run, then **Artifacts**; GitHub wraps each in a zip).
+
+The Windows build is not code-signed yet, so SmartScreen may warn the first time: **More info → Run anyway**.
 
 ### Build from source
 
@@ -184,12 +198,15 @@ firstlook ssh://bouchet/~/data/run1.nc   # open a remote file (connects first)
 | Play / pause an animation | Space, or the play button in the bottom bar |
 | Derive a variable | Right-click it → **Derive…**, or **Derive** in the top bar |
 | Remove a derived variable | Right-click it → **Remove this derived variable** |
+| Export an image, animation or data | **Export** in the top bar (Ctrl+E) |
+| Save a view / copy a view link | **View → Save view…** (Ctrl+S) / **View → Copy view link** |
+| Open a view | Double-click the `.firstlook` file, open it with Ctrl+O, or paste the link into the path bar |
 | Connect to a cluster | **Remote** in the top bar → **Connect to remote…** |
 | Browse remote files | **Remote → Browse files** (opens by itself after connecting) |
 
 ## Use FirstLook on Bouchet from Windows
 
-FirstLook runs on your laptop and the data stays on Bouchet. The app opens one SSH connection to the login node and starts `firstlook agent` on a compute node through Slurm. The agent reads the files next to the data and sends back only the tiles and series you look at. Nothing is copied to your laptop unless you export it (milestone 8).
+FirstLook runs on your laptop and the data stays on Bouchet. The app opens one SSH connection to the login node and starts `firstlook agent` on a compute node through Slurm. The agent reads the files next to the data and sends back only the tiles and series you look at. Nothing is copied to your laptop unless you export it (**Export → Data**).
 
 Bouchet facts below come from YCRC's documentation ([Bouchet](https://docs.ycrc.yale.edu/clusters/bouchet/), [SSH](https://docs.ycrc.yale.edu/clusters-at-yale/access/ssh/), [MFA](https://docs.ycrc.yale.edu/clusters-at-yale/access/mfa/), [VPN](https://docs.ycrc.yale.edu/clusters-at-yale/access/vpn/)). Check those pages if something has changed. Values in `CAPITALS` are yours to fill in.
 
@@ -215,7 +232,7 @@ Bouchet facts below come from YCRC's documentation ([Bouchet](https://docs.ycrc.
 
    FirstLook reads this file, so `bouchet` appears in its host list, and plain `ssh bouchet` works in PowerShell too.
 5. **Optional: avoid typing the key passphrase.** Start the OpenSSH agent once (as administrator: `Get-Service ssh-agent | Set-Service -StartupType Automatic; Start-Service ssh-agent`), then run `ssh-add`. FirstLook uses the agent, or Pageant if you use PuTTY.
-6. **Get FirstLook.** Download `firstlook-windows-x86_64.zip` from the [releases](https://github.com/SamDeAbreu/nc-dataview/releases), or, between releases, from the latest successful [CI run](https://github.com/SamDeAbreu/nc-dataview/actions/workflows/ci.yml) (signed in to GitHub: open the run, then **Artifacts → firstlook-windows-x86_64**; GitHub wraps it in a second zip). Unzip it anywhere. The zip contains `firstlook.exe` and `firstlook-linux-x86_64`, the build FirstLook installs on Bouchet for you. Keep them in the same folder. Milestone 8 replaces the zip with an installer.
+6. **Get FirstLook.** Download `FirstLook-Setup-VERSION-x86_64.exe` from the [releases](https://github.com/SamDeAbreu/nc-dataview/releases), or, between releases, from the latest successful [CI run](https://github.com/SamDeAbreu/nc-dataview/actions/workflows/ci.yml) (signed in to GitHub: open the run, then **Artifacts → firstlook-windows-installer**; GitHub wraps it in a zip). Run it (no administrator rights needed) and start FirstLook from the Start menu. The installer also holds `firstlook-linux-x86_64`, the build FirstLook installs on Bouchet for you. If you prefer not to install, the zip `firstlook-windows-x86_64` has the same files; keep them in the same folder.
 
 ### Each session
 
@@ -253,6 +270,23 @@ Remote files work like local ones: maps, time steps, picked series and area mean
 | Anything else | The error shows the last lines the agent or Slurm printed. On Bouchet, `~/.local/bin/firstlook info FILE` prints what the agent sees in a file. |
 
 Running the agent on a login node (*On the login node*) is meant only for quick looks at small files: YCRC asks users not to run heavy work there.
+
+### The desktop app on Bouchet
+
+You can also run the whole app on Bouchet, for example in a remote desktop from YCRC's Open OnDemand web portal, when you are away from your laptop. The laptop route above is faster to draw, because the app then uses your laptop's GPU.
+
+1. Install it once. Get `firstlook-linux-x86_64.tar.gz` from the [releases](https://github.com/SamDeAbreu/nc-dataview/releases) or a CI run's `firstlook-linux-x86_64` artifact, copy it to Bouchet (for example `scp firstlook-linux-x86_64.tar.gz bouchet:`), then on Bouchet:
+
+   ```bash
+   tar xzf firstlook-linux-x86_64.tar.gz
+   bash firstlook/install.sh
+   ```
+
+   This puts `firstlook` and a launcher, `firstlook-gui`, in `~/.local/bin`, and adds FirstLook to the desktop's application menu. Set `PREFIX` to install elsewhere. Once there is a release, `bash install.sh --download` on a login node fetches it directly (compute nodes may have no internet access).
+2. Start a remote desktop session from Open OnDemand. YCRC's Open OnDemand documentation gives the portal's address and the name of its desktop app.
+3. In the desktop's terminal: `~/.local/bin/firstlook-gui ~/project_pi_PI_NETID/run1.nc` (or pick FirstLook from the menu).
+
+`firstlook-gui` draws with OpenGL, which works without a GPU through Mesa's software renderer: 3-D volumes are slower than on a laptop, but maps and line plots are fine. On a GPU node, `WGPU_BACKEND=vulkan firstlook-gui` uses the GPU instead. If the window does not open, run `firstlook-gui` from a terminal and report the last lines it prints.
 
 ## Development
 
@@ -308,7 +342,7 @@ CI (GitHub Actions) builds and tests on Linux and Windows, runs remote mode end 
 5. ✅ Globe and map projections, coastlines, more than 200 colormaps, animation with remote prefetch
 6. ✅ Volume rendering, surfaces, point clouds, overlays
 7. ✅ Curvilinear and unstructured grids (UGRID, MPAS, ICON, cubed-sphere), including derivatives on them
-8. Export (PNG/JPEG/WebP/SVG/PDF of single plots and whole multi-panel views, MP4/GIF, CSV/NetCDF), view links, Windows installer, Linux build for Bouchet
+8. ✅ Export (PNG/JPEG/WebP/SVG/PDF of single plots and whole multi-panel views, MP4/GIF, CSV/NetCDF), view links, Windows installer, Linux build for Bouchet
 9. WASM front end and `firstlook serve` with token auth and a Bouchet tunnel script
 
 ## License

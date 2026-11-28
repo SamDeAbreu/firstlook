@@ -103,6 +103,7 @@ jobs:
           mkdir -p dist/firstlook
           cp README.md LICENSE-MIT LICENSE-APACHE NOTICE scripts/bouchet/agent-job.sh dist/firstlook/
           cp target/release/firstlook dist/firstlook/firstlook
+          cp scripts/bouchet/install.sh dist/firstlook/install.sh
           tar -C dist -czf firstlook-linux-x86_64.tar.gz firstlook
       - uses: actions/upload-artifact@v4
         with:

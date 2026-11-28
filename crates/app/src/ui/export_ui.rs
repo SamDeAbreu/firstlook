@@ -87,15 +87,15 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                     });
                     let label = |i: usize| format!("{} (#{i})", coord.format_index(i, true));
                     ui.label(format!("Steps of {} (dimension {dim})", coord.dim.dim));
-                    ui.horizontal(|ui| {
+                    egui::Grid::new("export-steps").num_columns(3).show(ui, |ui| {
                         ui.label("From");
                         ui.add(egui::Slider::new(&mut d.from, 0..=n - 1).show_value(false));
                         ui.label(label(d.from));
-                    });
-                    ui.horizontal(|ui| {
+                        ui.end_row();
                         ui.label("To");
                         ui.add(egui::Slider::new(&mut d.to, 0..=n - 1).show_value(false));
                         ui.label(label(d.to));
+                        ui.end_row();
                     });
                     ui.horizontal(|ui| {
                         ui.label("Every");
