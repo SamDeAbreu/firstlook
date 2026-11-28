@@ -2,6 +2,7 @@
 //! [`firstlook_core::DataSource`], so local files, remote agents and the
 //! browser all look the same from here.
 
+pub mod annotations;
 mod derive;
 pub mod icons;
 pub mod jobs;
@@ -231,6 +232,8 @@ pub enum Action {
     ToggleLink(PaneId),
     /// Show only this pane (or restore the layout if it already is).
     Maximize(PaneId),
+    /// Add an annotation (drawn with the pen tool).
+    AddAnnotation(annotations::Shape),
     RemoveSeries {
         pane: PaneId,
         series: u64,
@@ -271,6 +274,8 @@ pub struct FirstLookApp {
     pub(crate) tree: egui_tiles::Tree<PaneId>,
     /// The pane shown alone (others hidden), if any.
     pub(crate) maximized: Option<PaneId>,
+    /// Shapes drawn over every map and 3-D view.
+    pub(crate) annotations: Vec<annotations::Annotation>,
     pub(crate) panes: HashMap<PaneId, PaneEntry>,
     next_pane: PaneId,
     next_series: u64,
@@ -378,6 +383,7 @@ impl FirstLookApp {
             next_id: 1,
             tree: egui_tiles::Tree::empty(egui::Id::unique("firstlook_panes")),
             maximized: None,
+            annotations: Vec::new(),
             panes: HashMap::new(),
             next_pane: 1,
             next_series: 1,
@@ -1429,6 +1435,11 @@ impl FirstLookApp {
                     }
                 }
                 Action::Maximize(p) => self.toggle_maximize(p),
+                Action::AddAnnotation(shape) => {
+                    let n = self.annotations.len();
+                    self.annotations
+                        .push(annotations::new_annotation(shape, None, n));
+                }
                 Action::RemoveSeries { pane, series } => self.remove_series(pane, series),
             }
         }

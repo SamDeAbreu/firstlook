@@ -49,6 +49,14 @@ impl OrbitCamera {
         (vp, vp.inverse())
     }
 
+    /// Where world point `p` lands in normalized device coordinates (x
+    /// right, y up, both −1…1), or `None` behind the camera.
+    pub fn project(&self, aspect: f32, p: [f32; 3]) -> Option<[f32; 2]> {
+        let (vp, _) = self.matrices(aspect);
+        let c = vp * glam::Vec4::new(p[0], p[1], p[2], 1.0);
+        (c.w > 1e-6).then(|| [c.x / c.w, c.y / c.w])
+    }
+
     /// Turn by a drag of (dx, dy) points.
     pub fn orbit(&mut self, dx: f32, dy: f32) {
         self.yaw -= dx * 0.008;

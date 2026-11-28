@@ -40,7 +40,10 @@ pub fn show(app: &mut FirstLookApp, ctx: &egui::Context) {
                             ("Scroll / pinch", "Zoom at the pointer"),
                             ("Drag", "Pan"),
                             ("Click a map", "Time series at that point (click once to focus a pane)"),
-                            ("Shift+drag on a map", "Area-mean time series"),
+                            ("Shift+drag on a map", "Box-mean time series (also the box tool)"),
+                            ("Right-click a map", "Plot along any dimension through that point"),
+                            ("Right / middle drag", "Pan, whichever map tool is selected"),
+                            ("Polygon tool", "Double-click or Enter finishes, Esc cancels, Backspace undoes a corner"),
                             ("Click a line plot", "Move linked maps to that date"),
                             ("Right-click a variable", "Open in a new pane, or add as a line series"),
                         ] {

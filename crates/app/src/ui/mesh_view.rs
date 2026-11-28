@@ -181,6 +181,12 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MeshPane, ui: &mut Ui) {
             coast_stroke(dark),
         );
     }
+    let ann_map = |pts: &[[f64; 2]]| -> Vec<Vec<Pos2>> {
+        super::geo_view::annotation_runs(&params, pts, &to_screen)
+    };
+    for a in ctx.annotations {
+        a.paint(&painter, &ann_map);
+    }
     if edge.len() > 2 {
         let mut pts: Vec<Pos2> = edge.iter().map(|q| to_screen(*q)).collect();
         pts.push(pts[0]);

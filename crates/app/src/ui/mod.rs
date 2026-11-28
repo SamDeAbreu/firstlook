@@ -69,6 +69,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
                     picker: &mut app.picker,
                     focused: app.focused,
                     maximized: app.maximized,
+                    annotations: &app.annotations,
                     has_data: !app.datasets.is_empty(),
                     playing: app.playback.map(|p| p.pane),
                     looping: app.settings.play_loop,

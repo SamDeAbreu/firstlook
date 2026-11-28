@@ -117,6 +117,25 @@ The colormap atlas and normalisation are shared with the heatmap shader, so colo
 
 A map's overlays are planes of other variables on the same x/y grid. Their other dimensions follow the base variable's indices, matched by dimension name. Each overlay goes through the same tile requests, statistics and `HeatmapPaint` as the base, drawn after it with its own style, and its missing values stay transparent.
 
+## Map tools, sections and annotations
+
+`ui/tools.rs` holds the tool strip and its gestures. Gestures run in source index space through two closures, screen → index and index polyline → screen polylines, so flat maps and projected maps share them.
+
+| Tool | Result |
+|---|---|
+| Box, polygon | `Action::Area` / `AreaPolygon`: an area-mean series. The weights are cos φ per row for boxes, and per cell for polygons (zero outside), passed to `area_mean_series` and the agent unchanged |
+| Line | `Action::Transect`: defines an `Op::Section`, which replaces the two map dimensions with points along the line (bilinear, missing cells left out of the weights). Its distance coordinate is defined with it, as `Op::SectionDistance`, in km on lon/lat or length axes. With levels, the section opens as a map (distance × level); otherwise it opens as a line |
+| Pen | `Action::AddAnnotation` |
+
+Because sections are derived variables, they work remotely. Protocol v3 makes `Define` return the companion variables, and `Undefine` list everything it removed, so the client's metadata keeps the distance coordinate.
+
+Annotations (`annotations.rs`) are one list on the app, in data coordinates. Each view maps them to the screen:
+- **Flat maps:** coordinate → index (`Coord::index_of`, longitudes tried ±360°).
+- **Projected and mesh views:** forward projection (`ProjParams::project_line`).
+- **3-D views:** coordinate → box fraction → world → `OrbitCamera::project`, drawn over the scene.
+
+3-D crops are uniforms (`clip_lo`/`clip_hi` in world space) honoured by every scene shader. The volume ray is clipped to the crop box. When the ray enters through a face the crop moved inward, its value there can be drawn opaque, so a one-plane crop is a slice.
+
 ## Animation
 
 `FirstLookApp::playback_tick` advances the played pane's stepping dimension at the chosen rate, and linked panes follow through `set_index`. While playing, panes prefetch the next steps: `PREFETCH_LOCAL` or `PREFETCH_REMOTE` of them, capped so the buffer fits the tile cache. Requests are prioritised by distance. Each map pane records `ready_ahead`, how many consecutive next steps are fully loaded. The tick only advances when every visible pane that follows has the next step ready, so frames are never half drawn.

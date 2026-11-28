@@ -27,6 +27,8 @@ pub struct PaneCtx<'a> {
     /// pane is playing or linked to the one that is).
     pub prefetch_ahead: usize,
     pub looping: bool,
+    /// Shapes to draw over maps and 3-D views.
+    pub annotations: &'a [crate::annotations::Annotation],
 }
 
 pub struct Shell<'a> {
@@ -40,6 +42,7 @@ pub struct Shell<'a> {
     pub picker: &'a mut Option<PaneId>,
     pub focused: Option<PaneId>,
     pub maximized: Option<PaneId>,
+    pub annotations: &'a [crate::annotations::Annotation],
     pub has_data: bool,
     /// The pane being animated, if any.
     pub playing: Option<PaneId>,
@@ -86,6 +89,7 @@ impl Behavior<PaneId> for Shell<'_> {
             focused: self.focused == Some(id) || single,
             prefetch_ahead,
             looping,
+            annotations: self.annotations,
         };
         let bg = crate::theme::canvas_bg(ui.visuals().dark_mode);
         ui.painter().rect_filled(ui.max_rect(), 0.0, bg);

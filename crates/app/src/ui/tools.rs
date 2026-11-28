@@ -3,6 +3,7 @@
 //! (a transect). Works in source index space through closures, so flat and
 //! projected maps share it.
 
+use crate::annotations::ShapeKind;
 use crate::icons::{self, Icon};
 use egui::{Color32, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, pos2, vec2};
 
@@ -17,10 +18,22 @@ pub enum Tool {
     Polygon,
     /// Drag a line: values along it (a vertical section for 3-D fields).
     Line,
+    /// Draw an annotation of this kind.
+    Draw(ShapeKind),
 }
 
 impl Tool {
-    pub const ALL: [Tool; 4] = [Tool::Pan, Tool::Box, Tool::Polygon, Tool::Line];
+    pub const ALL: [Tool; 5] = [
+        Tool::Pan,
+        Tool::Box,
+        Tool::Polygon,
+        Tool::Line,
+        Tool::Draw(ShapeKind::Circle),
+    ];
+
+    fn same_button(self, other: Tool) -> bool {
+        matches!((self, other), (Tool::Draw(_), Tool::Draw(_))) || self == other
+    }
 
     fn icon(self) -> Icon {
         match self {
@@ -28,6 +41,7 @@ impl Tool {
             Tool::Box => Icon::ToolBox,
             Tool::Polygon => Icon::ToolPolygon,
             Tool::Line => Icon::ToolLine,
+            Tool::Draw(_) => Icon::ToolPen,
         }
     }
 
@@ -45,6 +59,9 @@ impl Tool {
             Tool::Line => {
                 "Line: drag a line to plot the values along it (a vertical section for fields with levels)"
             }
+            Tool::Draw(_) => {
+                "Draw annotations (circle, box, line, polygon, point, text) in data coordinates; edit them under Annotations in the controls"
+            }
         }
     }
 }
@@ -57,6 +74,9 @@ pub type PathFn<'a> = &'a dyn Fn(&[[f64; 2]], bool) -> Vec<Vec<Pos2>>;
 pub enum Gesture {
     Polygon(Vec<[f64; 2]>),
     Line([f64; 2], [f64; 2]),
+    /// An annotation's defining points: circle (centre, edge), box and
+    /// line (two ends), polygon (corners), point and text (one).
+    Draw(ShapeKind, Vec<[f64; 2]>),
 }
 
 /// A gesture in progress.
@@ -86,7 +106,7 @@ pub fn toolbar(ui: &mut Ui, rect: Rect, id: egui::Id, tool: &mut Tool, draft: &m
         let resp = ui
             .interact(r, id.with(("tool", k)), Sense::click())
             .on_hover_text(t.tip());
-        let selected = *tool == t;
+        let selected = tool.same_button(t);
         if selected {
             ui.painter().rect_filled(
                 r.shrink(1.0),
@@ -103,12 +123,61 @@ pub fn toolbar(ui: &mut Ui, rect: Rect, id: egui::Id, tool: &mut Tool, draft: &m
             ui.visuals().text_color()
         };
         icons::paint(ui.painter(), r.shrink(6.0), t.icon(), color);
-        if resp.clicked() && *tool != t {
+        if resp.clicked() && !selected {
             *tool = t;
             *draft = Draft::default();
         }
     }
-    strip
+    // The pen's shapes, beside the strip.
+    let mut all = strip;
+    if let Tool::Draw(kind) = *tool {
+        let y = strip.min.y + pad + 4.0 * size;
+        let w = 62.0;
+        let flyout = Rect::from_min_size(
+            egui::pos2(strip.max.x + 4.0, y - pad),
+            vec2(
+                w + 2.0 * pad,
+                ShapeKind::ALL.len() as f32 * 22.0 + 2.0 * pad,
+            ),
+        );
+        ui.painter()
+            .rect_filled(flyout, 6.0, crate::theme::card_fill(dark));
+        for (k, sk) in ShapeKind::ALL.into_iter().enumerate() {
+            let r =
+                Rect::from_min_size(flyout.min + vec2(pad, pad + k as f32 * 22.0), vec2(w, 22.0));
+            let resp = ui
+                .interact(r, id.with(("shape", k)), Sense::click())
+                .on_hover_text(sk.how());
+            let selected = sk == kind;
+            if selected {
+                ui.painter().rect_filled(
+                    r.shrink(1.0),
+                    4.0,
+                    crate::theme::ACCENT.gamma_multiply(0.85),
+                );
+            } else if resp.hovered() {
+                ui.painter()
+                    .rect_filled(r.shrink(1.0), 4.0, ui.visuals().widgets.hovered.bg_fill);
+            }
+            ui.painter().text(
+                r.left_center() + vec2(8.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                sk.label(),
+                egui::FontId::proportional(12.0),
+                if selected {
+                    Color32::WHITE
+                } else {
+                    ui.visuals().text_color()
+                },
+            );
+            if resp.clicked() {
+                *tool = Tool::Draw(sk);
+                *draft = Draft::default();
+            }
+        }
+        all = all.union(flyout);
+    }
+    all
 }
 
 /// Whether the pane should pan on this drag: secondary or middle button
@@ -141,7 +210,7 @@ pub fn gestures(
     };
     let hover = resp.hover_pos().and_then(to_idx);
     match tool {
-        Tool::Polygon => {
+        Tool::Polygon | Tool::Draw(ShapeKind::Polygon) => {
             let (esc, back, enter) = ui.input(|i| {
                 (
                     i.key_pressed(egui::Key::Escape),
@@ -177,7 +246,10 @@ pub fn gestures(
             }
             if finish {
                 let poly = std::mem::take(&mut draft.points);
-                return Some(Gesture::Polygon(poly));
+                return Some(match tool {
+                    Tool::Draw(k) => Gesture::Draw(k, poly),
+                    _ => Gesture::Polygon(poly),
+                });
             }
             if !draft.points.is_empty() {
                 let mut pts = draft.points.clone();
@@ -197,28 +269,84 @@ pub fn gestures(
                 );
             }
         }
-        Tool::Line => {
+        Tool::Line | Tool::Draw(ShapeKind::Line | ShapeKind::Rect | ShapeKind::Circle) => {
             if resp.drag_started_by(egui::PointerButton::Primary) {
                 draft.line_start = resp.interact_pointer_pos().and_then(to_idx);
             }
             if let Some(a) = draft.line_start {
                 let b = ui.input(|i| i.pointer.interact_pos()).and_then(to_idx);
                 if let Some(b) = b {
-                    draw(&[a, b], false);
+                    match tool {
+                        Tool::Draw(ShapeKind::Rect) => {
+                            draw(&[a, [b[0], a[1]], b, [a[0], b[1]]], true)
+                        }
+                        Tool::Draw(ShapeKind::Circle) => {
+                            // A preview in index space (the shape itself is
+                            // a circle in data coordinates).
+                            let r = (b[0] - a[0]).hypot(b[1] - a[1]);
+                            let ring: Vec<[f64; 2]> = (0..48)
+                                .map(|k| {
+                                    let t = k as f64 / 48.0 * std::f64::consts::TAU;
+                                    [a[0] + r * t.cos(), a[1] + r * t.sin()]
+                                })
+                                .collect();
+                            draw(&ring, true);
+                        }
+                        _ => draw(&[a, b], false),
+                    }
                 }
                 if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
                     draft.line_start = None;
                     if let Some(b) = b
-                        && ((b[0] - a[0]).abs() + (b[1] - a[1]).abs()) > 0.5
+                        && ((b[0] - a[0]).abs() + (b[1] - a[1]).abs()) > 0.2
                     {
-                        return Some(Gesture::Line(a, b));
+                        return Some(match tool {
+                            Tool::Draw(k) => Gesture::Draw(k, vec![a, b]),
+                            _ => Gesture::Line(a, b),
+                        });
                     }
                 }
+            }
+        }
+        Tool::Draw(k @ (ShapeKind::Point | ShapeKind::Text)) => {
+            if resp.clicked_by(egui::PointerButton::Primary)
+                && let Some(i) = resp.interact_pointer_pos().and_then(to_idx)
+            {
+                return Some(Gesture::Draw(k, vec![i]));
             }
         }
         _ => {}
     }
     None
+}
+
+/// Build an annotation's shape in data coordinates from a drawing gesture
+/// (points in index space, mapped by `to_data`).
+pub fn shape_from(
+    kind: ShapeKind,
+    pts: &[[f64; 2]],
+    to_data: &dyn Fn([f64; 2]) -> [f64; 2],
+) -> Option<crate::annotations::Shape> {
+    use crate::annotations::Shape;
+    let d: Vec<[f64; 2]> = pts.iter().map(|p| to_data(*p)).collect();
+    if d.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) || d.is_empty() {
+        return None;
+    }
+    Some(match kind {
+        ShapeKind::Circle if d.len() >= 2 => Shape::Circle {
+            center: d[0],
+            radius: (d[1][0] - d[0][0]).hypot(d[1][1] - d[0][1]),
+        },
+        ShapeKind::Rect if d.len() >= 2 => Shape::Rect { a: d[0], b: d[1] },
+        ShapeKind::Line if d.len() >= 2 => Shape::Line { points: d },
+        ShapeKind::Polygon if d.len() >= 3 => Shape::Polygon { points: d },
+        ShapeKind::Point => Shape::Point { at: d[0] },
+        ShapeKind::Text => Shape::Text {
+            at: d[0],
+            text: "Label".into(),
+        },
+        _ => return None,
+    })
 }
 
 /// A section's line: white with a dark edge, its start marked A and end B.

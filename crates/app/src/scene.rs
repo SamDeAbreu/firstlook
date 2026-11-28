@@ -294,6 +294,48 @@ impl ScenePane {
         if desc { n - i } else { i }
     }
 
+    /// Fraction (0–1) along world axis `k` of coordinate value `v`.
+    fn frac_of(&self, k: usize, v: f64) -> Option<f32> {
+        if let Some(SceneData::Points { extent, .. }) = &self.data {
+            let [a, b] = extent[k];
+            return (b != a).then(|| (v as f32 - a) / (b - a));
+        }
+        let d = match k {
+            0 => self.x_dim,
+            1 => self.y_dim,
+            _ => self.z_dim?,
+        };
+        let c = self.coords.get(d)?;
+        let lon = c.dim.kind == AxisKind::Longitude;
+        let i = c.index_of(v).or_else(|| {
+            lon.then(|| c.index_of(v + 360.0).or_else(|| c.index_of(v - 360.0)))
+                .flatten()
+        })?;
+        let n = (c.len().max(2) - 1) as f64;
+        let desc = match c.dim.kind {
+            AxisKind::Vertical { down: true } => c.ascending(),
+            _ => c.values.is_some() && !c.ascending(),
+        };
+        let f = (i / n).clamp(0.0, 1.0);
+        Some(if desc { 1.0 - f } else { f } as f32)
+    }
+
+    /// World position of data coordinates (x, y) and an optional vertical
+    /// coordinate (the bottom of the box when absent or not applicable).
+    pub fn world_of(&self, x: f64, y: f64, z: Option<f64>) -> Option<[f32; 3]> {
+        let h = self.half();
+        let (fx, fy) = (self.frac_of(0, x)?, self.frac_of(1, y)?);
+        let fz = match (z, self.kind) {
+            (Some(z), SceneKind::Volume | SceneKind::Points) => self.frac_of(2, z).unwrap_or(0.0),
+            _ => 0.0,
+        };
+        Some([
+            (fx - 0.5) * 2.0 * h[0],
+            (fz - 0.5) * 2.0 * h[1],
+            (0.5 - fy) * 2.0 * h[2],
+        ])
+    }
+
     /// The name of world axis `k` (0 east, 1 north, 2 up).
     pub fn axis_name(&self, k: usize) -> String {
         if let Some(p) = &self.points {

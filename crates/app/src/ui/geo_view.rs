@@ -447,6 +447,12 @@ pub fn show(
             super::tools::paint_transect(&painter, &run);
         }
     }
+    // Annotations: data coordinates are longitude/latitude here.
+    let geo_map =
+        |pts: &[[f64; 2]]| -> Vec<Vec<Pos2>> { annotation_runs(&params, pts, &to_screen) };
+    for a in ctx.annotations {
+        a.paint(&painter, &geo_map);
+    }
 
     // ---- Pick and area gestures. ----
     let clamp_idx = |i: [f64; 2]| -> (usize, usize) {
@@ -495,6 +501,14 @@ pub fn show(
         }
         Some(super::tools::Gesture::Line(a, b)) => {
             ctx.actions.push(Action::Transect { pane: ctx.id, a, b })
+        }
+        Some(super::tools::Gesture::Draw(kind, pts)) => {
+            let (cx, cy) = (&m.coords[m.x_dim], &m.coords[m.y_dim]);
+            if let Some(shape) = super::tools::shape_from(kind, &pts, &|q| {
+                [cx.value_at(q[0] - 0.5), cy.value_at(q[1] - 0.5)]
+            }) {
+                ctx.actions.push(Action::AddAnnotation(shape));
+            }
         }
         None => {}
     }
@@ -613,4 +627,24 @@ pub(crate) fn outline(p: &ProjParams) -> Vec<[f64; 2]> {
             pts
         }
     }
+}
+
+/// Longitude/latitude points of an annotation, projected to the screen
+/// (a single point is placed if visible).
+pub(crate) fn annotation_runs(
+    params: &ProjParams,
+    pts: &[[f64; 2]],
+    to_screen: &dyn Fn([f64; 2]) -> Pos2,
+) -> Vec<Vec<Pos2>> {
+    if pts.len() == 1 {
+        return params
+            .forward(pts[0][0], pts[0][1])
+            .map(|q| vec![vec![to_screen(q)]])
+            .unwrap_or_default();
+    }
+    params
+        .project_line(pts.iter().copied())
+        .into_iter()
+        .map(|r| r.into_iter().map(to_screen).collect())
+        .collect()
 }

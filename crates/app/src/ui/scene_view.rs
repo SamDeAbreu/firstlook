@@ -97,6 +97,30 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
                 solid_cuts: s.solid_cuts,
             },
         ));
+        // Annotations, projected through the camera (drawn on top).
+        let aspect = rect.width() / rect.height().max(1.0);
+        for a in ctx.annotations {
+            let to_screen = |p: &[f64; 2]| -> Option<egui::Pos2> {
+                let w = s.world_of(p[0], p[1], a.z)?;
+                let n = s.camera.project(aspect, w)?;
+                Some(pos2(
+                    rect.center().x + n[0] * rect.width() / 2.0,
+                    rect.center().y - n[1] * rect.height() / 2.0,
+                ))
+            };
+            let map = |pts: &[[f64; 2]]| -> Vec<Vec<egui::Pos2>> {
+                let mut runs = vec![Vec::new()];
+                for p in pts {
+                    match to_screen(p) {
+                        Some(q) => runs.last_mut().unwrap().push(q),
+                        None => runs.push(Vec::new()),
+                    }
+                }
+                runs.retain(|r| !r.is_empty());
+                runs
+            };
+            a.paint(&painter, &map);
+        }
         // Compact colorbar.
         if let Some(i) = ctx.colormaps.index_of(&s.color.cmap) {
             let bar = Rect::from_min_size(

@@ -32,10 +32,13 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
         Some(Pane::Scene(s)) => app.dataset(s.dataset).map(|d| d.meta.clone()),
         _ => None,
     };
+    let annotations = &mut app.annotations;
     let Some(entry) = app.panes.get_mut(&id) else {
         return;
     };
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match &mut entry.pane {
+    let ann_cx = annotation_context(&entry.pane);
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        match &mut entry.pane {
         Pane::Map(m) => {
             ui.label(RichText::new(m.var.display_name()).strong().size(14.5));
             ui.label(RichText::new(&m.var.path).weak().small());
@@ -56,6 +59,10 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
         Pane::Empty => {
             ui.label(RichText::new("Empty pane").strong());
             ui.label(RichText::new("Click a variable in the Data panel to show it here. Right-click a variable to open it in a new pane.").weak());
+        }
+        }
+        if let Some(cx) = &ann_cx {
+            crate::annotations::editor(ui, annotations, cx);
         }
     });
     if to_line && let Some(Pane::Map(m)) = app.panes.get(&id).map(|e| &e.pane) {
@@ -483,6 +490,59 @@ fn scene_controls(
                 .small(),
         );
     });
+}
+
+/// Axis names and a centre and size for new annotations, from the view.
+fn annotation_context(p: &Pane) -> Option<crate::annotations::EditorContext> {
+    let mid = |c: &Coord| -> (f64, f64) {
+        let n = c.len().max(1);
+        let (a, b) = (c.value(0), c.value(n - 1));
+        ((a + b) / 2.0, (b - a).abs().max(1e-9))
+    };
+    match p {
+        Pane::Map(m) => {
+            let (cx, sx) = mid(&m.coords[m.x_dim]);
+            let (cy, sy) = mid(&m.coords[m.y_dim]);
+            let z =
+                m.cf.dims
+                    .iter()
+                    .find(|d| matches!(d.kind, firstlook_core::cf::AxisKind::Vertical { .. }))
+                    .map(|d| d.dim.clone());
+            Some(crate::annotations::EditorContext {
+                x_name: m.var.dims[m.x_dim].name.clone(),
+                y_name: m.var.dims[m.y_dim].name.clone(),
+                z_name: z,
+                center: [cx, cy],
+                size: sx.min(sy) / 4.0,
+            })
+        }
+        Pane::Scene(s) if s.kind != SceneKind::Points => {
+            let (cx, sx) = mid(&s.coords[s.x_dim]);
+            let (cy, sy) = mid(&s.coords[s.y_dim]);
+            Some(crate::annotations::EditorContext {
+                x_name: s.var.dims[s.x_dim].name.clone(),
+                y_name: s.var.dims[s.y_dim].name.clone(),
+                z_name: s.z_dim.map(|d| s.var.dims[d].name.clone()),
+                center: [cx, cy],
+                size: sx.min(sy) / 4.0,
+            })
+        }
+        Pane::Scene(s) => Some(crate::annotations::EditorContext {
+            x_name: s.axis_name(0),
+            y_name: s.axis_name(1),
+            z_name: Some(s.axis_name(2)),
+            center: [0.0, 0.0],
+            size: 10.0,
+        }),
+        Pane::Mesh(m) => Some(crate::annotations::EditorContext {
+            x_name: "lon".into(),
+            y_name: "lat".into(),
+            z_name: None,
+            center: [m.projection.lon0, m.projection.lat0],
+            size: 20.0,
+        }),
+        _ => None,
+    }
 }
 
 /// Crop box, per axis, shown in coordinate values.
@@ -1191,7 +1251,7 @@ fn view(m: &mut MapPane, s: &mut crate::Settings, ui: &mut Ui) {
         }
         ui.label(
             RichText::new(
-                "Click the map (once it has focus) for a time series at that point; Shift+drag to average an area.",
+                "Click the map (once it has focus) for a time series at that point. The tools in the map's corner average a box or polygon, draw a section line, or add annotations; right-click a point for profiles through it.",
             )
             .weak()
             .small(),
@@ -1266,7 +1326,7 @@ fn line_controls(ui: &mut Ui, id: PaneId, l: &mut LinePane, actions: &mut Vec<Ac
     ui.add_space(4.0);
     section(ui, "Series", true, |ui| {
         if l.series.is_empty() {
-            ui.label(RichText::new("Click a map to add the time series at a point, Shift+drag for an area mean, or right-click a variable → Add as a line series.").weak());
+            ui.label(RichText::new("Click a map to add the time series at a point, use the box or polygon tool for an area mean, right-click a map point for a profile, or right-click a variable → Add as a line series.").weak());
         }
         for s in &mut l.series {
             ui.horizontal(|ui| {

@@ -67,6 +67,7 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
     The vertical axis can be scaled, and depth and pressure axes are drawn pointing down.
   - **Surface**: the slice as a lit 3-D surface, with height and color from the value.
   - **Points**: values placed by longitude/latitude and depth (or time) variables of the same shape, such as Argo or other point data. Use the context menu → **Open as a point cloud**, or the Points plot type.
+  - **Crop**: limit the box along each axis (shown in coordinate values). One-click buttons crop to the middle level or a middle section, and the cut faces of a volume can be drawn as solid cross-sections. **Open as a heatmap** turns the cropped plane (a level, a north–south or an east–west section) into a map pane.
   - **Sizes**: data is read once per view and downsampled to fit the GPU (512² surfaces, up to 256³ volume voxels, 2 million points).
   - **Stepping**: 3-D views step and animate through the remaining dimensions like maps.
 
@@ -74,9 +75,24 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
 - **Animation**: **Play** (or Space) in the bottom bar steps through time (or the next dimension) at a chosen speed, with optional looping. Linked panes follow. Playback is buffered:
   - Upcoming steps are prefetched: 8 for local files and 24 for remote files, limited to what fits in memory.
   - A step is shown only once it is fully loaded. Until then the bar says "buffering", so frames never appear half-drawn.
+- **Map tools** (a strip in each map's corner):
+
+  ![A polygon mean over North America and its time series](docs/screenshots/fb-polygon-mean.png)
+
+  - **Pan and pick** (default): drag to move, click a point for its time series. Right or middle drag pans with every tool.
+  - **Box** and **polygon means**: drag a box, or click the corners of a polygon and double-click. The area-weighted mean over time opens beside the map. Shift+drag draws a box with any tool.
+  - **Line**: drag across the map for the values along it, sampled bilinearly against distance in km. For a field with levels you get a vertical section (distance × depth or pressure) that steps and animates like any map. Sections are derived variables, so they are computed on the cluster for remote files.
+
+    ![A vertical temperature section along a drawn line](docs/screenshots/fb-section.png)
+  - **Pen**: draw annotations (circle, box, line, polygon, point, text).
+  - **Right-click a point** to plot along any dimension through it: the time series, a vertical profile, or the row or column through it.
+- **Annotations** are shapes in data coordinates (for example longitude and latitude), drawn on every map, globe, mesh and 3-D view, with an optional vertical position (depth, level) for 3-D views. Add them with the pen or from the **Annotations** section of the controls, then edit their numbers, color and width, hide or delete them.
+
+  ![A circle annotation at the surface of a 3-D temperature volume](docs/screenshots/fb-annotation-volume.png)
+- **More room for plots**: hide the Data panel (Ctrl+B) or the controls (Ctrl+Alt+B) with the buttons at the top right, drag the panels narrower or wider, and maximize a pane with the button in its tab bar (Ctrl+M; Esc restores).
 - **Several plots in one window**: panes tile freely. Split a pane right or below, drag a pane by its tab to move it beside, above or into another pane (as a tab), resize by dragging the gaps, and close it with its × button. Right-click a variable in the Data panel to open it in a new pane or add it to a line plot.
 - **Linked panes**: stepping time or level in one pane steps every linked pane. Panes match dimensions by name or kind and translate by coordinate value, so a daily file and an hourly file stay on the same date. The chain button in each pane's tab bar links or unlinks it.
-- **Line plots**: any number of series on one axis, with time series from different files lined up by date. Click a map to plot the time series at that point; Shift+drag to plot an area mean (weighted by cos(latitude) on lon/lat grids). Markers on the map match the series colors. Hover shows every series' value at that date, and a click on the line plot moves linked maps to that date. Scroll zooms, drag pans, double-click resets. Long series are drawn as a per-pixel min/max envelope. 1-D variables plot as profiles with sliders for their other dimensions.
+- **Line plots**: any number of series on one axis, with time series from different files lined up by date. Click a map to plot the time series at that point; draw a box or polygon for an area mean (weighted by cos(latitude) on lon/lat grids). Markers on the map match the series colors. Hover shows every series' value at that date, and a click on the line plot moves linked maps to that date. Scroll zooms, drag pans, double-click resets. Long series are drawn as a per-pixel min/max envelope. 1-D variables plot as profiles with sliders for their other dimensions.
 - **Lazy, multi-resolution reading**: a map never reads a whole variable. It asks for 256×256 tiles of the plane it shows, at the level whose cells match the screen's pixels: a coarse overview first (instant), then finer tiles for what is on screen as you zoom, then the neighbours and the next time step in the background. Tiles are built from chunk-aligned blocks, decoded once into a bounded LRU cache (1 GB by default; **Cache** in the top bar, or `--cache-mb`), so each compressed chunk is decompressed once however many tiles and zoom levels use it. While a new step loads, the previous one stays on screen.
 - **Parallel decompression**: for compressed NetCDF-4 and HDF5 files (deflate, shuffle, fletcher32), FirstLook asks HDF5 where each chunk is, then reads and inflates the chunks on all cores. netCDF-C and HDF5 are single-threaded behind a global lock, so this makes big compressed planes about 3× faster to show on a 4-core machine. Other filters fall back to netCDF-C, with identical results.
 - **Remote mode** (the **Remote** button in the top bar):
@@ -94,7 +110,7 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
   |---|---|
   | Derivatives | nth-order ∂ⁿ/∂xⁿ along any dimension (longitude, latitude, time, level, …), and mixed partials such as ∂²/∂x∂t |
   | Vector calculus | gradient components and magnitude, divergence, vertical vorticity, and any component of the 3-D curl |
-  | Statistics | mean along a dimension; anomaly from that mean |
+  | Statistics | mean along a dimension, optionally over a range (a base period, a band of levels); anomaly from that mean |
   | Comparisons | difference between two variables, also from another open file (another run) |
   | Units | conversions with presets (K → °C, Pa → hPa, kg m⁻² s⁻¹ → mm day⁻¹, m s⁻¹ → knot, …) |
 
@@ -154,7 +170,11 @@ firstlook ssh://bouchet/~/data/run1.nc   # open a remote file (connects first)
 | Change colormap | Click the colorbar, or **Color → Colormap** |
 | Fix color limits | Type or drag the numbers at the colorbar's ends |
 | Time series at a point | Click the map (a line pane opens beside it) |
-| Area-mean time series | Shift+drag a box on the map |
+| Area-mean time series | The box or polygon tool in the map's corner (or Shift+drag a box) |
+| Profile through a point | Right-click the map → **Plot along** depth, time, x or y |
+| Section along a line | The line tool: drag across the map |
+| Annotations | The pen tool in the map's corner, or **Annotations** in the controls |
+| More room | Hide the Data panel (Ctrl+B) or the controls (Ctrl+Alt+B); maximize a pane (Ctrl+M, Esc restores) |
 | Jump maps to a date | Click that date on a line plot (linked panes) |
 | New pane | The split buttons in a pane's tab bar, or right-click a variable → Open in a new pane |
 | Rearrange panes | Drag a pane's tab; drag the gaps between panes to resize |

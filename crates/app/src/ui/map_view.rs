@@ -364,6 +364,35 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
     for t in &m.transects {
         super::tools::paint_transect(&painter, &[mp.to_screen(t[0]), mp.to_screen(t[1])]);
     }
+    {
+        // Annotations: data coordinates → index space → screen.
+        let (cx, cy) = (&m.coords[m.x_dim], &m.coords[m.y_dim]);
+        // Longitudes may be given in either convention (−180–180 or 0–360).
+        let lon = cx.dim.kind == firstlook_core::cf::AxisKind::Longitude;
+        let ix = |v: f64| {
+            cx.index_of(v).or_else(|| {
+                lon.then(|| cx.index_of(v + 360.0).or_else(|| cx.index_of(v - 360.0)))
+                    .flatten()
+            })
+        };
+        let map = |pts: &[[f64; 2]]| -> Vec<Vec<egui::Pos2>> {
+            let mut runs = vec![Vec::new()];
+            for p in pts {
+                match (ix(p[0]), cy.index_of(p[1])) {
+                    (Some(i), Some(j)) => runs
+                        .last_mut()
+                        .unwrap()
+                        .push(mp.to_screen([i + 0.5, j + 0.5])),
+                    _ => runs.push(Vec::new()),
+                }
+            }
+            runs.retain(|r| !r.is_empty());
+            runs
+        };
+        for a in ctx.annotations {
+            a.paint(&painter, &map);
+        }
+    }
 
     // ---- Pick and area gestures. ----
     let clamp_idx = |i: [f64; 2]| -> (usize, usize) {
@@ -422,6 +451,14 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
         }
         Some(super::tools::Gesture::Line(a, b)) => {
             ctx.actions.push(Action::Transect { pane: ctx.id, a, b })
+        }
+        Some(super::tools::Gesture::Draw(kind, pts)) => {
+            let (cx, cy) = (&m.coords[m.x_dim], &m.coords[m.y_dim]);
+            if let Some(shape) = super::tools::shape_from(kind, &pts, &|q| {
+                [cx.value_at(q[0] - 0.5), cy.value_at(q[1] - 0.5)]
+            }) {
+                ctx.actions.push(Action::AddAnnotation(shape));
+            }
         }
         None => {}
     }
