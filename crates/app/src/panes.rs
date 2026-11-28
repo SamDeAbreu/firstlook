@@ -7,6 +7,7 @@ use firstlook_core::cf::{AxisKind, CfTime, VarCf};
 use firstlook_core::coords::Coord;
 use firstlook_core::tiles::{PlaneKey, TileStats};
 use firstlook_core::{CancelToken, DatasetMeta, Variable};
+use firstlook_render::{CoordLut, ProjParams};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -87,6 +88,68 @@ pub struct MapPane {
     pub overview_level: u32,
     pub tiles_missing: usize,
     pub error: Option<String>,
+    /// Map projection (geographic longitude/latitude planes only); `None`
+    /// shows the grid in index space.
+    pub projection: Option<ProjParams>,
+    pub geo_view: Option<GeoView>,
+    pub geo_target: Option<GeoView>,
+    /// Longitude/latitude → source cell lookup for the plotted dims.
+    pub lut: Option<Arc<CoordLut>>,
+    pub lut_dims: (usize, usize),
+    pub coastlines: bool,
+    pub graticule: bool,
+}
+
+/// What a projected map shows: the plane point at the centre of the pane
+/// and plane units per screen point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeoView {
+    pub center: [f64; 2],
+    pub scale: f64,
+}
+
+impl GeoView {
+    pub fn to_screen(&self, rect: egui::Rect, p: [f64; 2]) -> egui::Pos2 {
+        egui::pos2(
+            rect.center().x + ((p[0] - self.center[0]) / self.scale) as f32,
+            rect.center().y - ((p[1] - self.center[1]) / self.scale) as f32,
+        )
+    }
+
+    pub fn to_plane(&self, rect: egui::Rect, s: egui::Pos2) -> [f64; 2] {
+        [
+            self.center[0] + (s.x - rect.center().x) as f64 * self.scale,
+            self.center[1] - (s.y - rect.center().y) as f64 * self.scale,
+        ]
+    }
+
+    /// The plane window shown in `rect`: (min, max) with y up.
+    pub fn window(&self, rect: egui::Rect) -> ([f64; 2], [f64; 2]) {
+        let (hw, hh) = (
+            rect.width() as f64 / 2.0 * self.scale,
+            rect.height() as f64 / 2.0 * self.scale,
+        );
+        (
+            [self.center[0] - hw, self.center[1] - hh],
+            [self.center[0] + hw, self.center[1] + hh],
+        )
+    }
+
+    pub fn close_to(&self, o: &GeoView) -> bool {
+        (self.scale / o.scale - 1.0).abs() < 1e-3
+            && (self.center[0] - o.center[0]).abs() < self.scale * 0.5
+            && (self.center[1] - o.center[1]).abs() < self.scale * 0.5
+    }
+
+    pub fn lerp(&self, o: &GeoView, t: f64) -> GeoView {
+        GeoView {
+            center: [
+                self.center[0] + (o.center[0] - self.center[0]) * t,
+                self.center[1] + (o.center[1] - self.center[1]) * t,
+            ],
+            scale: (self.scale.ln() + (o.scale.ln() - self.scale.ln()) * t).exp(),
+        }
+    }
 }
 
 impl MapPane {
@@ -137,6 +200,97 @@ impl MapPane {
             overview_level: 0,
             tiles_missing: 0,
             error: None,
+            projection: None,
+            geo_view: None,
+            geo_target: None,
+            lut: None,
+            lut_dims: (usize::MAX, usize::MAX),
+            coastlines: geographic,
+            graticule: true,
+        }
+    }
+
+    /// Plotted as longitude (x) against latitude (y), with coordinate values.
+    pub fn is_geographic(&self) -> bool {
+        self.coords_loaded
+            && self.cf.dims[self.x_dim].kind == AxisKind::Longitude
+            && self.cf.dims[self.y_dim].kind == AxisKind::Latitude
+            && self.coords[self.x_dim].values.is_some()
+            && self.coords[self.y_dim].values.is_some()
+    }
+
+    /// The longitude/latitude lookup for the plotted dims (built on demand).
+    pub fn geo_lut(&mut self) -> Option<Arc<CoordLut>> {
+        if !self.is_geographic() {
+            return None;
+        }
+        if self.lut.is_none() || self.lut_dims != (self.x_dim, self.y_dim) {
+            let lon = self.coords[self.x_dim].values.clone()?;
+            let lat = self.coords[self.y_dim].values.clone()?;
+            let id = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (self.source_uid, &self.var.path, self.x_dim, self.y_dim).hash(&mut h);
+                h.finish()
+            };
+            self.lut = CoordLut::build(id, &lon, &lat).map(Arc::new);
+            self.lut_dims = (self.x_dim, self.y_dim);
+        }
+        self.lut.clone()
+    }
+
+    /// Projected and drawable: a projection is chosen and the grid is
+    /// geographic.
+    pub fn projected(&mut self) -> Option<(ProjParams, Arc<CoordLut>)> {
+        let p = self.projection?;
+        Some((p, self.geo_lut()?))
+    }
+
+    /// Fit the data's longitude/latitude extent (or the whole map) into
+    /// `rect` with a small margin.
+    pub fn geo_fit(&self, rect: egui::Rect, p: &ProjParams) -> GeoView {
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        if let (Some(lon), Some(lat)) = (
+            &self.coords[self.x_dim].values,
+            &self.coords[self.y_dim].values,
+        ) && !lon.is_empty()
+            && !lat.is_empty()
+        {
+            let (lo0, lo1) = (
+                lon[0].min(lon[lon.len() - 1]),
+                lon[0].max(lon[lon.len() - 1]),
+            );
+            let (la0, la1) = (
+                lat[0].min(lat[lat.len() - 1]),
+                lat[0].max(lat[lat.len() - 1]),
+            );
+            let global = lo1 - lo0 > 300.0;
+            for i in 0..=40 {
+                for j in 0..=40 {
+                    let lon = if global {
+                        -180.0 + 360.0 * i as f64 / 40.0
+                    } else {
+                        lo0 + (lo1 - lo0) * i as f64 / 40.0
+                    };
+                    let lat = la0 + (la1 - la0) * j as f64 / 40.0;
+                    if let Some(q) = p.forward(lon, lat) {
+                        x0 = x0.min(q[0]);
+                        x1 = x1.max(q[0]);
+                        y0 = y0.min(q[1]);
+                        y1 = y1.max(q[1]);
+                    }
+                }
+            }
+        }
+        if !(x1 > x0 && y1 > y0) {
+            let e = p.extent();
+            (x0, y0, x1, y1) = (e[0], e[1], e[2], e[3]);
+        }
+        let (w, h) = (rect.width().max(1.0) as f64, rect.height().max(1.0) as f64);
+        let scale = ((x1 - x0) / w).max((y1 - y0) / h) * 1.04;
+        GeoView {
+            center: [(x0 + x1) / 2.0, (y0 + y1) / 2.0],
+            scale,
         }
     }
 

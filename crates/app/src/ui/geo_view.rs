@@ -1,0 +1,509 @@
+//! A map pane drawn through a map projection (or as a globe): per-pixel
+//! inverse projection on the GPU, coastlines and graticule on top, and
+//! hover, picking and area selection through the inverse projection.
+
+use super::layout::PaneCtx;
+use super::map_view::{key, prefetch_next, status_badge, tiles_in, update_stats, want};
+use super::{colorbar, hover};
+use crate::Action;
+use crate::panes::{GeoView, MapPane};
+use crate::tilestore::gpu_id;
+use egui::{Color32, Pos2, Rect, Response, Shape, Stroke, Ui, pos2};
+use firstlook_core::tiles::{TILE, level_for, tile_counts};
+use firstlook_render::coast::{Detail, coastlines, graticule};
+use firstlook_render::{
+    CoordLut, GeoDraw, Grid2D, HeatmapPaint, HeatmapStyle, ProjParams, TileDraw,
+};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+/// Coastline stroke for dark or light canvases.
+pub fn coast_stroke(dark: bool) -> Stroke {
+    if dark {
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(235, 235, 235, 200))
+    } else {
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(20, 20, 20, 200))
+    }
+}
+
+fn graticule_stroke(dark: bool) -> Stroke {
+    if dark {
+        Stroke::new(0.7, Color32::from_rgba_unmultiplied(255, 255, 255, 45))
+    } else {
+        Stroke::new(0.7, Color32::from_rgba_unmultiplied(0, 0, 0, 45))
+    }
+}
+
+/// Source cell under a screen point, if the point shows data.
+fn index_at(
+    view: &GeoView,
+    rect: Rect,
+    p: &ProjParams,
+    lut: &CoordLut,
+    s: Pos2,
+) -> Option<[f64; 2]> {
+    let q = view.to_plane(rect, s);
+    let [lon, lat] = p.inverse(q[0], q[1])?;
+    Some([lut.lon_index(lon)?, lut.lat_index(lat)?])
+}
+
+pub fn show(
+    ctx: &mut PaneCtx,
+    m: &mut MapPane,
+    ui: &mut Ui,
+    rect: Rect,
+    resp: &Response,
+    params: ProjParams,
+    lut: Arc<CoordLut>,
+) {
+    let dark = ui.visuals().dark_mode;
+    let dt = ui.input(|i| i.stable_dt).min(0.1) as f64;
+    let ppp = ui.ctx().pixels_per_point() as f64;
+    let shift = ui.input(|i| i.modifiers.shift);
+    let mut params = params;
+
+    // ---- View: fit, pan or rotate, zoom, animate. ----
+    if m.needs_fit || m.geo_view.is_none() {
+        let fit = m.geo_fit(rect, &params);
+        if m.geo_view.is_none() {
+            m.geo_view = Some(fit);
+        }
+        m.geo_target = Some(fit);
+        m.needs_fit = false;
+    }
+    let mut view = m.geo_view.unwrap();
+    let mut target = m.geo_target.unwrap_or(view);
+    let area_mode = shift || m.area_drag.is_some();
+    if resp.dragged() && !area_mode {
+        let d = resp.drag_delta();
+        if params.proj.rotates() {
+            // Turn the globe: a point under the pointer follows it.
+            let k = view.scale.to_degrees();
+            params.lon0 = (params.lon0 - d.x as f64 * k + 540.0).rem_euclid(360.0) - 180.0;
+            params.lat0 = (params.lat0 + d.y as f64 * k).clamp(-90.0, 90.0);
+            m.projection = Some(params);
+        } else {
+            target.center[0] -= d.x as f64 * view.scale;
+            target.center[1] += d.y as f64 * view.scale;
+            view.center = target.center;
+        }
+    }
+    if resp.double_clicked() {
+        target = m.geo_fit(rect, &params);
+    }
+    if let Some(pointer) = resp.hover_pos() {
+        let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+        let factor = (-(scroll as f64) * 0.0018).exp() / zoom as f64;
+        if (factor - 1.0).abs() > 1e-6 {
+            let fit = m.geo_fit(rect, &params);
+            let before = target.to_plane(rect, pointer);
+            target.scale = (target.scale * factor).clamp(fit.scale / 2000.0, fit.scale * 2.0);
+            if !params.proj.rotates() {
+                let after = target.to_plane(rect, pointer);
+                target.center[0] += before[0] - after[0];
+                target.center[1] += before[1] - after[1];
+            }
+        }
+    }
+    if !view.close_to(&target) {
+        view = view.lerp(&target, 1.0 - (-dt * 14.0).exp());
+        ui.ctx().request_repaint();
+    } else {
+        view = target;
+    }
+    m.geo_view = Some(view);
+    m.geo_target = Some(target);
+
+    // ---- Levels and the tiles under the visible part of the map. ----
+    let (nx, ny) = m.extent();
+    // Sample the pane: source cells under a grid of points give the visible
+    // tiles and the local density of cells per pixel.
+    const N: usize = 24;
+    let mut samples: Vec<Option<[f64; 2]>> = Vec::with_capacity((N + 1) * (N + 1));
+    for j in 0..=N {
+        for i in 0..=N {
+            let s = pos2(
+                rect.left() + rect.width() * i as f32 / N as f32,
+                rect.top() + rect.height() * j as f32 / N as f32,
+            );
+            samples.push(index_at(&view, rect, &params, &lut, s));
+        }
+    }
+    let step_px = (rect.width() as f64 / N as f64).max(1.0) * ppp;
+    let mut density: Vec<f64> = Vec::new();
+    for j in 0..=N {
+        for i in 0..N {
+            if let (Some(a), Some(b)) = (samples[j * (N + 1) + i], samples[j * (N + 1) + i + 1]) {
+                let dx = (a[0] - b[0]).abs();
+                if dx < nx as f64 / 2.0 {
+                    density.push(dx.hypot(a[1] - b[1]) / step_px);
+                }
+            }
+        }
+    }
+    density.sort_by(f64::total_cmp);
+    // The overview: the whole grid at about one cell per pixel of the pane.
+    let overview = level_for(
+        (nx as f64 / (rect.width() as f64 * ppp)).max(ny as f64 / (rect.height() as f64 * ppp)),
+    );
+    let level = density
+        .get(density.len() / 2)
+        .map(|&d| level_for(d))
+        .unwrap_or(overview)
+        .min(overview);
+    m.level = level;
+    m.overview_level = overview;
+    let plane = m.plane();
+    let span = (TILE << level) as f64;
+    let (ntx, nty) = tile_counts(nx, ny, level);
+    let periodic_x = lut.lon_span >= 359.0;
+    let mut visible: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for s in samples.iter().flatten() {
+        let (tx, ty) = ((s[0] / span) as isize, (s[1] / span) as isize);
+        for dy in -1..=1isize {
+            for dx in -1..=1isize {
+                let (mut x, y) = (tx + dx, ty + dy);
+                if periodic_x {
+                    x = x.rem_euclid(ntx as isize);
+                }
+                if x >= 0 && y >= 0 && (x as usize) < ntx && (y as usize) < nty {
+                    visible.insert((x as usize, y as usize));
+                }
+            }
+        }
+    }
+    let visible: Vec<(usize, usize)> = visible.into_iter().collect();
+    let overview_tiles = tiles_in(nx, ny, overview, (0.0, nx as f64), (0.0, ny as f64));
+    for t in &overview_tiles {
+        want(ctx, m.dataset, key(&plane, overview, *t), 0);
+    }
+    if level < overview {
+        for t in &visible {
+            want(ctx, m.dataset, key(&plane, level, *t), 1);
+        }
+    }
+    let overview_done = overview_tiles
+        .iter()
+        .all(|t| ctx.store.has(&key(&plane, overview, *t)));
+    prefetch_next(
+        ctx,
+        m,
+        &plane,
+        overview,
+        &overview_tiles,
+        overview_done,
+        level,
+        &visible,
+    );
+    update_stats(ctx, m, &plane, overview, &overview_tiles, overview_done);
+
+    // ---- Draw tiles through the projection. ----
+    let mut draws = Vec::new();
+    let mut planes = vec![];
+    if !overview_done && let Some(prev) = m.shown_plane.clone().filter(|p| *p != plane) {
+        planes.push(prev);
+    }
+    planes.push(plane.clone());
+    let mut missing = 0;
+    for p in &planes {
+        for l in (level..=overview).rev() {
+            let tiles: Vec<(usize, usize)> = if l == overview {
+                overview_tiles.clone()
+            } else {
+                visible.clone()
+            };
+            for t in tiles {
+                let k = key(p, l, t);
+                match ctx.store.get(&k) {
+                    Some(tile) => {
+                        let f = tile.factor as f64;
+                        draws.push(TileDraw {
+                            grid: Grid2D {
+                                width: tile.w as u32,
+                                height: tile.h as u32,
+                                data: tile.data.clone(),
+                                version: gpu_id(&k),
+                            },
+                            view_min: [0.0; 2],
+                            view_max: [0.0; 2],
+                            clip_max: [
+                                ((nx - tile.x0) as f64 / f) as f32,
+                                ((ny - tile.y0) as f64 / f) as f32,
+                            ],
+                            origin: [tile.x0 as f32, tile.y0 as f32],
+                            factor: f as f32,
+                        });
+                    }
+                    None if l == level && p == &plane => missing += 1,
+                    None => {}
+                }
+            }
+        }
+    }
+    m.tiles_missing = missing;
+    let painter = ui.painter_at(rect);
+    let (wmin, wmax) = view.window(rect);
+    // The globe's disc (or the map's outline) under the data, so missing
+    // values and the far side read as "no data", not as the canvas.
+    let outline = outline(&params);
+    let to_screen = |q: [f64; 2]| view.to_screen(rect, q);
+    let ocean = if dark {
+        Color32::from_rgb(0x1C, 0x20, 0x26)
+    } else {
+        Color32::from_rgb(0xE8, 0xEC, 0xF0)
+    };
+    if outline.len() > 2 {
+        painter.add(Shape::convex_polygon(
+            outline.iter().map(|q| to_screen(*q)).collect(),
+            ocean,
+            Stroke::NONE,
+        ));
+    }
+    if !draws.is_empty() {
+        let style = HeatmapStyle {
+            norm: colorbar::norm_of(m),
+            cmap_row: ctx.colormaps.index_of(&m.color.cmap).unwrap_or(0) as u32,
+            reversed: m.color.reversed,
+            smooth: m.color.smooth,
+            opacity: m.color.opacity,
+            nan_color: [0.0; 4],
+        };
+        painter.add(egui_wgpu::Callback::new_paint_callback(
+            rect,
+            HeatmapPaint {
+                paint_id: ctx.id,
+                tiles: draws,
+                style,
+                geo: Some(GeoDraw {
+                    params,
+                    plane_min: wmin,
+                    plane_max: wmax,
+                    lut: lut.clone(),
+                }),
+            },
+        ));
+    }
+
+    // ---- Graticule, coastlines and the map's edge. ----
+    let draw_lines = |lines: &[Vec<[f64; 2]>], stroke: Stroke| {
+        for line in lines {
+            for run in params.project_line(line.iter().copied()) {
+                let pts: Vec<Pos2> = run.into_iter().map(to_screen).collect();
+                painter.add(Shape::line(pts, stroke));
+            }
+        }
+    };
+    // Visible span in degrees, roughly, for the level of detail.
+    let span_deg = (wmax[0] - wmin[0]).to_degrees();
+    if m.graticule {
+        let step = if span_deg > 120.0 {
+            30.0
+        } else if span_deg > 40.0 {
+            10.0
+        } else {
+            5.0
+        };
+        draw_lines(&graticule(step), graticule_stroke(dark));
+    }
+    if m.coastlines {
+        let detail = if span_deg > 100.0 {
+            Detail::Coarse
+        } else {
+            Detail::Medium
+        };
+        draw_lines(coastlines(detail), coast_stroke(dark));
+    }
+    if outline.len() > 2 {
+        let mut pts: Vec<Pos2> = outline.iter().map(|q| to_screen(*q)).collect();
+        pts.push(pts[0]);
+        painter.add(Shape::line(
+            pts,
+            Stroke::new(1.2, ui.visuals().weak_text_color()),
+        ));
+    }
+
+    // ---- Markers for picked points and areas. ----
+    let cell_lonlat = |ix: f64, iy: f64| -> Option<[f64; 2]> {
+        Some([
+            m.coords[m.x_dim].value_at(ix - 0.5),
+            m.coords[m.y_dim].value_at(iy - 0.5),
+        ])
+    };
+    for mk in &m.markers {
+        if let Some([lon, lat]) = cell_lonlat(mk.ix as f64 + 0.5, mk.iy as f64 + 0.5)
+            && let Some(q) = params.forward(lon, lat)
+        {
+            painter.circle(
+                to_screen(q),
+                5.5,
+                mk.color,
+                Stroke::new(2.0, Color32::WHITE),
+            );
+        }
+    }
+    let box_outline = |x: (f64, f64), y: (f64, f64)| -> Vec<Vec<Pos2>> {
+        // The box edges in longitude/latitude, sampled so they bend with
+        // the projection.
+        let mut pts = Vec::new();
+        let n = 24;
+        for k in 0..=n {
+            pts.push((x.0 + (x.1 - x.0) * k as f64 / n as f64, y.0));
+        }
+        for k in 0..=n {
+            pts.push((x.1, y.0 + (y.1 - y.0) * k as f64 / n as f64));
+        }
+        for k in 0..=n {
+            pts.push((x.1 - (x.1 - x.0) * k as f64 / n as f64, y.1));
+        }
+        for k in 0..=n {
+            pts.push((x.0, y.1 - (y.1 - y.0) * k as f64 / n as f64));
+        }
+        let ll: Vec<[f64; 2]> = pts
+            .into_iter()
+            .filter_map(|(a, b)| cell_lonlat(a, b))
+            .collect();
+        params
+            .project_line(ll)
+            .into_iter()
+            .map(|r| r.into_iter().map(to_screen).collect())
+            .collect()
+    };
+    for a in &m.areas {
+        for run in box_outline((a.x.0 as f64, a.x.1 as f64), (a.y.0 as f64, a.y.1 as f64)) {
+            painter.add(Shape::line(run, Stroke::new(2.0, a.color)));
+        }
+    }
+
+    // ---- Pick and area gestures. ----
+    let clamp_idx = |i: [f64; 2]| -> (usize, usize) {
+        (
+            i[0].clamp(0.0, nx as f64 - 1.0) as usize,
+            i[1].clamp(0.0, ny as f64 - 1.0) as usize,
+        )
+    };
+    if resp.drag_started()
+        && shift
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        m.area_drag = index_at(&view, rect, &params, &lut, p);
+    }
+    if let (Some(start), Some(p)) = (m.area_drag, ui.input(|i| i.pointer.interact_pos())) {
+        let end = index_at(&view, rect, &params, &lut, p);
+        if let Some(end) = end {
+            let (a, b) = (clamp_idx(start), clamp_idx(end));
+            let (x0, x1) = (a.0.min(b.0), a.0.max(b.0) + 1);
+            let (y0, y1) = (a.1.min(b.1), a.1.max(b.1) + 1);
+            for run in box_outline((x0 as f64, x1 as f64), (y0 as f64, y1 as f64)) {
+                painter.add(Shape::line(run, Stroke::new(1.5, Color32::WHITE)));
+            }
+            if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+                m.area_drag = None;
+                ctx.actions.push(Action::Area {
+                    pane: ctx.id,
+                    x: (x0, x1),
+                    y: (y0, y1),
+                });
+            }
+        } else if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+            m.area_drag = None;
+        }
+    }
+    if resp.clicked()
+        && !shift
+        && ctx.focused
+        && let Some(p) = resp.interact_pointer_pos()
+        && let Some(i) = index_at(&view, rect, &params, &lut, p)
+        && i[0] >= 0.0
+        && i[1] >= 0.0
+        && i[0] < nx as f64
+        && i[1] < ny as f64
+    {
+        ctx.actions.push(Action::Pick {
+            pane: ctx.id,
+            ix: i[0] as usize,
+            iy: i[1] as usize,
+        });
+    }
+
+    let over_bar = if m.stats.is_some() || m.shown_plane.is_some() {
+        let mut open = ctx.picker_open;
+        let data_bottom = to_screen([0.0, wmin[1].max(params.extent()[1])]).y;
+        let over = colorbar::overlay(ui, rect, data_bottom, m, ctx.colormaps, &mut open);
+        ctx.picker_open = open;
+        over
+    } else {
+        false
+    };
+
+    // ---- Hover. ----
+    if let Some(pos) = resp.hover_pos()
+        && !resp.dragged()
+        && !over_bar
+        && let Some(idx) = index_at(&view, rect, &params, &lut, pos)
+        && idx[0] >= 0.0
+        && idx[1] >= 0.0
+        && idx[0] < nx as f64
+        && idx[1] < ny as f64
+    {
+        let (ix, iy) = (idx[0] as usize, idx[1] as usize);
+        let mut found = None;
+        for l in level..=overview {
+            let t = (ix / (TILE << l), iy / (TILE << l));
+            if let Some(tile) = ctx.store.get(&key(&plane, l, t)) {
+                found = tile.value_at_source(ix, iy).map(|v| (v, tile.factor));
+                break;
+            }
+        }
+        let mut readout = hover::readout(m, ix, iy, found.map(|x| x.0));
+        if let Some((_, f)) = found
+            && f > 1
+        {
+            readout
+                .coords
+                .push(("cell".into(), format!("mean of {f}×{f}")));
+        }
+        if ctx.settings.show_hover_card {
+            hover::card(ui, rect, pos, m, ctx.colormaps, &readout);
+        }
+        *ctx.hover = Some(readout);
+    }
+    status_badge(ui, rect, m, !overview_done);
+}
+
+/// The map's edge in plane coordinates: the globe's horizon, the polar
+/// views' equator, or the frame of a world map.
+fn outline(p: &ProjParams) -> Vec<[f64; 2]> {
+    use firstlook_render::Projection as P;
+    let circle = |r: f64| -> Vec<[f64; 2]> {
+        (0..180)
+            .map(|k| {
+                let a = k as f64 / 180.0 * std::f64::consts::TAU;
+                [r * a.cos(), r * a.sin()]
+            })
+            .collect()
+    };
+    match p.proj {
+        P::Orthographic => circle(1.0),
+        P::LambertAzimuthal | P::NorthPolarStereo | P::SouthPolarStereo => circle(2.0 - 1e-9),
+        _ => {
+            // Trace the frame: east edge up, north edge west, west edge down,
+            // south edge east, just inside the antimeridian.
+            let e = 179.999;
+            let mut pts = Vec::new();
+            let lat_max = if p.proj == P::Mercator {
+                firstlook_render::projection::MERCATOR_MAX_LAT
+            } else {
+                90.0
+            };
+            for k in 0..=90 {
+                let lat = -lat_max + 2.0 * lat_max * k as f64 / 90.0;
+                pts.extend(p.forward(p.lon0 + e, lat));
+            }
+            for k in 0..=90 {
+                let lat = lat_max - 2.0 * lat_max * k as f64 / 90.0;
+                pts.extend(p.forward(p.lon0 - e, lat));
+            }
+            pts
+        }
+    }
+}

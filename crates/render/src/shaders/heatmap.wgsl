@@ -21,12 +21,147 @@ struct Uniforms {
     // Where the plane ends, in tile cells (partial coarse cells at the edge).
     clip_max: vec2<f32>,
     _pad2: vec2<f32>,
+    // Projected paints (proj > 0): the map-plane window shown, x left->right
+    // and y bottom->top; the projection centre (radians); the tile's first
+    // source cell and cells per tile cell; the coordinate lookup's ranges
+    // (start, span) in degrees.
+    plane_min: vec2<f32>,
+    plane_max: vec2<f32>,
+    center: vec2<f32>,
+    tile_origin: vec2<f32>,
+    lut_lon: vec2<f32>,
+    lut_lat: vec2<f32>,
+    proj: u32,
+    tile_factor: f32,
+    _pad3: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var cmap_tex: texture_2d<f32>;
 @group(0) @binding(2) var cmap_sampler: sampler;
 @group(1) @binding(0) var data_tex: texture_2d<f32>;
+@group(2) @binding(0) var lut_tex: texture_2d<f32>;
+
+const PI: f32 = 3.14159265358979;
+const HALF_PI: f32 = 1.57079632679490;
+const QUARTER_PI: f32 = 0.78539816339745;
+const SQRT2: f32 = 1.41421356237310;
+const SQRT3_2: f32 = 0.86602540378444;
+const MERCATOR_YMAX: f32 = 3.13130133052; // ln tan(45° + 85°/2)
+const EE_A1: f32 = 1.340264;
+const EE_A2: f32 = -0.081106;
+const EE_A3: f32 = 0.000893;
+const EE_A4: f32 = 0.003796;
+
+fn wrap_pi(x: f32) -> f32 {
+    return x - 2.0 * PI * floor((x + PI) / (2.0 * PI));
+}
+
+// Inverse of the azimuthal projections centred on (lon0, lat0): c is the
+// angular distance from the centre.
+fn azimuthal_inverse(x: f32, y: f32, r: f32, c: f32) -> vec2<f32> {
+    let p0 = u.center.y;
+    if (r < 1.0e-7) {
+        return vec2<f32>(0.0, p0);
+    }
+    let p = asin(clamp(cos(c) * sin(p0) + y * sin(c) * cos(p0) / r, -1.0, 1.0));
+    let l = atan2(x * sin(c), r * cos(c) * cos(p0) - y * sin(c) * sin(p0));
+    return vec2<f32>(l, p);
+}
+
+// Plane point -> (lon, lat) in radians relative to the centre longitude;
+// z = 0 outside the map. Mirrors `projection.rs`.
+fn inverse_projection(x: f32, y: f32) -> vec3<f32> {
+    switch u.proj {
+        case 1u: { // Plate Carrée
+            return vec3<f32>(x, y, select(0.0, 1.0, abs(x) <= PI && abs(y) <= HALF_PI));
+        }
+        case 2u: { // Mercator
+            let ok = abs(x) <= PI && abs(y) <= MERCATOR_YMAX;
+            return vec3<f32>(x, 2.0 * atan(exp(y)) - HALF_PI, select(0.0, 1.0, ok));
+        }
+        case 3u: { // Equal Earth: Newton on theta
+            var t = y / EE_A1;
+            for (var i = 0; i < 8; i++) {
+                let t2 = t * t;
+                let t6 = t2 * t2 * t2;
+                let f = t * (EE_A1 + EE_A2 * t2 + t6 * (EE_A3 + EE_A4 * t2)) - y;
+                let df = EE_A1 + 3.0 * EE_A2 * t2 + t6 * (7.0 * EE_A3 + 9.0 * EE_A4 * t2);
+                t = t - f / df;
+            }
+            let s = sin(t) / SQRT3_2;
+            let t2 = t * t;
+            let t6 = t2 * t2 * t2;
+            let d = EE_A1 + 3.0 * EE_A2 * t2 + t6 * (7.0 * EE_A3 + 9.0 * EE_A4 * t2);
+            let l = 3.0 * x * d / (2.0 * sqrt(3.0) * cos(t));
+            let ok = abs(s) <= 1.0 && abs(l) <= PI;
+            return vec3<f32>(l, asin(clamp(s, -1.0, 1.0)), select(0.0, 1.0, ok));
+        }
+        case 4u: { // Mollweide
+            let s = y / SQRT2;
+            let t = asin(clamp(s, -1.0, 1.0));
+            let l = PI * x / (2.0 * SQRT2 * cos(t));
+            let p = asin(clamp((2.0 * t + sin(2.0 * t)) / PI, -1.0, 1.0));
+            return vec3<f32>(l, p, select(0.0, 1.0, abs(s) <= 1.0 && abs(l) <= PI));
+        }
+        case 5u: { // Lambert azimuthal equal-area
+            let r = length(vec2<f32>(x, y));
+            let c = 2.0 * asin(clamp(r / 2.0, 0.0, 1.0));
+            let lp = azimuthal_inverse(x, y, r, c);
+            return vec3<f32>(lp, select(0.0, 1.0, r <= 2.0));
+        }
+        case 6u: { // North polar stereographic
+            let r = length(vec2<f32>(x, y));
+            return vec3<f32>(atan2(x, -y), HALF_PI - 2.0 * atan(r / 2.0), select(0.0, 1.0, r <= 2.0));
+        }
+        case 7u: { // South polar stereographic
+            let r = length(vec2<f32>(x, y));
+            return vec3<f32>(atan2(x, y), -(HALF_PI - 2.0 * atan(r / 2.0)), select(0.0, 1.0, r <= 2.0));
+        }
+        case 8u: { // Orthographic (globe)
+            let r = length(vec2<f32>(x, y));
+            let c = asin(clamp(r, 0.0, 1.0));
+            let lp = azimuthal_inverse(x, y, r, c);
+            return vec3<f32>(lp, select(0.0, 1.0, r <= 1.0));
+        }
+        default: {
+            return vec3<f32>(0.0, 0.0, 0.0);
+        }
+    }
+}
+
+// Linear lookup in a row of the coordinate table; -1 outside it.
+fn lut_lookup(row: i32, t: f32) -> f32 {
+    if (t < 0.0 || t > 1.0) {
+        return -1.0;
+    }
+    let n = textureDimensions(lut_tex).x;
+    let x = t * f32(n - 1u);
+    let i = min(i32(floor(x)), i32(n) - 2);
+    let f = x - f32(i);
+    let a = textureLoad(lut_tex, vec2<i32>(i, row), 0).r;
+    let b = textureLoad(lut_tex, vec2<i32>(i + 1, row), 0).r;
+    return mix(a, b, f);
+}
+
+// Source cell (fractional) under a map pixel; x < 0 when there is none.
+fn projected_index(uv: vec2<f32>) -> vec2<f32> {
+    let px = mix(u.plane_min.x, u.plane_max.x, uv.x);
+    let py = mix(u.plane_max.y, u.plane_min.y, uv.y);
+    let ll = inverse_projection(px, py);
+    if (ll.z < 0.5) {
+        return vec2<f32>(-1.0, -1.0);
+    }
+    let lon = degrees(wrap_pi(ll.x + u.center.x));
+    let lat = degrees(ll.y);
+    let l = u.lut_lon.x + (lon - u.lut_lon.x) - 360.0 * floor((lon - u.lut_lon.x) / 360.0);
+    let ix = lut_lookup(0, (l - u.lut_lon.x) / u.lut_lon.y);
+    let iy = lut_lookup(1, (lat - u.lut_lat.x) / u.lut_lat.y);
+    if (ix < 0.0 || iy < 0.0) {
+        return vec2<f32>(-1.0, -1.0);
+    }
+    return vec2<f32>(ix, iy);
+}
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -112,7 +247,14 @@ fn sample_smooth(idx: vec2<f32>) -> f32 {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let idx = mix(u.view_min, u.view_max, in.uv);
+    var idx = mix(u.view_min, u.view_max, in.uv);
+    if (u.proj > 0u) {
+        let src = projected_index(in.uv);
+        if (src.x < 0.0) {
+            discard;
+        }
+        idx = (src - u.tile_origin) / u.tile_factor;
+    }
     if (idx.x < 0.0 || idx.y < 0.0 || idx.x >= u.data_size.x || idx.y >= u.data_size.y
         || idx.x >= u.clip_max.x || idx.y >= u.clip_max.y) {
         discard;

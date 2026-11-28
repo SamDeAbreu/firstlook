@@ -9,7 +9,7 @@ use crate::{Action, FirstLookApp};
 use egui::{RichText, Ui};
 use firstlook_core::cf::AxisKind;
 use firstlook_core::coords::{Coord, format_data_value};
-use firstlook_render::{ColormapRegistry, NormKind};
+use firstlook_render::{ColormapRegistry, NormKind, ProjParams, Projection};
 
 pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
     let Some(id) = app.focused else { return };
@@ -24,8 +24,9 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
             ui.label(RichText::new(m.var.display_name()).strong().size(14.5));
             ui.label(RichText::new(&m.var.path).weak().small());
             ui.add_space(4.0);
-            to_line = plot_type_map(ui);
+            to_line = plot_type_map(ui, m);
             axes(m, ui);
+            map_projection(m, ui);
             dims(ui, id, &m.cf.dims.iter().map(|d| d.dim.clone()).collect::<Vec<_>>(), &m.coords, &m.free_dims(), &m.indices, &mut actions);
             color(ui, &registry, &mut m.color, m.range);
             view(m, &mut app.settings, ui);
@@ -49,20 +50,29 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
     }
 }
 
-fn plot_type_map(ui: &mut Ui) -> bool {
+fn plot_type_map(ui: &mut Ui, m: &mut MapPane) -> bool {
     let mut to_line = false;
+    let globe = m
+        .projection
+        .is_some_and(|p| p.proj == Projection::Orthographic);
+    let geographic = m.is_geographic();
     section(ui, "Plot type", true, |ui| {
         egui::Grid::new("plot_types")
             .num_columns(3)
             .spacing([4.0, 4.0])
             .show(ui, |ui| {
-                icons::button(
+                if icons::button(
                     ui,
                     Icon::Heatmap,
                     Some("Heatmap"),
-                    true,
+                    !globe,
                     "2-D slice colored by value",
-                );
+                )
+                .clicked()
+                    && globe
+                {
+                    set_projection(m, None);
+                }
                 if icons::button(
                     ui,
                     Icon::Line,
@@ -74,25 +84,137 @@ fn plot_type_map(ui: &mut Ui) -> bool {
                 {
                     to_line = true;
                 }
-                for (k, (icon, label, when)) in [
-                    (Icon::Globe, "Globe", "milestone 5"),
+                let r = ui
+                    .add_enabled_ui(geographic, |ui| {
+                        icons::button(
+                            ui,
+                            Icon::Globe,
+                            Some("Globe"),
+                            globe,
+                            "The field on a globe: drag to turn it, scroll to zoom",
+                        )
+                    })
+                    .inner;
+                if r.clicked() && !globe {
+                    set_projection(m, Some(ProjParams::new(Projection::Orthographic)));
+                }
+                r.on_disabled_hover_text(
+                    "Globes need a longitude/latitude grid on the x and y axes",
+                );
+                ui.end_row();
+                for (icon, label, when) in [
                     (Icon::Volume, "Volume", "milestone 6"),
                     (Icon::Surface, "Surface", "milestone 6"),
                     (Icon::Points, "Points", "milestone 6"),
-                ]
-                .into_iter()
-                .enumerate()
-                {
+                ] {
                     ui.add_enabled_ui(false, |ui| icons::button(ui, icon, Some(label), false, ""))
                         .response
                         .on_disabled_hover_text(format!("{label} plots arrive in {when}"));
-                    if k == 0 {
-                        ui.end_row();
-                    }
                 }
             });
     });
     to_line
+}
+
+fn set_projection(m: &mut MapPane, p: Option<ProjParams>) {
+    m.projection = p;
+    m.geo_view = None;
+    m.geo_target = None;
+    m.needs_fit = true;
+}
+
+/// Projection, centre, coastlines and graticule (longitude/latitude grids).
+fn map_projection(m: &mut MapPane, ui: &mut Ui) {
+    if !m.is_geographic() {
+        return;
+    }
+    section(ui, "Map", true, |ui| {
+        let current = m.projection;
+        let label = current.map(|p| p.proj.label()).unwrap_or("None (grid)");
+        egui::Grid::new("map_grid")
+            .num_columns(2)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                ui.label("Projection");
+                let mut pick: Option<Option<Projection>> = None;
+                egui::ComboBox::from_id_salt("projection")
+                    .width(180.0)
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(current.is_none(), "None (grid)")
+                            .on_hover_text(
+                                "The grid in its own index space, with axes in coordinate values",
+                            )
+                            .clicked()
+                        {
+                            pick = Some(None);
+                        }
+                        for p in Projection::ALL {
+                            if ui
+                                .selectable_label(current.is_some_and(|c| c.proj == p), p.label())
+                                .clicked()
+                            {
+                                pick = Some(Some(p));
+                            }
+                        }
+                    });
+                if let Some(p) = pick {
+                    let keep_lon = current.map(|c| c.lon0).unwrap_or(0.0);
+                    set_projection(
+                        m,
+                        p.map(|p| ProjParams {
+                            lon0: keep_lon,
+                            ..ProjParams::new(p)
+                        }),
+                    );
+                }
+                ui.end_row();
+                if let Some(mut p) = m.projection {
+                    ui.label("Centre");
+                    ui.horizontal(|ui| {
+                        let mut changed = ui
+                            .add(
+                                egui::DragValue::new(&mut p.lon0)
+                                    .range(-180.0..=180.0)
+                                    .speed(1.0)
+                                    .suffix("° lon"),
+                            )
+                            .changed();
+                        if p.proj.uses_lat0() {
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut p.lat0)
+                                        .range(-90.0..=90.0)
+                                        .speed(1.0)
+                                        .suffix("° lat"),
+                                )
+                                .changed();
+                        }
+                        if changed {
+                            m.projection = Some(p);
+                            if !p.proj.rotates() {
+                                m.needs_fit = true;
+                            }
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut m.coastlines, "Coastlines");
+            if m.projection.is_some() {
+                ui.checkbox(&mut m.graticule, "Graticule");
+            }
+        });
+        if m.projection.is_some_and(|p| p.proj.rotates()) {
+            ui.label(
+                RichText::new("Drag to turn the globe, scroll to zoom, double-click to reset.")
+                    .weak()
+                    .small(),
+            );
+        }
+    });
 }
 
 fn dim_label(c: &Coord) -> String {

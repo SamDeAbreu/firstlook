@@ -13,7 +13,13 @@ use firstlook_core::tiles::{PlaneKey, TILE, TileKey, TileStats, level_for, tile_
 use firstlook_render::{Grid2D, HeatmapPaint, HeatmapStyle, TileDraw};
 
 /// Tiles of `level` covering source range `[x0, x1) × [y0, y1)`.
-fn tiles_in(nx: usize, ny: usize, level: u32, x: (f64, f64), y: (f64, f64)) -> Vec<(usize, usize)> {
+pub(crate) fn tiles_in(
+    nx: usize,
+    ny: usize,
+    level: u32,
+    x: (f64, f64),
+    y: (f64, f64),
+) -> Vec<(usize, usize)> {
     let span = (TILE << level) as f64;
     let (ntx, nty) = tile_counts(nx, ny, level);
     let r = |a: f64, b: f64, n: usize| -> (usize, usize) {
@@ -32,7 +38,7 @@ fn tiles_in(nx: usize, ny: usize, level: u32, x: (f64, f64), y: (f64, f64)) -> V
     out
 }
 
-fn key(plane: &PlaneKey, level: u32, (tx, ty): (usize, usize)) -> TileKey {
+pub(crate) fn key(plane: &PlaneKey, level: u32, (tx, ty): (usize, usize)) -> TileKey {
     TileKey {
         plane: plane.clone(),
         level,
@@ -46,6 +52,10 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
     let resp = ui.allocate_rect(rect, Sense::click_and_drag());
     if resp.clicked() || resp.drag_started() {
         ctx.actions.push(Action::Focus(ctx.id));
+    }
+    if let Some((params, lut)) = m.projected() {
+        super::geo_view::show(ctx, m, ui, rect, &resp, params, lut);
+        return;
     }
     let dark = ui.visuals().dark_mode;
     let dt = ui.input(|i| i.stable_dt).min(0.1) as f64;
@@ -129,21 +139,9 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
     let plane = m.plane();
     let span = |l: u32| (TILE << l) as f64;
 
-    let want = |k: TileKey,
-                priority: u32,
-                store: &mut crate::tilestore::TileStore,
-                reqs: &mut Vec<TileRequest>| {
-        if store.want(&k) {
-            reqs.push(TileRequest {
-                key: k,
-                dataset: m.dataset,
-                priority,
-            });
-        }
-    };
     let overview_tiles = tiles_in(nx, ny, overview, (0.0, nx as f64), (0.0, ny as f64));
     for t in &overview_tiles {
-        want(key(&plane, overview, *t), 0, ctx.store, ctx.requests);
+        want(ctx, m.dataset, key(&plane, overview, *t), 0);
     }
     let mut visible = tiles_in(nx, ny, level, vx, vy);
     visible.sort_by(|a, b| {
@@ -156,7 +154,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
     });
     if level < overview {
         for t in &visible {
-            want(key(&plane, level, *t), 1, ctx.store, ctx.requests);
+            want(ctx, m.dataset, key(&plane, level, *t), 1);
         }
         // One ring of neighbours, so short pans find their tiles ready.
         let pad = span(level);
@@ -168,51 +166,24 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
             (vy.0 - pad, vy.1 + pad),
         ) {
             if !visible.contains(&t) {
-                want(key(&plane, level, t), 2, ctx.store, ctx.requests);
+                want(ctx, m.dataset, key(&plane, level, t), 2);
             }
         }
     }
     let overview_done = overview_tiles
         .iter()
         .all(|t| ctx.store.has(&key(&plane, overview, *t)));
-    // Prefetch the next step of the animation dimension once this one is in.
-    if overview_done && let Some(d) = m.animation_dim() {
-        let next = m.indices[d] + 1;
-        if next < m.var.dims[d].len {
-            let mut p2 = plane.clone();
-            p2.fixed[d] = next;
-            for t in &overview_tiles {
-                want(key(&p2, overview, *t), 3, ctx.store, ctx.requests);
-            }
-            if level < overview {
-                for t in &visible {
-                    want(key(&p2, level, *t), 4, ctx.store, ctx.requests);
-                }
-            }
-        }
-    }
-
-    // ---- Statistics and color range from the overview. ----
-    // Until the first plane is complete, use whatever part of the overview
-    // has arrived, so early tiles are not colored against a placeholder range.
-    if overview_done || m.shown_plane.is_none() {
-        let mut st = TileStats::default();
-        let mut sample: Vec<f32> = Vec::new();
-        for t in &overview_tiles {
-            if let Some(tile) = ctx.store.get(&key(&plane, overview, *t)) {
-                st.merge(&tile.stats);
-                sample.extend_from_slice(&tile.data);
-            }
-        }
-        if st.valid > 0 {
-            m.stats = Some(st);
-            m.robust = quantile_range(&sample, 0.02, 0.98, 1 << 18);
-        }
-        if overview_done {
-            m.shown_plane = Some(plane.clone());
-        }
-    }
-    resolve_range(m);
+    prefetch_next(
+        ctx,
+        m,
+        &plane,
+        overview,
+        &overview_tiles,
+        overview_done,
+        level,
+        &visible,
+    );
+    update_stats(ctx, m, &plane, overview, &overview_tiles, overview_done);
 
     // ---- Draw: the previous step underneath while this one loads, then
     // coarse to fine. ----
@@ -244,6 +215,8 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
                                 ((nx - tile.x0) as f64 / f) as f32,
                                 ((ny - tile.y0) as f64 / f) as f32,
                             ],
+                            origin: [tile.x0 as f32, tile.y0 as f32],
+                            factor: f as f32,
                         });
                     }
                     None if l == level && p == &plane => missing += 1,
@@ -269,6 +242,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
                 paint_id: ctx.id,
                 tiles: draws,
                 style,
+                geo: None,
             },
         ));
     }
@@ -284,6 +258,50 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
         },
         dark,
     );
+
+    // Coastlines over longitude/latitude grids.
+    if m.coastlines
+        && let Some(lut) = m.geo_lut()
+    {
+        let half = nx as f64 / 2.0;
+        let detail = if view.scale[0] * rect.width() as f64 > nx as f64 / 6.0 {
+            firstlook_render::coast::Detail::Coarse
+        } else {
+            firstlook_render::coast::Detail::Medium
+        };
+        let stroke = super::geo_view::coast_stroke(dark);
+        for line in firstlook_render::coast::coastlines(detail) {
+            let mut run: Vec<egui::Pos2> = Vec::new();
+            let mut last: Option<f64> = None;
+            for p in line {
+                let idx = lut.lon_index(p[0]).zip(lut.lat_index(p[1]));
+                match idx {
+                    Some((ix, iy)) if last.is_none_or(|l| (ix - l).abs() < half) => {
+                        run.push(mp.to_screen([ix, iy]));
+                        last = Some(ix);
+                    }
+                    Some((ix, iy)) => {
+                        if run.len() > 1 {
+                            painter.add(egui::Shape::line(std::mem::take(&mut run), stroke));
+                        }
+                        run.clear();
+                        run.push(mp.to_screen([ix, iy]));
+                        last = Some(ix);
+                    }
+                    None => {
+                        if run.len() > 1 {
+                            painter.add(egui::Shape::line(std::mem::take(&mut run), stroke));
+                        }
+                        run.clear();
+                        last = None;
+                    }
+                }
+            }
+            if run.len() > 1 {
+                painter.add(egui::Shape::line(run, stroke));
+            }
+        }
+    }
 
     // ---- Markers for picked points and areas. ----
     for mk in &m.markers {
@@ -437,7 +455,7 @@ pub fn resolve_range(m: &mut MapPane) {
     }
 }
 
-fn status_badge(ui: &Ui, rect: Rect, m: &MapPane, loading_overview: bool) {
+pub(crate) fn status_badge(ui: &Ui, rect: Rect, m: &MapPane, loading_overview: bool) {
     let painter = ui.painter_at(rect);
     let dark = ui.visuals().dark_mode;
     if loading_overview || m.tiles_missing > 0 {
@@ -480,6 +498,80 @@ fn status_badge(ui: &Ui, rect: Rect, m: &MapPane, loading_overview: bool) {
             Color32::from_rgb(0xE0, 0x6C, 0x6C),
         );
     }
+}
+
+/// Ask for a tile (if not cached or pending).
+pub(crate) fn want(ctx: &mut PaneCtx, dataset: crate::state::DatasetId, k: TileKey, priority: u32) {
+    if ctx.store.want(&k) {
+        ctx.requests.push(TileRequest {
+            key: k,
+            dataset,
+            priority,
+        });
+    }
+}
+
+/// Prefetch the next step of the animation dimension once this one is in.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prefetch_next(
+    ctx: &mut PaneCtx,
+    m: &MapPane,
+    plane: &PlaneKey,
+    overview: u32,
+    overview_tiles: &[(usize, usize)],
+    overview_done: bool,
+    level: u32,
+    visible: &[(usize, usize)],
+) {
+    if !overview_done {
+        return;
+    }
+    let Some(d) = m.animation_dim() else { return };
+    let next = m.indices[d] + 1;
+    if next >= m.var.dims[d].len {
+        return;
+    }
+    let mut p2 = plane.clone();
+    p2.fixed[d] = next;
+    for t in overview_tiles {
+        want(ctx, m.dataset, key(&p2, overview, *t), 3);
+    }
+    if level < overview {
+        for t in visible {
+            want(ctx, m.dataset, key(&p2, level, *t), 4);
+        }
+    }
+}
+
+/// Statistics and color range from the overview. Until the first plane is
+/// complete, use whatever part of the overview has arrived, so early tiles
+/// are not colored against a placeholder range.
+pub(crate) fn update_stats(
+    ctx: &mut PaneCtx,
+    m: &mut MapPane,
+    plane: &PlaneKey,
+    overview: u32,
+    overview_tiles: &[(usize, usize)],
+    overview_done: bool,
+) {
+    if overview_done || m.shown_plane.is_none() {
+        let mut st = TileStats::default();
+        let mut sample: Vec<f32> = Vec::new();
+        for t in overview_tiles {
+            if let Some(tile) = ctx.store.get(&key(plane, overview, *t)) {
+                st.merge(&tile.stats);
+                sample.extend_from_slice(&tile.data);
+            }
+        }
+        if st.valid > 0 {
+            m.stats = Some(st);
+            m.robust = quantile_range(&sample, 0.02, 0.98, 1 << 18);
+        }
+        if overview_done {
+            m.shown_plane = Some(plane.clone());
+        }
+    }
+    resolve_range(m);
 }
 
 #[cfg(test)]

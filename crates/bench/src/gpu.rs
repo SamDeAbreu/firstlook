@@ -117,12 +117,15 @@ impl Gpu {
                         (y0 - t.y0 as f64) as f32,
                     ],
                     clip_max: [t.w as f32, t.h as f32],
+                    origin: [t.x0 as f32, t.y0 as f32],
+                    factor: t.factor as f32,
                 })
                 .collect();
             let paint = HeatmapPaint {
                 paint_id: 1,
                 tiles: draws,
                 style,
+                geo: None,
             };
             let t0 = Instant::now();
             let mut enc = self.device.create_command_encoder(&Default::default());

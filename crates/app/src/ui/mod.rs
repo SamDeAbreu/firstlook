@@ -7,6 +7,7 @@ mod bottom_bar;
 mod colorbar;
 mod controls;
 mod empty;
+pub(crate) mod geo_view;
 mod hover;
 pub(crate) mod layout;
 pub(crate) mod line_view;
