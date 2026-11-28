@@ -11,7 +11,7 @@
 |---|---|
 | `firstlook-core` | Format-neutral model (`DatasetMeta`, `Group`, `Variable`, `Attribute`), CF interpretation (`cf::VarCf`, `cf::Decoder`, `cf::CfTime`), hyperslab selections, statistics, and the `DataSource` trait. Feature `netcdf` adds the netCDF-C/HDF5 reader (native only). |
 | `firstlook-protocol` | Versioned, transport-agnostic binary API between the app and the agent: postcard messages in length-prefixed frames, LZ4 for large frames, float arrays byte-shuffled then LZ4-compressed. Carries the core types, which are all `serde`-serializable. |
-| `firstlook-render` | wgpu renderers that live in egui-wgpu's callback resources, the colormap registry and its GPU atlas, and normalization. |
+| `firstlook-render` | wgpu renderers that live in egui-wgpu's callback resources, the colormap registry (270 maps) and its GPU atlas, normalization, map projections and coastlines. |
 | `firstlook-app` | The egui interface. It reaches data only through `DataSource`, so a local file, a remote agent and the browser look the same. |
 | `firstlook-agent` | `firstlook agent --stdio`: serves the protocol next to the data, with a worker pool, per-request cancellation and its own block cache. |
 | `firstlook-remote` | The client side: `Session` (handshake, request ids, cancellation, ping), `RemoteSource` (a `DataSource` whose `ServerOps` ask the agent for tiles and series), the SSH client (russh) and the Slurm launcher. Native only. |
@@ -58,6 +58,25 @@ The center of the window is an `egui_tiles` tree of panes (`panes.rs`, `ui/layou
 - A **line pane** holds series: a profile (follows the pane's sliders), a point picked on a map, or an area mean (`core::series`). Time axes are placed in seconds since 1970 of each series' own calendar, so files with different time units line up by date.
 
 Panes report what they want as `Action`s, and the app applies them after drawing. Linked panes step together through `set_index`: the matching dimension is found by name or kind (time, vertical), and the index is translated by coordinate value (`panes::translate_index`).
+
+## Projections and the globe
+
+A map pane of a longitude/latitude plane can be drawn through a projection (`render::projection`). It still uses the same tiles; only the mapping from screen to source cells changes.
+
+```text
+screen pixel ──GeoView──▶ map-plane point ──inverse projection──▶ (lon, lat)
+             ──CoordLut (4096×2 lookup texture)──▶ fractional source cell ──▶ tile cell ──▶ value
+```
+
+- **Drawing.** The fragment shader runs the inverse projection for every pixel (the same formulas as the Rust code, which the tests check round-trip), then looks up the cell in a texture built from the grid's own 1-D coordinates. That makes uneven grids and both longitude conventions exact. Each loaded tile is drawn as a full-pane pass that discards pixels outside the tile.
+- **Which tiles.** The pane samples a 25×25 grid of screen points through the inverse projection. The source cells under them give the visible tiles (with a margin, wrapping in longitude) and the cells-per-pixel density that picks the level.
+- **Overlays.** Coastlines, graticule, markers and area outlines are projected on the CPU with the forward projection. `ProjParams::project_line` splits lines where they leave the visible hemisphere or jump across the antimeridian.
+- **Interaction.** Hover, picks and area selections go through the same screen → (lon, lat) → cell path.
+- **Unprojected grids.** These keep the index-space view (axes in coordinate values). Coastlines are mapped into it through the same lookup.
+
+## Animation
+
+`FirstLookApp::playback_tick` advances the played pane's stepping dimension at the chosen rate, and linked panes follow through `set_index`. While playing, panes prefetch the next steps: `PREFETCH_LOCAL` or `PREFETCH_REMOTE` of them, capped so the buffer fits the tile cache. Requests are prioritised by distance. Each map pane records `ready_ahead`, how many consecutive next steps are fully loaded. The tick only advances when every visible pane that follows has the next step ready, so frames are never half drawn.
 
 ## Coordinates and orientation
 

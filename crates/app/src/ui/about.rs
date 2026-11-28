@@ -66,6 +66,8 @@ pub fn show(app: &mut FirstLookApp, ctx: &egui::Context) {
                     ui.label("HDF5: © The HDF Group, BSD-3-Clause.");
                     ui.label("zlib: © Jean-loup Gailly and Mark Adler, zlib license.");
                     ui.label("egui_tiles (pane layout): © Rerun Technologies AB, MIT OR Apache-2.0.");
+                    ui.label("Coastlines: made with Natural Earth (naturalearthdata.com), public domain.");
+                    ui.label("Projections after Snyder (1987) and Šavrič, Patterson & Jenny (2019, Equal Earth).");
                 });
                 super::widgets::section(ui, &format!("Colormaps ({})", app.colormaps.len()), false, |ui| {
                     ui.label(RichText::new("Sampled from their original packages; hover a source for its maps.").weak().small());

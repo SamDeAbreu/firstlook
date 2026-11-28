@@ -4,13 +4,15 @@ A fast, GPU-rendered viewer for NetCDF and HDF5 data: climate and ocean model ou
 
 FirstLook's features, layout and visual design are modeled on [Octant](https://github.com/ndvis/octant) (see [NOTICE](NOTICE)). It is written in Rust with [egui](https://github.com/emilk/egui) and [wgpu](https://wgpu.rs/), and statically links netCDF-C and HDF5, so the binaries need no separately installed libraries.
 
-> **Status: milestone 4 of 9.** Local files open and browse instantly, large fields load progressively at screen resolution through a bounded cache, and several plots share one window: maps, time series picked from them, and area means. **Remote mode** connects to a cluster over SSH, starts a data agent on a compute node through Slurm, and plots files that never leave the cluster. **Analysis** derives new variables on the fly: derivatives of any order along any axis, mixed partials, gradient, divergence, vorticity and 3-D curl on the sphere, means, anomalies, differences between runs, and unit conversions. See the [roadmap](#roadmap).
+> **Status: milestone 5 of 9.** Local files open and browse instantly, large fields load progressively at screen resolution through a bounded cache, and several plots share one window: maps, time series picked from them, and area means. **Remote mode** connects to a cluster over SSH, starts a data agent on a compute node through Slurm, and plots files that never leave the cluster. **Analysis** derives new variables on the fly: derivatives of any order along any axis, mixed partials, gradient, divergence, vorticity and 3-D curl on the sphere, means, anomalies, differences between runs, and unit conversions. **Maps** use eight projections or a globe with coastlines, 270 colormaps, and buffered animation. See the [roadmap](#roadmap).
 
 ![FirstLook: two linked maps, a picked point and an area mean, with their time series](docs/screenshots/m2-multipane.png)
 
 ![Remote mode: a file on the cluster, with the connection status in the bottom bar](docs/screenshots/m3-remote.png)
 
 ![Relative vorticity derived from u and v, beside v](docs/screenshots/m4-vorticity.png)
+
+![A temperature field on the globe, with coastlines and graticule](docs/screenshots/m5-globe.png)
 
 ## What works now
 
@@ -21,7 +23,20 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
 - **Sensible defaults**: the most interesting variable is plotted on open. Longitude/latitude become X/Y, geographic grids keep their aspect ratio, latitude points north whatever its storage order, and time is the dimension you step through.
 - **Navigation**: scroll or pinch to zoom at the pointer, drag to pan, double-click or **R** for an animated reset. **Left/Right** step time and **Up/Down** step the next dimension (such as level).
 - **Hover card**: the value with units and a color swatch, plus every coordinate (decoded dates, °N/°S, °E/°W, pressure levels with units).
-- **Colorbar**: a floating colorbar with editable limits. Click the bar for the colormap picker (16 colormaps from matplotlib, cmocean and ColorBrewer for now; more than 200 arrive in milestone 5).
+- **Colorbar**: a floating colorbar with editable limits. Click the bar for the colormap picker.
+- **270 colormaps** sampled from their original packages: matplotlib (with ColorBrewer, viridis and turbo), cmocean, Crameri's Scientific Colour Maps, CMasher and colorcet (CET). The picker has search, a source filter and sequential/diverging/cyclic/qualitative tabs. Any map can be reversed. Sources and licenses are in [crates/render/assets/COLORMAPS.md](crates/render/assets/COLORMAPS.md) and the About dialog.
+- **Map projections and globe** for longitude/latitude grids (**Map** section, or **Globe** under Plot type):
+
+  ![Equal Earth projection](docs/screenshots/m5-equal-earth.png)
+
+  - **Projections:** Plate Carrée, Mercator, Equal Earth, Mollweide, Lambert azimuthal equal-area, north and south polar stereographic, and an orthographic globe.
+  - **Drawing:** the GPU inverse-projects every pixel and looks up the data cell through the grid's own coordinates, so uneven grids (Gaussian latitudes) and any longitude convention (0–360 or −180–180) line up exactly.
+  - **Overlays:** Natural Earth coastlines (public domain, 1:110m and 1:50m when zoomed in) and a graticule. Coastlines also show on unprojected lon/lat maps.
+  - **Navigation:** drag to pan, or to turn the globe and azimuthal views; scroll to zoom; double-click to reset. You can also set the centre longitude and latitude directly.
+  - **Interaction:** hover values, point picks, area means and markers all work through the projection.
+- **Animation**: **Play** (or Space) in the bottom bar steps through time (or the next dimension) at a chosen speed, with optional looping. Linked panes follow. Playback is buffered:
+  - Upcoming steps are prefetched: 8 for local files and 24 for remote files, limited to what fits in memory.
+  - A step is shown only once it is fully loaded. Until then the bar says "buffering", so frames never appear half-drawn.
 - **Several plots in one window**: panes tile freely. Split a pane right or below, drag a pane by its tab to move it beside, above or into another pane (as a tab), resize by dragging the gaps, and close it with its × button. Right-click a variable in the Data panel to open it in a new pane or add it to a line plot.
 - **Linked panes**: stepping time or level in one pane steps every linked pane. Panes match dimensions by name or kind and translate by coordinate value, so a daily file and an hourly file stay on the same date. The chain button in each pane's tab bar links or unlinks it.
 - **Line plots**: any number of series on one axis, with time series from different files lined up by date. Click a map to plot the time series at that point; Shift+drag to plot an area mean (weighted by cos(latitude) on lon/lat grids). Markers on the map match the series colors. Hover shows every series' value at that date, and a click on the line plot moves linked maps to that date. Scroll zooms, drag pans, double-click resets. Long series are drawn as a per-pixel min/max envelope. 1-D variables plot as profiles with sliders for their other dimensions.
@@ -105,6 +120,8 @@ firstlook ssh://bouchet/~/data/run1.nc   # open a remote file (connects first)
 | Jump maps to a date | Click that date on a line plot (linked panes) |
 | New pane | The split buttons in a pane's tab bar, or right-click a variable → Open in a new pane |
 | Rearrange panes | Drag a pane's tab; drag the gaps between panes to resize |
+| Globe / projections | **Globe** under Plot type, or **Map → Projection**; drag turns the globe |
+| Play / pause an animation | Space, or the play button in the bottom bar |
 | Derive a variable | Right-click it → **Derive…**, or **Derive** in the top bar |
 | Remove a derived variable | Right-click it → **Remove this derived variable** |
 | Connect to a cluster | **Remote** in the top bar → **Connect to remote…** |
@@ -227,7 +244,7 @@ CI (GitHub Actions) builds and tests on Linux and Windows, runs remote mode end 
 2. ✅ Lazy chunked I/O with a bounded LRU cache, multi-resolution downsampling, a benchmark suite with multi-GB synthetic files, line plots with point picking, and **multi-panel views**: several plots of different data in one window (for example a heatmap with line plots beside it), in freely tiled panels (split, resize and drag, like an IDE), with time/level steps linked by default and cursor, pan/zoom and color-limit links available per panel
 3. ✅ Protocol crate, `firstlook agent`, and remote mode over SSH (connect dialog, Slurm launch, Duo/2FA, binary upload, remote file browser, automatic reconnect), and parallel chunk decompression
 4. ✅ **Analysis**: anomaly, differences, unit conversion, and **nth-order spatial and temporal derivatives (including mixed partials), gradient, divergence, vertical vorticity and full 3-D curl, in physical units on the sphere** (finite differences by default, spectral where valid; see [docs/DERIVATIVES.md](docs/DERIVATIVES.md)), computed on the agent for remote data
-5. Globe and map projections, coastlines, more than 200 colormaps, animation with remote prefetch
+5. ✅ Globe and map projections, coastlines, more than 200 colormaps, animation with remote prefetch
 6. Volume rendering, surfaces, point clouds, overlays
 7. Curvilinear and unstructured grids (UGRID, MPAS, ICON, cubed-sphere), including derivatives on them
 8. Export (PNG/JPEG/WebP/SVG/PDF of single plots and whole multi-panel views, MP4/GIF, CSV/NetCDF), view links, Windows installer, Linux build for Bouchet

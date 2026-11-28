@@ -66,7 +66,7 @@ A derivative costs one to two overviews: decoding plus the stencil arithmetic, s
 
 The first tile arrives one round trip after the agent has it. A full overview is now bound by bandwidth: 14.4 MB at 100 Mbit/s takes 1.15 s of the 1.29 s. Tile compression (LZ4 after byte-shuffling the floats) halves the bytes. The 10.8 GB file through the agent gives the same overview (1.11 s, first tile 183 ms) and a 32-step point series in 170 ms. A series costs about one round trip plus the agent's read, since only the values travel. The app keeps 6 more tile requests in flight while a remote file is open, to hide latency.
 
-On a slower link, overview time grows with the bytes. Milestone 5 adds animation prefetch, and options to send coarser or 16-bit tiles first, which would help links below about 50 Mbit/s.
+On a slower link, overview time grows with the bytes. Animation hides latency by prefetching up to 24 steps ahead for remote files (milestone 5). Sending coarser or 16-bit tiles first would help links below about 50 Mbit/s further.
 
 ## Results (milestone 2)
 
