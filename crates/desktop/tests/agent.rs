@@ -24,6 +24,10 @@ fn data_dir() -> String {
 }
 
 fn connect(delay: bool) -> (Arc<Session>, Agent) {
+    connect_with(delay.then_some(ONE_WAY))
+}
+
+fn connect_with(one_way: Option<Duration>) -> (Arc<Session>, Agent) {
     let t = ChildTransport::spawn(
         env!("CARGO_BIN_EXE_firstlook"),
         &["agent".into(), "--stdio".into()],
@@ -33,9 +37,9 @@ fn connect(delay: bool) -> (Arc<Session>, Agent) {
     let (r, w): (
         Box<dyn std::io::Read + Send>,
         Box<dyn std::io::Write + Send>,
-    ) = if delay {
+    ) = if let Some(one_way) = one_way {
         let d = Delay {
-            one_way: ONE_WAY,
+            one_way,
             bytes_per_sec: 0.0,
         };
         (delayed_reader(stdout, d), delayed_writer(stdin, d))
@@ -243,7 +247,10 @@ fn requests_overlap_on_a_slow_link() {
 
 #[test]
 fn cancel_returns_at_once() {
-    let (s, _t) = connect(true);
+    // A slow link, so a reply (at least 2 × SLOW) can't be mistaken for a
+    // prompt cancel even when a busy CI machine schedules threads late.
+    const SLOW: Duration = Duration::from_millis(250);
+    let (s, _t) = connect_with(Some(SLOW));
     let host = RemoteHost::new("test");
     host.set_session(s.clone());
     let src = host.open(&format!("{}/cf_basic.nc", data_dir())).unwrap();
@@ -263,7 +270,7 @@ fn cancel_returns_at_once() {
     // machines): the read returns without waiting for the reply, which
     // takes at least a full round trip.
     let after = done - cancelled_at.lock().unwrap().expect("cancelled");
-    assert!(after < 2 * ONE_WAY, "{after:?}");
+    assert!(after < SLOW, "{after:?}");
     // The session is still usable.
     assert!(s.ping().is_ok());
 }
