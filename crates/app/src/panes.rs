@@ -136,7 +136,7 @@ pub struct Overlay {
 
 /// What a projected map shows: the plane point at the centre of the pane
 /// and plane units per screen point.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GeoView {
     pub center: [f64; 2],
     pub scale: f64,

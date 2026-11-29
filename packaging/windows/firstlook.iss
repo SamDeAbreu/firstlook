@@ -2,7 +2,7 @@
 ;
 ; Per-user install by default (no administrator rights; useful on managed
 ; laptops): %LOCALAPPDATA%\Programs\FirstLook. Registers firstlook:// view
-; links and .firstlook view files, and optionally "Open with FirstLook"
+; links, .firstlook view files and .firstlook-figure figures, and optionally "Open with FirstLook"
 ; for NetCDF/HDF5 files (without taking over their default program).
 ;
 ; Build (CI does this):
@@ -61,6 +61,11 @@ Root: HKA; Subkey: "Software\Classes\.firstlook"; ValueType: string; ValueName: 
 Root: HKA; Subkey: "Software\Classes\FirstLook.View"; ValueType: string; ValueName: ""; ValueData: "FirstLook view"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\FirstLook.View\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\firstlook.exe"",0"
 Root: HKA; Subkey: "Software\Classes\FirstLook.View\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\firstlook.exe"" ""%1"""
+; .firstlook-figure files (Figure mode).
+Root: HKA; Subkey: "Software\Classes\.firstlook-figure"; ValueType: string; ValueName: ""; ValueData: "FirstLook.Figure"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\FirstLook.Figure"; ValueType: string; ValueName: ""; ValueData: "FirstLook figure"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\FirstLook.Figure\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\firstlook.exe"",0"
+Root: HKA; Subkey: "Software\Classes\FirstLook.Figure\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\firstlook.exe"" ""%1"""
 ; "Open with" for data files (their default program is left alone).
 Root: HKA; Subkey: "Software\Classes\FirstLook.Data"; ValueType: string; ValueName: ""; ValueData: "NetCDF / HDF5 data"; Flags: uninsdeletekey; Tasks: openwith
 Root: HKA; Subkey: "Software\Classes\FirstLook.Data\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\firstlook.exe"",0"; Tasks: openwith

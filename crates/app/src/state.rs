@@ -79,7 +79,7 @@ impl Default for ColorSettings {
 
 /// The visible window: source cells per screen point and the center, in
 /// source index space where cell `i` spans `[i, i + 1)`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct View {
     pub center: [f64; 2],
     pub scale: [f64; 2],

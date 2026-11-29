@@ -127,6 +127,17 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
   - **Data**: CSV or NetCDF. A map writes the plane it shows at full resolution with its coordinates and attributes, a line plot writes every series, and a mesh pane writes its cells with their centres. For cluster data, this is the only time data is copied to your computer.
 
   ![The Export dialog over a map](docs/screenshots/m8-export.png)
+- **Figures for papers** (**Figure** in the top bar): a second mode for composing a figure on a page at its printed size.
+
+  ![Figure mode: three panels, a colorbar shared by two maps, panel letters](docs/screenshots/m10-figure-editor.png)
+  - **The page** is set in cm, with presets for one column (8.5 cm), 1.5 columns (11.4 cm), two columns (17.8 cm) and a 16:9 slide. A grid of rows and columns has adjustable gaps and margin. Panels fill a cell or span several, and **insets** float on top, moved and resized on the page.
+  - **Filling it**: the page button in any pane's tab bar (View mode) sends a copy of that pane to the next free cell, with its colormap, limits, projection and zoom. Or click an empty cell and pick a variable in the Data panel. Each panel keeps its own controls (colormap, limits, projection, steps), and its zoom is kept exactly in the export.
+  - **Formatting**: each panel's title, x and y labels, colorbar label (automatic from the data until you type one), tick spacing, gridlines, colorbar (right or below, or one **shared** by several panels, which then use the same colors and limits) and legend position. Each line-plot series has its own color, legend label, width, dashes and markers, and the axes can have fixed limits. **Panel letters** are added in reading order: (a), a), a, A or (A), bold or not, outside or inside the frame. **Text and arrows** can go anywhere on the page.
+  - **Figure style**: Sans (Liberation Sans, with Arial's metrics) or Serif (Liberation Serif, with Times New Roman's), the sizes of tick labels, axis labels, titles and letters in points, axis and data line widths, tick length and direction (in or out), and colorbar width. Built-in presets (paper sans or serif, compact, slides, poster) apply with one click, and your own can be saved under a name.
+  - **Export** (**Export figure…**) draws the page again at the chosen resolution, without screenshots. PDF and SVG keep text, axes, ticks, coastlines, line plots, legends, letters, text and arrows as vectors, with the fonts embedded. The gridded data, globes and 3-D views are embedded as images at the chosen dpi (600 by default). PNG and TIFF are written at that dpi and record it, so programs know their printed size. The page size is exact (17.8 cm is 17.8 cm).
+
+    ![An exported PDF, rendered back](docs/screenshots/m10-figure-pdf.png)
+  - **Figure files** (**Save…** / **Open…**): a `.firstlook-figure` file keeps the layout, every setting and the data by location, local paths or `ssh://` files on the cluster. Opening one opens the files again and rebuilds the figure, ready to change or to redo with new data. Like views, it never holds data.
 - **Views and links** (**View** in the top bar): save the whole session (open files, derived variables, panes and their layout, steps, colormaps, projections, annotations) as a `.firstlook` file (Ctrl+S), or copy it as a `firstlook://view/…` link to paste into a chat or a notebook. Opening either (double-click, the path bar, or `firstlook LINK`) reopens the same files, recomputes the derived variables and rebuilds the panes. Views hold file locations (local paths or `ssh://host/path`), never data, so whoever opens one needs access to the same files.
 - **In a web browser** (`firstlook serve PATHS`): the same app, compiled to WebAssembly, served by FirstLook itself next to the data. Maps, globes, line plots, 3-D views and derived variables all work, computed where the files are. Only the files and directories given on the command line can be opened, the server listens on 127.0.0.1 unless told otherwise, and every request must carry the random access token in the address it prints. It needs WebGPU or WebGL 2 (any recent Chrome, Edge, Firefox or Safari). Export, views saved to files and local files are desktop-only.
 
@@ -205,6 +216,8 @@ firstlook serve ~/data/run1 ~/data/obs.nc # show these in a web browser (prints 
 | Export an image, animation or data | **Export** in the top bar (Ctrl+E) |
 | Save a view / copy a view link | **View → Save view…** (Ctrl+S) / **View → Copy view link** |
 | Open a view | Double-click the `.firstlook` file, open it with Ctrl+O, or paste the link into the path bar |
+| Make a figure for a paper | **Figure** in the top bar; send panes to it with the page button in their tab bars |
+| Export a figure | **Figure** mode → **Export figure…** (PDF, SVG, PNG, TIFF at a chosen dpi) |
 | Connect to a cluster | **Remote** in the top bar → **Connect to remote…** |
 | Browse remote files | **Remote → Browse files** (opens by itself after connecting) |
 
@@ -375,6 +388,7 @@ CI (GitHub Actions) builds and tests on Linux and Windows, runs remote mode end 
 7. ✅ Curvilinear and unstructured grids (UGRID, MPAS, ICON, cubed-sphere), including derivatives on them
 8. ✅ Export (PNG/JPEG/WebP/SVG/PDF of single plots and whole multi-panel views, MP4/GIF, CSV/NetCDF), view links, Windows installer, Linux build for Bouchet
 9. ✅ WASM front end and `firstlook serve` with token auth and a Bouchet tunnel script
+10. ✅ Figure mode: panels on a page at print size (grid and insets), formatting, shared colorbars, panel letters, text and arrows, style presets, figure files, and vector PDF/SVG or high-dpi PNG/TIFF export
 
 ## License
 

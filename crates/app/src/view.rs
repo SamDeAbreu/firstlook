@@ -60,6 +60,11 @@ pub struct SeriesRef {
     pub kind: SeriesKind,
     pub label: String,
     pub visible: bool,
+    /// How it is drawn (absent in views saved before figures existed).
+    #[serde(default)]
+    pub style: Option<crate::panes::SeriesStyle>,
+    #[serde(default)]
+    pub color: Option<[u8; 4]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -81,6 +86,10 @@ pub enum PaneState {
     Line {
         series: Vec<SeriesRef>,
         linked: bool,
+        #[serde(default)]
+        x_range: Option<(f64, f64)>,
+        #[serde(default)]
+        y_range: Option<(f64, f64)>,
     },
     Scene {
         dataset: usize,
@@ -193,6 +202,8 @@ pub struct PendingView {
     pub state: ViewState,
     pub started: web_time::Instant,
     pub defining: bool,
+    /// Set when the panes are a figure's (from a figure file).
+    pub figure: Option<Box<crate::figure::Figure>>,
 }
 
 impl FirstLookApp {
@@ -277,10 +288,14 @@ impl FirstLookApp {
                             kind: s.kind.clone(),
                             label: s.label.clone(),
                             visible: s.visible,
+                            style: Some(s.style),
+                            color: Some(s.color.to_array()),
                         })
                     })
                     .collect(),
                 linked: e.linked,
+                x_range: l.x_range,
+                y_range: l.y_range,
             }),
             Pane::Scene(s) => ds(s.dataset).map(|dataset| PaneState::Scene {
                 dataset,
@@ -355,6 +370,7 @@ impl FirstLookApp {
             state,
             started: web_time::Instant::now(),
             defining: false,
+            figure: None,
         });
     }
 
@@ -474,6 +490,12 @@ impl FirstLookApp {
                     && let Some(se) = l.series.iter_mut().find(|x| x.id == sid)
                 {
                     se.visible = s.visible;
+                    if let Some(st) = s.style {
+                        se.style = st;
+                    }
+                    if let Some([r, g, b, a]) = s.color {
+                        se.color = egui::Color32::from_rgba_premultiplied(r, g, b, a);
+                    }
                 }
             }
         }
@@ -495,6 +517,10 @@ impl FirstLookApp {
                     errors.join("; ")
                 ),
             );
+        }
+        if let Some(figure) = p.figure {
+            self.finish_figure(*figure, p.state.panes, &ids);
+            return;
         }
         let state = p.state;
         // Replace the current panes.
@@ -575,7 +601,17 @@ impl FirstLookApp {
                 }
                 (Pane::Map(Box::new(m)), *linked)
             }
-            PaneState::Line { linked, .. } => (Pane::Line(Box::default()), *linked),
+            PaneState::Line {
+                linked,
+                x_range,
+                y_range,
+                ..
+            } => {
+                let mut l = crate::panes::LinePane::new();
+                l.x_range = *x_range;
+                l.y_range = *y_range;
+                (Pane::Line(Box::new(l)), *linked)
+            }
             PaneState::Scene {
                 dataset,
                 var,

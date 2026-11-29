@@ -1056,6 +1056,46 @@ fn toolbar(app: &mut FirstLookApp, ui: &mut Ui) {
         {
             ui.separator();
             if ui
+                .button("Save…")
+                .on_hover_text("Save the figure (layout, styles, and the data it shows by file location) to open it again later")
+                .clicked()
+            {
+                app.save_dialog(
+                    crate::SaveKind::FigureFile,
+                    "Save figure",
+                    &format!("figure.{}", super::file::FIGURE_EXTENSION),
+                    &[("FirstLook figure", &[super::file::FIGURE_EXTENSION])],
+                );
+            }
+            if ui
+                .button("Open…")
+                .on_hover_text("Open a saved figure (.firstlook-figure)")
+                .clicked()
+            {
+                app.open_dialog(ui.ctx());
+            }
+        }
+        if ui
+            .button("New")
+            .on_hover_text("Start an empty figure (keeps the style)")
+            .clicked()
+        {
+            for p in std::mem::take(&mut app.figure.figure.panels) {
+                if let Some(e) = app.panes.remove(&p.pane) {
+                    crate::cancel_pane(&e.pane);
+                }
+            }
+            let f = &mut app.figure.figure;
+            f.bars.clear();
+            f.texts.clear();
+            f.arrows.clear();
+            app.figure.selected = None;
+            app.figure.item = None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            ui.separator();
+            if ui
                 .button(RichText::new("Export figure…").strong())
                 .clicked()
             {
@@ -1143,7 +1183,10 @@ pub fn panel_controls(app: &mut FirstLookApp, ui: &mut Ui) {
     egui::CollapsingHeader::new(RichText::new("Figure style").strong())
         .id_salt("fig_style")
         .default_open(app.figure.selected.is_none() && app.figure.item.is_none())
-        .show(ui, |ui| style_section(&mut app.figure.figure.style, ui));
+        .show(ui, |ui| {
+            presets(app, ui);
+            style_section(&mut app.figure.figure.style, ui)
+        });
     ui.separator();
 }
 
@@ -1226,6 +1269,71 @@ fn item_controls(app: &mut FirstLookApp, ui: &mut Ui, item: Item) {
     }
     if delete {
         app.figure.item = None;
+    }
+}
+
+/// Apply a built-in or saved style; save the current one under a name.
+fn presets(app: &mut FirstLookApp, ui: &mut Ui) {
+    let id = ui.make_persistent_id("fig_preset_name");
+    let mut name: String = ui.data_mut(|d| d.get_temp(id).unwrap_or_default());
+    let mut apply = None;
+    let mut delete = None;
+    ui.horizontal(|ui| {
+        ui.label("Preset");
+        egui::ComboBox::from_id_salt("fig_presets")
+            .selected_text("Apply…")
+            .width(160.0)
+            .show_ui(ui, |ui| {
+                for (n, s) in super::FigStyle::presets() {
+                    if ui.selectable_label(false, n).clicked() {
+                        apply = Some(s);
+                    }
+                }
+                if !app.settings.figure_styles.is_empty() {
+                    ui.separator();
+                }
+                for (k, (n, s)) in app.settings.figure_styles.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(false, n).clicked() {
+                            apply = Some(s.clone());
+                        }
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("Delete this preset")
+                            .clicked()
+                        {
+                            delete = Some(k);
+                        }
+                    });
+                }
+            });
+    });
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut name)
+                .hint_text("name")
+                .desired_width(120.0),
+        );
+        let ok = !name.trim().is_empty();
+        if ui
+            .add_enabled(ok, egui::Button::new("Save as preset"))
+            .on_hover_text("Keep this style (fonts, sizes, lines, letters) for other figures")
+            .clicked()
+        {
+            let n = name.trim().to_string();
+            app.settings.figure_styles.retain(|(k, _)| *k != n);
+            app.settings
+                .figure_styles
+                .push((n, app.figure.figure.style.clone()));
+            name.clear();
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, name));
+    if let Some(s) = apply {
+        app.figure.figure.style = s;
+    }
+    if let Some(k) = delete {
+        app.settings.figure_styles.remove(k);
     }
 }
 
@@ -1661,26 +1769,9 @@ impl FirstLookApp {
         else {
             return;
         };
-        // Series looks are not part of a view; carry them over.
-        let looks: Vec<(crate::panes::SeriesStyle, Color32, String)> =
-            match self.panes.get(&id).map(|e| &e.pane) {
-                Some(Pane::Line(l)) => l
-                    .series
-                    .iter()
-                    .map(|s| (s.style, s.color, s.label.clone()))
-                    .collect(),
-                _ => vec![],
-            };
         let new = self.instantiate_pane(&state, &ids);
         if let Some(e) = self.panes.get_mut(&new) {
             e.linked = false;
-            if let Pane::Line(l) = &mut e.pane {
-                for (s, (style, color, label)) in l.series.iter_mut().zip(looks) {
-                    s.style = style;
-                    s.color = color;
-                    s.label = label;
-                }
-            }
         }
         self.load_map_coords(new);
         let (row, col) = self.figure.figure.free_cell();

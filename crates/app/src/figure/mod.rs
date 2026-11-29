@@ -12,6 +12,7 @@
 //! drawn scaled to fit, and for export it is drawn again in its own egui
 //! context at the target resolution (see `render`).
 
+pub mod file;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod render;
 pub mod ui;
@@ -96,7 +97,6 @@ pub struct Panel {
     pub legend: Legend,
     /// The extent shown, per page point (kept when zoomed, so the export
     /// shows what the screen shows).
-    #[serde(skip)]
     pub view: Option<PanelView>,
 }
 
@@ -135,7 +135,7 @@ impl Panel {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum PanelView {
     Grid(crate::state::View),
     Geo(crate::panes::GeoView),
@@ -290,6 +290,62 @@ impl Default for FigStyle {
 }
 
 impl FigStyle {
+    /// Styles that come with FirstLook.
+    pub fn presets() -> Vec<(&'static str, FigStyle)> {
+        let paper = FigStyle::default();
+        vec![
+            ("Paper, sans (7/8 pt)", paper.clone()),
+            (
+                "Paper, serif (7/8 pt)",
+                FigStyle {
+                    font: FontKind::Serif,
+                    ..paper.clone()
+                },
+            ),
+            (
+                "Compact (6/7 pt)",
+                FigStyle {
+                    tick_pt: 6.0,
+                    label_pt: 7.0,
+                    title_pt: 7.0,
+                    letter_pt: 8.0,
+                    line_pt: 0.5,
+                    tick_len_pt: 2.5,
+                    colorbar_pt: 6.0,
+                    ..paper.clone()
+                },
+            ),
+            (
+                "Slides (large type)",
+                FigStyle {
+                    tick_pt: 14.0,
+                    label_pt: 16.0,
+                    title_pt: 18.0,
+                    letter_pt: 18.0,
+                    line_pt: 1.2,
+                    tick_len_pt: 5.0,
+                    colorbar_pt: 12.0,
+                    data_line: 2.0,
+                    ..paper.clone()
+                },
+            ),
+            (
+                "Poster",
+                FigStyle {
+                    tick_pt: 20.0,
+                    label_pt: 24.0,
+                    title_pt: 28.0,
+                    letter_pt: 28.0,
+                    line_pt: 1.6,
+                    tick_len_pt: 7.0,
+                    colorbar_pt: 18.0,
+                    data_line: 2.6,
+                    ..paper
+                },
+            ),
+        ]
+    }
+
     /// The figure's font at `size` (already scaled to the screen).
     pub fn font(&self, size: f32, bold: bool) -> FontId {
         let name = match (self.font, bold) {

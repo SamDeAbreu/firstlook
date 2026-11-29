@@ -51,6 +51,8 @@ pub use firstlook_core::VERSION;
 #[serde(default)]
 pub struct Settings {
     pub recent: Vec<String>,
+    /// Figure styles saved by the user (name, style).
+    pub figure_styles: Vec<(String, figure::FigStyle)>,
     pub dark: bool,
     pub show_hover_card: bool,
     pub show_grid: bool,
@@ -71,6 +73,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             recent: Vec::new(),
+            figure_styles: Vec::new(),
             dark: true,
             show_hover_card: true,
             show_grid: true,
@@ -115,6 +118,9 @@ pub(crate) enum SaveKind {
     Figure {
         format: figure::render::FigFormat,
     },
+    /// The figure itself (layout, styles, data references).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    FigureFile,
 }
 
 /// Viewing data, or composing a figure.
@@ -604,6 +610,14 @@ impl FirstLookApp {
             self.open_view_text(&text);
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if figure::file::is_figure(&text) {
+            match std::fs::read_to_string(&path) {
+                Ok(t) => self.open_figure_text(&t),
+                Err(e) => self.notify(NoticeKind::Error, format!("{text}: {e}")),
+            }
+            return;
+        }
         if self.opening.contains(&path) {
             return;
         }
@@ -671,6 +685,7 @@ impl FirstLookApp {
                         .set_title("Open NetCDF or HDF5 files")
                         .add_filter("NetCDF / HDF5", firstlook_core::open::EXTENSIONS)
                         .add_filter("FirstLook view", &[view::FILE_EXTENSION])
+                        .add_filter("FirstLook figure", &[figure::file::FIGURE_EXTENSION])
                         .add_filter("All files", &["*"])
                         .pick_files();
                     if let Some(paths) = picked {
@@ -2359,6 +2374,23 @@ impl FirstLookApp {
     /// Save to a path chosen in a dialog.
     fn save_to(&mut self, kind: SaveKind, path: PathBuf) {
         match kind {
+            SaveKind::FigureFile => {
+                let mut path = path;
+                if path.extension().is_none() {
+                    path.set_extension(figure::file::FIGURE_EXTENSION);
+                }
+                let json = self.capture_figure().to_json();
+                #[cfg(not(target_arch = "wasm32"))]
+                match std::fs::write(&path, json) {
+                    Ok(()) => self.notify(
+                        NoticeKind::Info,
+                        format!("Saved the figure to {}", path.display()),
+                    ),
+                    Err(e) => self.notify(NoticeKind::Error, format!("{}: {e}", path.display())),
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = json;
+            }
             #[cfg(not(target_arch = "wasm32"))]
             SaveKind::Figure { format } => {
                 let mut path = path;
