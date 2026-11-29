@@ -389,6 +389,7 @@ CI (GitHub Actions) builds and tests on Linux and Windows, runs remote mode end 
 8. ✅ Export (PNG/JPEG/WebP/SVG/PDF of single plots and whole multi-panel views, MP4/GIF, CSV/NetCDF), view links, Windows installer, Linux build for Bouchet
 9. ✅ WASM front end and `firstlook serve` with token auth and a Bouchet tunnel script
 10. ✅ Figure mode: panels on a page at print size (grid and insets), formatting, shared colorbars, panel letters, text and arrows, style presets, figure files, and vector PDF/SVG or high-dpi PNG/TIFF export
+11. Python export of figures: a commented matplotlib (and cartopy) script that rebuilds the figure, with a NetCDF file of exactly the data each panel shows next to it (3-D panels embedded as high-resolution images)
 
 ## License
 
