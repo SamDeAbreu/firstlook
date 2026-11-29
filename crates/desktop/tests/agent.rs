@@ -12,6 +12,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const ONE_WAY: Duration = Duration::from_millis(25);
+/// A slow link for timing checks, so that what they tell apart differs by
+/// seconds, not milliseconds a busy CI machine (macOS especially) can eat.
+const SLOW: Duration = Duration::from_millis(250);
 
 fn data_dir() -> String {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -207,7 +210,7 @@ fn remote_reads_match_local() {
 
 #[test]
 fn requests_overlap_on_a_slow_link() {
-    let (s, _t) = connect(true);
+    let (s, _t) = connect_with(Some(SLOW));
     let host = RemoteHost::new("test");
     host.set_session(s);
     let src = host.open(&format!("{}/cf_basic.nc", data_dir())).unwrap();
@@ -237,19 +240,15 @@ fn requests_overlap_on_a_slow_link() {
             });
         }
     });
-    // Eight sequential round trips would take ≥ 400 ms.
-    assert!(
-        t0.elapsed() < Duration::from_millis(300),
-        "{:?}",
-        t0.elapsed()
-    );
+    // Eight sequential round trips would take at least 16 × SLOW (4 s);
+    // overlapping ones take about one.
+    assert!(t0.elapsed() < 8 * SLOW, "{:?}", t0.elapsed());
 }
 
 #[test]
 fn cancel_returns_at_once() {
-    // A slow link, so a reply (at least 2 × SLOW) can't be mistaken for a
-    // prompt cancel even when a busy CI machine schedules threads late.
-    const SLOW: Duration = Duration::from_millis(250);
+    // A reply takes at least 2 × SLOW, so it can't be mistaken for a prompt
+    // cancel.
     let (s, _t) = connect_with(Some(SLOW));
     let host = RemoteHost::new("test");
     host.set_session(s.clone());
