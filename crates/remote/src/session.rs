@@ -1,9 +1,9 @@
 //! A protocol session over a byte stream.
 
+pub use crate::common::AgentInfo;
+use crate::common::remote_error;
 use firstlook_core::{CancelToken, Error, Result};
-use firstlook_protocol::{
-    Body, Envelope, ErrorKind, FIRSTLOOK_VERSION, PROTOCOL_VERSION, Request, Response,
-};
+use firstlook_protocol::{Body, Envelope, FIRSTLOOK_VERSION, PROTOCOL_VERSION, Request, Response};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -11,17 +11,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
-
-/// What the agent told us about itself.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AgentInfo {
-    pub version: String,
-    pub hostname: String,
-    pub cpus: usize,
-    pub home: String,
-    pub cache_bytes: u64,
-    pub slurm_job: Option<String>,
-}
 
 type Waiter = Sender<std::result::Result<Response, String>>;
 
@@ -45,18 +34,6 @@ impl std::fmt::Debug for Session {
             .field("info", &self.info)
             .field("closed", &self.is_closed())
             .finish()
-    }
-}
-
-fn remote_error(kind: ErrorKind, message: String) -> Error {
-    match kind {
-        ErrorKind::Cancelled => Error::Cancelled,
-        ErrorKind::NotFound => Error::Open {
-            path: String::new(),
-            reason: message,
-        },
-        ErrorKind::BadRequest => Error::InvalidSelection(message),
-        ErrorKind::Version | ErrorKind::Other => Error::Other(message),
     }
 }
 

@@ -28,6 +28,7 @@ pub fn show(app: &mut FirstLookApp, root: &mut Ui) {
                 );
                 ui.add_space(10.0);
                 ui.separator();
+                #[cfg(not(target_arch = "wasm32"))]
                 if icons::button(
                     ui,
                     Icon::Open,
@@ -266,6 +267,7 @@ fn view_menu(app: &mut FirstLookApp, ui: &mut Ui) {
             app.copy_view_link();
             ui.close();
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if ui.button("Save view…  (Ctrl+S)").clicked() {
             app.save_dialog(
                 crate::SaveKind::View,
@@ -275,6 +277,7 @@ fn view_menu(app: &mut FirstLookApp, ui: &mut Ui) {
             );
             ui.close();
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if ui.button("Open view…").clicked() {
             app.open_dialog(ui.ctx());
             ui.close();

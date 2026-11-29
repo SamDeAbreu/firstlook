@@ -15,6 +15,7 @@ pub mod error;
 pub mod mesh;
 pub mod model;
 pub mod open;
+pub mod resume;
 pub mod selection;
 pub mod series;
 pub mod source;

@@ -36,6 +36,33 @@ enum Command {
     },
     /// Print a file's structure, like `ncdump -h`, and exit.
     Info { path: PathBuf },
+    /// Serve FirstLook to a web browser: only the files and directories
+    /// given here can be opened. Prints the address to open, which holds a
+    /// random access token.
+    Serve {
+        /// Files and directories to share (directories with everything in them).
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Port to listen on (0 picks a free one).
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Address to listen on. The default only accepts connections from
+        /// this machine (use an SSH tunnel from elsewhere). Anything else
+        /// exposes the server to the network, protected by the token only.
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: std::net::IpAddr,
+        /// Memory for decoded data, in MiB (default 2048).
+        #[arg(long)]
+        cache_mb: Option<usize>,
+        /// Serve the web front end from this directory (built by
+        /// scripts/web/build.sh) instead of the built-in copy.
+        #[arg(long)]
+        web_dir: Option<PathBuf>,
+        /// Also write host, port, token and address to this file (readable
+        /// only by you), for scripts.
+        #[arg(long)]
+        info_file: Option<PathBuf>,
+    },
 }
 
 fn main() {
@@ -62,6 +89,32 @@ fn main() {
             }
         }
         Some(Command::Info { path }) => info(&path),
+        Some(Command::Serve {
+            paths,
+            port,
+            bind,
+            cache_mb,
+            web_dir,
+            info_file,
+        }) => {
+            if !bind.is_loopback() {
+                eprintln!(
+                    "warning: listening on {bind}: anyone who can reach this port and learns the token can read the served files"
+                );
+            }
+            let opts = firstlook_agent::web::ServeOptions {
+                paths,
+                bind,
+                port,
+                cache_bytes: cache_mb.map(|m| m << 20),
+                web_dir,
+                token: None,
+            };
+            if let Err(e) = firstlook_agent::web::run(opts, info_file) {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
         None => run_gui(cli.paths, cli.cache_mb),
     }
 }

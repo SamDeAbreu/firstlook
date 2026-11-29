@@ -13,9 +13,10 @@
 | `firstlook-protocol` | Versioned, transport-agnostic binary API between the app and the agent: postcard messages in length-prefixed frames, LZ4 for large frames, float arrays byte-shuffled then LZ4-compressed. Carries the core types, which are all `serde`-serializable. |
 | `firstlook-render` | wgpu renderers that live in egui-wgpu's callback resources, the colormap registry (270 maps) and its GPU atlas, normalization, map projections and coastlines. |
 | `firstlook-app` | The egui interface. It reaches data only through `DataSource`, so a local file, a remote agent and the browser look the same. |
-| `firstlook-agent` | `firstlook agent --stdio`: serves the protocol next to the data, with a worker pool, per-request cancellation and its own block cache. |
-| `firstlook-remote` | The client side: `Session` (handshake, request ids, cancellation, ping), `RemoteSource` (a `DataSource` whose `ServerOps` ask the agent for tiles and series), the SSH client (russh) and the Slurm launcher. Native only. |
-| `firstlook` (desktop) | The binary: GUI, `info`, `agent`. |
+| `firstlook-agent` | `firstlook agent --stdio`: serves the protocol next to the data, with a worker pool, per-request cancellation and its own block cache. Its `web` module is `firstlook serve`: HTTP for the browser bundle and the same agent over a WebSocket, restricted to the served paths. |
+| `firstlook-remote` | The client side: `Session` (handshake, request ids, cancellation, ping), `RemoteSource` (a `DataSource` whose `ServerOps` ask the agent for tiles and series), the SSH client (russh) and the Slurm launcher. In the browser, `Session` is a WebSocket session instead (see below) and the SSH parts are left out. |
+| `firstlook-web` | The browser entry point (WebAssembly): starts the app connected to the server the page came from. |
+| `firstlook` (desktop) | The binary: GUI, `info`, `agent`, `serve`. |
 
 ## Data flow
 
@@ -197,6 +198,20 @@ Session ◀══════ frames over the exec channel's stdin/stdout ══
 - **What crosses the network.** For a remote file the app's tile workers call `ServerOps::tile`, so the agent reads chunks, decodes them into its block cache and builds the 256×256 tile there. Only finished tiles (compressed) and series come back. Raw `read_f32` is used for coordinates and small variables. File paths are opened on the agent. Nothing is cached on the laptop's disk.
 - **Failure.** Each request can be cancelled (`Cancel{id}`), which the agent passes to the read through `CancelToken`. The app pings every 5 s. When the session dies, `RemoteConn` explains why from Slurm's last messages (time limit, cancellation, preemption, node failure) and reconnects with backoff. `RemoteHost::set_session` bumps a generation counter, and each `RemoteSource` reopens its file on the new session the next time it is used.
 - **No SFTP fallback.** netCDF-C cannot read through SFTP without copying the file, which would break the rule that data stays on the cluster. A fallback would need a pure-Rust HDF5/netCDF reader working over ranged reads, which is not built.
+
+## The browser front end and `firstlook serve`
+
+```text
+browser (laptop)                                  ssh -L tunnel      compute node
+index.html + firstlook_web.js + .wasm ◀── GET /TOKEN/… ─────────────── firstlook serve (HTTP)
+FirstLookApp (same crate as the desktop)                               │
+  RemoteHost ─ RemoteSource ─ web Session ◀═ WebSocket /TOKEN/ws ═════▶ agent::serve(roots = served paths)
+```
+
+- **Server.** `agent::web::Server` is a small threaded HTTP/1.1 server (httparse for requests, tungstenite for the WebSocket frames). Every path starts with the token (32 random bytes, hex), compared in constant time, so the static files, the bundle and the WebSocket all need it. No cookies are set, so other servers on localhost never see it. The WebSocket also requires an `Origin` that matches `Host`, which shuts out other sites' pages. It binds 127.0.0.1 unless `--bind` says otherwise. Each WebSocket runs `agent::serve` with `Config::roots` set. `Roots` canonicalizes the served paths, and every `ListDir`, `Open` and derived-variable file lookup is canonicalized (resolving symlinks) and must equal a served file or lie inside a served directory. The block cache is shared by the connections. The bundle is compiled in by `crates/agent/build.rs` when `FIRSTLOOK_WEB_DIST` is set, and `.js`/`.wasm` are gzipped once at startup.
+- **No blocking in the browser.** The app's background jobs call `DataSource` synchronously, which the browser cannot do: there are no threads, and nothing may wait for the network. So jobs are resumable (`core::resume`, `app::jobs` on wasm). The web `Session::call` sends the request, marks the running job pending and returns `Error::Pending`; the runner drops that attempt's result and parks the job. When the answer arrives, the WebSocket handler stores it under the job's key (the request's hash and how many identical requests came before it in the attempt) and wakes the job. The job then runs again from the start: calls already answered return at once, so each attempt gets further, even if it now skips a call. The answers are dropped when the job finishes. Jobs are therefore `FnMut` on wasm (captured values are cloned into results), run within a 12 ms budget per frame, and get globally unique ids so two job runners can share the wake-up queue. Cancelled requests are cancelled on the server from `Session::tick`, once per frame.
+- **Rendering.** The same wgpu renderers run on WebGPU where the browser has it, else WebGL 2. Float textures are sampled unfiltered, and 3-D textures exist in WebGL 2, so maps, globes, meshes and volumes all work.
+- **Protocol 4** added `Roots` (the served paths, or the home directory for an SSH agent) at the end of the request and response enums.
 
 ## Thread safety
 

@@ -23,6 +23,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
     ui.horizontal(|ui| {
         icons::inline(ui, Icon::Dataset, 15.0, ui.visuals().text_color());
         ui.label(RichText::new("Data").strong().size(14.0));
+        #[cfg(not(target_arch = "wasm32"))]
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icons::small(ui, Icon::Open, "Open files (Ctrl+O)").clicked() {
                 app.open_dialog(ui.ctx());
@@ -42,6 +43,11 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
         );
     });
     ui.add_space(4.0);
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::web_server::files_ui(app, ui);
+        ui.add_space(4.0);
+    }
 
     let mut action = None;
     let has_details = app.selected.is_some();

@@ -24,15 +24,20 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
                 ui.label("Pick a variable in the Data panel to plot it.");
                 ui.add_space(10.0);
             }
-            if ui
-                .add(egui::Button::new(RichText::new("Open files…").size(15.0)).min_size(egui::vec2(180.0, 34.0)))
-                .on_hover_text("Ctrl+O")
-                .clicked()
+            #[cfg(target_arch = "wasm32")]
+            ui.label("Pick a file under Files on the server, in the Data panel.");
+            #[cfg(not(target_arch = "wasm32"))]
             {
-                app.open_dialog(ui.ctx());
+                if ui
+                    .add(egui::Button::new(RichText::new("Open files…").size(15.0)).min_size(egui::vec2(180.0, 34.0)))
+                    .on_hover_text("Ctrl+O")
+                    .clicked()
+                {
+                    app.open_dialog(ui.ctx());
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new("or drop .nc / .h5 files anywhere on this window").weak().small());
             }
-            ui.add_space(6.0);
-            ui.label(RichText::new("or drop .nc / .h5 files anywhere on this window").weak().small());
             ui.add_space(22.0);
             if !app.settings.recent.is_empty() {
                 ui.label(RichText::new("Recent").strong());

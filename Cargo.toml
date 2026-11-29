@@ -9,6 +9,7 @@ members = [
     "crates/desktop",
     "crates/bench",
     "crates/remote",
+    "crates/web",
 ]
 default-members = ["crates/desktop"]
 

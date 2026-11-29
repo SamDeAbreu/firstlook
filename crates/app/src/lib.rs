@@ -20,6 +20,8 @@ pub mod theme;
 pub mod tilestore;
 mod ui;
 pub mod view;
+#[cfg(target_arch = "wasm32")]
+pub mod web_server;
 
 use egui_tiles::LinearDir;
 use firstlook_core::cf::{AxisKind, CfTime, VarCf};
@@ -127,6 +129,12 @@ pub const PREFETCH_REMOTE: usize = 24;
 
 /// Messages from background jobs.
 pub enum Msg {
+    /// The paths `firstlook serve` shares (in the browser).
+    #[cfg(target_arch = "wasm32")]
+    WebRoots(Result<Vec<firstlook_protocol::DirEntry>, String>),
+    /// A served directory's entries (in the browser).
+    #[cfg(target_arch = "wasm32")]
+    WebDir(Result<(String, Vec<firstlook_protocol::DirEntry>), String>),
     Opened {
         path: PathBuf,
         result: Result<(SharedSource, f64), String>,
@@ -326,6 +334,9 @@ pub struct FirstLookApp {
     pub(crate) last_export: export::ExportDialog,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) anim_capture: Option<export::AnimCapture>,
+    /// In the browser: the server the page came from.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) web: Option<web_server::WebServer>,
     /// Paths chosen in save dialogs, and what to save there.
     save_rx: std::sync::mpsc::Receiver<(SaveKind, PathBuf)>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -392,6 +403,16 @@ impl FirstLookApp {
     }
 
     /// Like [`Self::new`], with an optional block-cache size override (MiB).
+    /// In the browser: the app, connected to the `firstlook serve` at
+    /// `ws_url` (`ws://host:port/TOKEN/ws`); `host` names it in the UI.
+    #[cfg(target_arch = "wasm32")]
+    pub fn for_server(cc: &eframe::CreationContext<'_>, ws_url: String, host: String) -> Self {
+        let mut app = Self::with_cache(cc, vec![], None);
+        app.web = Some(web_server::WebServer::new(ws_url, host));
+        app.web_connect();
+        app
+    }
+
     pub fn with_cache(
         cc: &eframe::CreationContext<'_>,
         paths: Vec<PathBuf>,
@@ -451,6 +472,8 @@ impl FirstLookApp {
             last_export: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             anim_capture: None,
+            #[cfg(target_arch = "wasm32")]
+            web: None,
             save_rx,
             save_tx,
             panes: HashMap::new(),
@@ -564,6 +587,20 @@ impl FirstLookApp {
             self.selected = Some((ds.id, String::new()));
             return;
         }
+        // In the browser every file is on the server the page came from
+        // (an ssh://host/path from a view or Recent names a path there).
+        #[cfg(target_arch = "wasm32")]
+        if self.web.is_some() {
+            let p = match text.strip_prefix("ssh://") {
+                Some(rest) => rest
+                    .find('/')
+                    .map(|i| rest[i..].to_string())
+                    .unwrap_or_default(),
+                None => text.clone(),
+            };
+            self.web_open(p);
+            return;
+        }
         if path.to_string_lossy().starts_with("ssh://") {
             #[cfg(not(target_arch = "wasm32"))]
             self.open_ssh_url(&path.to_string_lossy());
@@ -581,13 +618,16 @@ impl FirstLookApp {
                 .map(|s| -> SharedSource {
                     Arc::new(firstlook_core::analysis::DerivedSource::new(
                         s,
-                        blocks,
+                        blocks.clone(),
                         Some(resolver),
                     ))
                 })
                 .map(|s| (s, t0.elapsed().as_secs_f64() * 1000.0))
                 .map_err(|e| e.to_string());
-            Some(Msg::Opened { path, result })
+            Some(Msg::Opened {
+                path: path.clone(),
+                result,
+            })
         });
     }
 
@@ -871,7 +911,10 @@ impl FirstLookApp {
             self.jobs.spawn(move || {
                 let result =
                     mesh_pane::load_geom(src.as_ref(), &meta, &spec).map(std::sync::Arc::new);
-                Some(Msg::MeshGeom { key, result })
+                Some(Msg::MeshGeom {
+                    key: key.clone(),
+                    result,
+                })
             });
         }
         for (id, dataset, key) in values {
@@ -889,7 +932,7 @@ impl FirstLookApp {
                     mesh_pane::load_values(src.as_ref(), &var, &spec, &g.geometry, &indices);
                 Some(Msg::MeshValues {
                     pane: id,
-                    key,
+                    key: key.clone(),
                     result,
                 })
             });
@@ -1025,7 +1068,7 @@ impl FirstLookApp {
                 let result = scene::load(src.as_ref(), &req, &CancelToken::new());
                 Some(Msg::Scene {
                     pane: id,
-                    key,
+                    key: key.clone(),
                     result,
                 })
             });
@@ -1202,7 +1245,11 @@ impl FirstLookApp {
                         .unwrap_or_else(|_| Coord::index_only(d.clone()))
                 })
                 .collect();
-            Some(Msg::Coords { pane, var, coords })
+            Some(Msg::Coords {
+                pane,
+                var: var.clone(),
+                coords,
+            })
         });
     }
 
@@ -1277,7 +1324,7 @@ impl FirstLookApp {
                     Err(e) => Some(Msg::Series {
                         pane,
                         series,
-                        key,
+                        key: key.clone(),
                         result: Err(e.to_string()),
                     }),
                     Ok(v) => {
@@ -1292,7 +1339,7 @@ impl FirstLookApp {
                         Some(Msg::Series {
                             pane,
                             series,
-                            key,
+                            key: key.clone(),
                             result: Ok((v, coords, t0.elapsed().as_secs_f64() * 1000.0)),
                         })
                     }
@@ -1332,7 +1379,7 @@ impl FirstLookApp {
                 match fetch_tile(source.as_ref(), &blocks, &var, &key, &cancel) {
                     Err(e) if e.is_cancelled() => None,
                     result => Some(Msg::Tile {
-                        key,
+                        key: key.clone(),
                         result: result
                             .map(|t| (t, t0.elapsed().as_secs_f64() * 1000.0))
                             .map_err(|e| e.to_string()),
@@ -1343,10 +1390,16 @@ impl FirstLookApp {
     }
 
     fn handle_messages(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        self.web_tick();
         let mut msgs = self.jobs.poll();
         msgs.extend(self.tile_jobs.poll());
         for msg in msgs {
             match msg {
+                #[cfg(target_arch = "wasm32")]
+                Msg::WebRoots(r) => self.on_web_roots(r),
+                #[cfg(target_arch = "wasm32")]
+                Msg::WebDir(r) => self.on_web_dir(r),
                 Msg::Opened { path, result } => {
                     self.opening.retain(|p| p != &path);
                     match result {
@@ -1850,7 +1903,7 @@ impl FirstLookApp {
             Some(Msg::SectionDefined {
                 dataset,
                 from: pane,
-                steps,
+                steps: steps.clone(),
                 result: src.define(&spec).map_err(|e| e.to_string()),
             })
         });

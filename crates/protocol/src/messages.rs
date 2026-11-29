@@ -95,6 +95,9 @@ pub enum Request {
         handle: Handle,
         path: String,
     },
+    /// The places this agent may read: the paths given to `firstlook
+    /// serve`, or the home directory for an unrestricted agent.
+    Roots,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -180,6 +183,8 @@ pub enum Response {
     // peers so a version mismatch is reported as such.
     /// Paths removed by an undefine (the variable and helpers only it used).
     Removed(Vec<String>),
+    /// Answer to `Roots`: entries named by their full paths.
+    Roots(Vec<DirEntry>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

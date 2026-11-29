@@ -62,6 +62,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   wasm:
+    # The browser front end that `firstlook serve` sends: the same core,
+    # renderer and UI crates compiled to WebAssembly.
     name: WebAssembly build
     runs-on: ubuntu-22.04
     steps:
@@ -70,27 +72,42 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      # The browser front end (milestone 8) compiles the same core, renderer and UI crates.
-      - name: Check shared crates for wasm32
+      - name: Install wasm-bindgen (the version in Cargo.lock)
         run: |
-          cargo check --target wasm32-unknown-unknown --no-default-features \
-            -p firstlook-core -p firstlook-protocol -p firstlook-render -p firstlook-app
+          v=$(awk '/^name = "wasm-bindgen"$/ {getline; gsub(/version = |"/, ""); print; exit}' Cargo.lock)
+          echo "WASM_BINDGEN=wasm-bindgen@$v" >> "$GITHUB_ENV"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: ${{ env.WASM_BINDGEN }}
+      - run: cargo clippy --target wasm32-unknown-unknown -p firstlook-web -p firstlook-app -p firstlook-remote --no-default-features -- -D warnings
+      - run: scripts/web/build.sh dist/web
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firstlook-web
+          path: dist/web
+          retention-days: 30
 
   linux-agent:
     # The Linux build that remote mode installs on clusters. Built against
     # glibc 2.28 (AlmaLinux 8, manylinux_2_28) so it runs on RHEL 8 and later.
     name: Portable Linux build (glibc 2.28)
+    needs: [wasm]
     runs-on: ubuntu-22.04
     container: quay.io/pypa/manylinux_2_28_x86_64
     steps:
       - uses: actions/checkout@v4
+      # `firstlook serve` carries the browser front end inside.
+      - uses: actions/download-artifact@v4
+        with:
+          name: firstlook-web
+          path: dist/web
       - name: Install build tools
         run: |
           dnf install -y cmake libxkbcommon-devel wayland-devel
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p firstlook
+      - run: FIRSTLOOK_WEB_DIST=$PWD/dist/web cargo build --release -p firstlook
       - name: Check glibc requirement and smoke-test
         run: |
           need=$(objdump -T target/release/firstlook | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
@@ -103,7 +120,7 @@ jobs:
           mkdir -p dist/firstlook
           cp README.md LICENSE-MIT LICENSE-APACHE NOTICE scripts/bouchet/agent-job.sh dist/firstlook/
           cp target/release/firstlook dist/firstlook/firstlook
-          cp scripts/bouchet/install.sh dist/firstlook/install.sh
+          cp scripts/bouchet/install.sh scripts/bouchet/serve.sh dist/firstlook/
           tar -C dist -czf firstlook-linux-x86_64.tar.gz firstlook
       - uses: actions/upload-artifact@v4
         with:
@@ -113,11 +130,41 @@ jobs:
             firstlook-linux-x86_64.tar.gz
           retention-days: 30
 
+  browser:
+    # End to end: the Linux build serves a file, and headless Chrome loads
+    # the page, connects over the WebSocket and opens it.
+    name: Browser front end (end to end)
+    needs: [linux-agent]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: firstlook-linux-x86_64
+          path: linux
+      - name: Serve a file and load it in Chrome
+        run: |
+          chmod +x linux/firstlook-linux-x86_64
+          linux/firstlook-linux-x86_64 serve tests/data/cf_basic.nc --info-file "$RUNNER_TEMP/serve.info" &
+          for i in $(seq 50); do [ -s "$RUNNER_TEMP/serve.info" ] && break; sleep 0.2; done
+          url=$(sed -n 's/^url=//p' "$RUNNER_TEMP/serve.info")
+          # Without the token: refused.
+          test "$(curl -s -o /dev/null -w '%{http_code}' "${url%/*/}/")" = 403
+          npm install --no-save --prefix "$RUNNER_TEMP/pw" playwright-core@1.49.1
+          NODE_PATH="$RUNNER_TEMP/pw/node_modules" CHROME=$(which google-chrome) \
+            node scripts/web/smoke.js "$url" browser.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-screenshot
+          path: browser.png
+          retention-days: 7
+
   release:
     # Packages the Windows zip on every push (as a downloadable artifact of
     # the run) and publishes a GitHub release for `v*` tags.
     name: Windows package (and release on tags)
-    needs: [test, lint, wasm, linux-agent]
+    needs: [test, lint, wasm, linux-agent, browser]
     runs-on: windows-latest
     permissions:
       contents: write
@@ -125,9 +172,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: firstlook-web
+          path: web
       # Windows keeps the shared C runtime: with crt-static, netCDF's
       # `#define fstat _fstat64` clashes with the static CRT (as in Octant).
       - run: cargo build --release -p firstlook
+        env:
+          FIRSTLOOK_WEB_DIST: ${{ github.workspace }}/web
       - uses: actions/download-artifact@v4
         with:
           name: firstlook-linux-x86_64
@@ -137,7 +190,7 @@ jobs:
         run: |
           mkdir -p dist/firstlook
           cp README.md LICENSE-MIT LICENSE-APACHE NOTICE dist/firstlook/
-          cp scripts/bouchet/agent-job.sh dist/firstlook/
+          cp scripts/bouchet/agent-job.sh scripts/bouchet/serve.sh scripts/bouchet/install.sh dist/firstlook/
           # The Windows app installs this on the cluster in remote mode.
           cp target/release/firstlook.exe linux/firstlook-linux-x86_64 dist/firstlook/
           (cd dist && 7z a ../firstlook-windows-x86_64.zip firstlook)

@@ -128,6 +128,9 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
 
   ![The Export dialog over a map](docs/screenshots/m8-export.png)
 - **Views and links** (**View** in the top bar): save the whole session (open files, derived variables, panes and their layout, steps, colormaps, projections, annotations) as a `.firstlook` file (Ctrl+S), or copy it as a `firstlook://view/…` link to paste into a chat or a notebook. Opening either (double-click, the path bar, or `firstlook LINK`) reopens the same files, recomputes the derived variables and rebuilds the panes. Views hold file locations (local paths or `ssh://host/path`), never data, so whoever opens one needs access to the same files.
+- **In a web browser** (`firstlook serve PATHS`): the same app, compiled to WebAssembly, served by FirstLook itself next to the data. Maps, globes, line plots, 3-D views and derived variables all work, computed where the files are. Only the files and directories given on the command line can be opened, the server listens on 127.0.0.1 unless told otherwise, and every request must carry the random access token in the address it prints. It needs WebGPU or WebGL 2 (any recent Chrome, Edge, Firefox or Safari). Export, views saved to files and local files are desktop-only.
+
+  ![FirstLook in a browser, with a derived variable computed on the server](docs/screenshots/m9-browser.png)
 - Dark (default) and light themes, an About dialog with licenses and shortcuts, and `firstlook info FILE` for an `ncdump -h`-style listing.
 
 ## Install
@@ -172,6 +175,7 @@ firstlook a.nc b.nc data.h5       # open several files
 firstlook info file.nc            # print the structure (like ncdump -h) and exit
 firstlook agent --stdio           # data agent (started for you by remote mode)
 firstlook ssh://bouchet/~/data/run1.nc   # open a remote file (connects first)
+firstlook serve ~/data/run1 ~/data/obs.nc # show these in a web browser (prints the address)
 ```
 
 | Action | How |
@@ -288,6 +292,25 @@ You can also run the whole app on Bouchet, for example in a remote desktop from 
 
 `firstlook-gui` draws with OpenGL, which works without a GPU through Mesa's software renderer: 3-D volumes are slower than on a laptop, but maps and line plots are fine. On a GPU node, `WGPU_BACKEND=vulkan firstlook-gui` uses the GPU instead. If the window does not open, run `firstlook-gui` from a terminal and report the last lines it prints.
 
+### In a web browser
+
+The desktop app above is the fastest way to work. When you cannot install it, FirstLook can also run in your laptop's web browser while the data stays on Bouchet. You need FirstLook on Bouchet (step 1 of [the desktop app on Bouchet](#the-desktop-app-on-bouchet)) and a browser with WebGPU or WebGL 2.
+
+1. On a Bouchet login node, start a server for the files or directories you want to look at. Nothing else can be opened through it.
+
+   ```bash
+   bash ~/firstlook/serve.sh ~/project_pi_PI_NETID/run1
+   ```
+
+   `serve.sh` (in the Linux tarball, or [`scripts/bouchet/serve.sh`](scripts/bouchet/serve.sh)) submits a Slurm job on `devel` (2 hours, 4 CPUs, 16 GB by default; see `--help` for `--time`, `--cpus`, `--mem`, `--partition` and `--account`). It waits for the job to start, then prints two things.
+2. On your laptop, run the `ssh -N -L 8765:… -J bouchet …` command it printed, in PowerShell or a terminal, and leave it running. It forwards a port on your laptop to the server on the compute node. Duo asks as usual.
+3. Open the `http://127.0.0.1:8765/…/` address it printed. The long part is the access token: don't share it. The files you served appear under **Files on the server** in the Data panel.
+4. When you are done: `scancel JOBID` (it also ends at its time limit), and Ctrl+C the ssh command.
+
+The server listens only on 127.0.0.1 of the compute node, so the tunnel has to end on that node (`ssh -J`). That needs Bouchet to accept SSH into a node while your job runs there, which many Slurm clusters allow but which has not been confirmed for Bouchet. If the command is refused, use `serve.sh --node-port`. The server then listens on the node's cluster address, and the tunnel goes through the login node. Other cluster users could reach that port, but without the token they get nothing. `serve.sh --login` serves from the login node for quick looks at small files.
+
+On any machine, `firstlook serve PATHS` does the same by hand. It prints the address, and `ssh -N -L PORT:127.0.0.1:PORT HOST` makes it reachable from elsewhere. `--bind ADDRESS` listens on another address (it warns that the token is then the only protection), `--port` picks the port, and `--info-file` writes the address to a file only you can read.
+
 ## Development
 
 ```text
@@ -298,11 +321,15 @@ crates/
   protocol/  versioned binary protocol between the app and the agent: framing, LZ4, float shuffling
   render/    wgpu renderers (heatmap, meshes, 3-D scenes), projections, coastlines, colormaps
   app/       egui UI shared by desktop and browser
-  agent/     `firstlook agent --stdio`: serves files, tiles and series next to the data
-  remote/    SSH client (russh: config, keys, agents, Duo), Slurm launcher, remote DataSource
+  agent/     `firstlook agent --stdio`: serves files, tiles and series next to the data;
+             `firstlook serve`: the same over a WebSocket, plus the browser bundle, for the served paths only
+  remote/    SSH client (russh: config, keys, agents, Duo), Slurm launcher, remote DataSource,
+             and the browser's WebSocket session
+  web/       the browser entry point (WebAssembly) and index.html
   desktop/   the `firstlook` binary
   bench/     `firstlook-bench`: synthetic multi-GB files and performance measurements
-scripts/     fixture, colormap, coastline, mesh (gen_meshes.py) and sample-download scripts; bouchet/agent-job.sh;
+scripts/     fixture, colormap, coastline, mesh (gen_meshes.py) and sample-download scripts;
+             bouchet/ (agent-job.sh, install.sh, serve.sh); web/ (build.sh, smoke.js);
              dev/local-sshd.sh (a cluster-like sshd with a fake Slurm, for testing remote mode)
 tests/data/  small committed sample files (made by scripts/make_fixtures.py; meshes/ by scripts/gen_meshes.py)
 ```
@@ -315,6 +342,10 @@ scripts/fetch_samples.sh                # optional: public samples (NCEP, RASM, 
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 ```
+
+### The browser front end
+
+`crates/web` is the browser entry point: the same app crate, compiled to `wasm32-unknown-unknown`. [`scripts/web/build.sh`](scripts/web/build.sh) builds the bundle into `dist/web`. It needs `rustup target add wasm32-unknown-unknown` and `wasm-bindgen-cli` of the version in `Cargo.lock`; the script prints the install command. `firstlook serve --web-dir dist/web` serves it from there. Release builds compile it in (`FIRSTLOOK_WEB_DIST=$PWD/dist/web cargo build --release -p firstlook`), and without either, `firstlook serve` says how to get it. [`scripts/web/smoke.js`](scripts/web/smoke.js) loads a served page in headless Chromium and checks that the app connects and opens the served file; CI runs it against the portable Linux build.
 
 ### Benchmarks
 
@@ -331,7 +362,7 @@ To try remote mode without a cluster, run `sudo scripts/dev/local-sshd.sh /tmp/f
 
 See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for results.
 
-CI (GitHub Actions) builds and tests on Linux and Windows, runs remote mode end to end over real SSH against the local sshd, checks formatting and clippy, checks that the shared crates compile for `wasm32`, builds the portable Linux binary, and attaches release binaries to `v*` tags.
+CI (GitHub Actions) builds and tests on Linux and Windows, runs remote mode end to end over real SSH against the local sshd, checks formatting and clippy (also for `wasm32`), builds the browser bundle and the portable Linux binary with it inside, loads that binary's `firstlook serve` page in headless Chrome, builds the Windows installer, and attaches release binaries to `v*` tags.
 
 ## Roadmap
 
@@ -343,7 +374,7 @@ CI (GitHub Actions) builds and tests on Linux and Windows, runs remote mode end 
 6. ✅ Volume rendering, surfaces, point clouds, overlays
 7. ✅ Curvilinear and unstructured grids (UGRID, MPAS, ICON, cubed-sphere), including derivatives on them
 8. ✅ Export (PNG/JPEG/WebP/SVG/PDF of single plots and whole multi-panel views, MP4/GIF, CSV/NetCDF), view links, Windows installer, Linux build for Bouchet
-9. WASM front end and `firstlook serve` with token auth and a Bouchet tunnel script
+9. ✅ WASM front end and `firstlook serve` with token auth and a Bouchet tunnel script
 
 ## License
 

@@ -427,7 +427,7 @@ impl FirstLookApp {
                 }
             }
             Some(crate::Msg::ViewReady {
-                datasets: ids,
+                datasets: ids.clone(),
                 errors,
             })
         });

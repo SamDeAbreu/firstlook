@@ -170,9 +170,12 @@ impl Drop for RemoteSource {
             let generation = self.host.generation();
             let h = *self.handle.lock();
             if h.0 == generation {
+                #[cfg(not(target_arch = "wasm32"))]
                 std::thread::spawn(move || {
                     let _ = s.call(Request::Close { handle: h.1 }, &CancelToken::new());
                 });
+                #[cfg(target_arch = "wasm32")]
+                s.send_only(Request::Close { handle: h.1 });
             }
         }
     }

@@ -5,6 +5,8 @@
 //! Requests run concurrently on a worker pool; each can be cancelled by id.
 //! Nothing but protocol frames is ever written to stdout (logs go to stderr).
 
+pub mod web;
+
 use firstlook_core::analysis::{DerivedSource, Resolver};
 use firstlook_core::coords::read_decoded_f32;
 use firstlook_core::open::open_path;
@@ -25,6 +27,12 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 pub struct Config {
     pub cache_bytes: usize,
     pub workers: usize,
+    /// When set, the only files and directories this agent may list or
+    /// open (each a canonical path: a file, or a directory and everything
+    /// below it). `firstlook serve` sets it; the SSH agent does not.
+    pub roots: Option<Arc<Roots>>,
+    /// A block cache shared with other connections (else a new one).
+    pub cache: Option<Arc<BlockCache>>,
 }
 
 impl Default for Config {
@@ -33,7 +41,54 @@ impl Default for Config {
         Config {
             cache_bytes: 2 << 30,
             workers: cpus.clamp(2, 16),
+            roots: None,
+            cache: None,
         }
+    }
+}
+
+/// The paths a restricted agent may read.
+#[derive(Debug, Clone)]
+pub struct Roots(Vec<PathBuf>);
+
+impl Roots {
+    /// Canonicalize the given paths (they must exist).
+    pub fn new(paths: &[PathBuf]) -> Result<Roots, String> {
+        let mut out = Vec::new();
+        for p in paths {
+            let c = std::fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        if out.is_empty() {
+            return Err("give at least one file or directory to serve".into());
+        }
+        Ok(Roots(out))
+    }
+
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.0
+    }
+
+    /// The canonical form of `path` if it is one of the roots or inside a
+    /// root directory. Symbolic links are resolved first, so a link cannot
+    /// lead outside.
+    pub fn allow(&self, path: &Path) -> Option<PathBuf> {
+        let c = std::fs::canonicalize(path).ok()?;
+        self.0
+            .iter()
+            .any(|r| c == *r || (r.is_dir() && c.starts_with(r)))
+            .then_some(c)
+    }
+
+    /// Where a client's file browser starts: the first root directory.
+    fn home(&self) -> PathBuf {
+        self.0
+            .iter()
+            .find(|r| r.is_dir())
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -83,6 +138,7 @@ fn expand(path: &str) -> PathBuf {
 }
 
 struct State {
+    roots: Option<Arc<Roots>>,
     sources: Mutex<HashMap<Handle, SharedSource>>,
     next: Mutex<Handle>,
     cache: Arc<BlockCache>,
@@ -145,15 +201,29 @@ impl State {
         }
     }
 
+    /// `path` (with `~` expanded) if this agent may read it.
+    fn check(&self, path: &str) -> Result<PathBuf, Fail> {
+        check_path(self.roots.as_deref(), path)
+    }
+
     fn handle_inner(&self, req: Request, cancel: &CancelToken) -> Result<Response, Fail> {
         Ok(match req {
-            Request::ListDir { path } => list_dir(&expand(&path))?,
+            Request::ListDir { path } => list_dir(&self.check(&path)?)?,
+            Request::Roots => Response::Roots(match &self.roots {
+                Some(r) => r.paths().iter().filter_map(|p| entry(p, true)).collect(),
+                None => entry(&home(), true).into_iter().collect(),
+            }),
             Request::Open { path } => {
-                let p = expand(&path);
+                let p = self.check(&path)?;
                 let base = open_path(&p).map_err(from_core)?;
                 // Derived variables are computed here, next to the data;
                 // differences against other files open them on this machine.
-                let resolver: Resolver = Arc::new(|file: &str| open_path(&expand(file)));
+                let roots = self.roots.clone();
+                let resolver: Resolver = Arc::new(move |file: &str| {
+                    let p = check_path(roots.as_deref(), file)
+                        .map_err(|f| firstlook_core::Error::Other(f.1))?;
+                    open_path(&p)
+                });
                 let src: SharedSource =
                     Arc::new(DerivedSource::new(base, self.cache.clone(), Some(resolver)));
                 let meta = (*src.metadata()).clone();
@@ -292,33 +362,60 @@ impl State {
     }
 }
 
+fn check_path(roots: Option<&Roots>, path: &str) -> Result<PathBuf, Fail> {
+    let p = match roots {
+        // "~" means the first served directory, not the home directory.
+        Some(r) if path.is_empty() || path == "~" => r.home(),
+        Some(r) => match path.strip_prefix("~/") {
+            Some(rest) => r.home().join(rest),
+            None => PathBuf::from(path),
+        },
+        None => return Ok(expand(path)),
+    };
+    roots.and_then(|r| r.allow(&p)).ok_or_else(|| {
+        fail(
+            ErrorKind::NotFound,
+            format!("{path}: not one of the served paths"),
+        )
+    })
+}
+
+/// A directory entry for `path`, named by its full path if `full`.
+fn entry(path: &Path, full: bool) -> Option<DirEntry> {
+    let md = std::fs::metadata(path).ok()?;
+    let name = if full {
+        path.to_string_lossy().into_owned()
+    } else {
+        path.file_name()?.to_string_lossy().into_owned()
+    };
+    let ext = path
+        .extension()
+        .map(|x| x.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    Some(DirEntry {
+        is_dir: md.is_dir(),
+        size: md.len(),
+        modified: md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64),
+        data_file: !md.is_dir() && firstlook_core::open::EXTENSIONS.contains(&ext.as_str()),
+        name,
+    })
+}
+
 fn list_dir(path: &Path) -> Result<Response, Fail> {
     let rd = std::fs::read_dir(path)
         .map_err(|e| fail(ErrorKind::NotFound, format!("{}: {e}", path.display())))?;
     let mut entries: Vec<DirEntry> = rd
         .filter_map(|e| e.ok())
         .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
+            if e.file_name().to_string_lossy().starts_with('.') {
                 return None;
             }
             // Follow symlinks so linked project directories browse normally.
-            let md = std::fs::metadata(e.path()).ok()?;
-            let ext = Path::new(&name)
-                .extension()
-                .map(|x| x.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            Some(DirEntry {
-                is_dir: md.is_dir(),
-                size: md.len(),
-                modified: md
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64),
-                data_file: !md.is_dir() && firstlook_core::open::EXTENSIONS.contains(&ext.as_str()),
-                name,
-            })
+            entry(&e.path(), false)
         })
         .collect();
     entries.sort_by(|a, b| {
@@ -342,9 +439,13 @@ pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(
     cfg: Config,
 ) -> Result<(), String> {
     let state = Arc::new(State {
+        roots: cfg.roots.clone(),
         sources: Mutex::new(HashMap::new()),
         next: Mutex::new(0),
-        cache: new_block_cache(cfg.cache_bytes),
+        cache: cfg
+            .cache
+            .clone()
+            .unwrap_or_else(|| new_block_cache(cfg.cache_bytes)),
         running: Mutex::new(HashMap::new()),
     });
 
@@ -442,7 +543,10 @@ pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(
                     agent_version: FIRSTLOOK_VERSION.to_string(),
                     hostname: hostname(),
                     cpus: cpus(),
-                    home: home().to_string_lossy().into_owned(),
+                    home: match &cfg.roots {
+                        Some(r) => r.home().to_string_lossy().into_owned(),
+                        None => home().to_string_lossy().into_owned(),
+                    },
                     cache_bytes: cfg.cache_bytes as u64,
                     slurm_job: std::env::var("SLURM_JOB_ID").ok(),
                 });

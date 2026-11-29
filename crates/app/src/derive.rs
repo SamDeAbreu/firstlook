@@ -348,7 +348,7 @@ impl FirstLookApp {
                 .map_err(|e| e.to_string());
             Some(Msg::DeriveAxes {
                 dataset,
-                var: v.path,
+                var: v.path.clone(),
                 result,
             })
         });
@@ -427,7 +427,7 @@ impl FirstLookApp {
             let result = src.remove_derived(&path).map_err(|e| e.to_string());
             Some(Msg::Removed {
                 dataset,
-                path,
+                path: path.clone(),
                 result,
             })
         });

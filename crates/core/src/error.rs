@@ -27,6 +27,10 @@ pub enum Error {
     },
     #[error("{0}")]
     Other(String),
+    /// In the browser: the answer is not here yet; the job that asked is
+    /// run again when it arrives (see [`crate::resume`]).
+    #[error("waiting for the server")]
+    Pending,
 }
 
 impl Error {
