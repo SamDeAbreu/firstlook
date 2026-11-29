@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest, macos-14]
+        os: [ubuntu-22.04, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -165,7 +165,7 @@ jobs:
     # run), attached to the GitHub release for `v*` tags. Signed ad hoc only.
     name: macOS app (Apple Silicon)
     needs: [test, lint, wasm, linux-agent]
-    runs-on: macos-14
+    runs-on: macos-latest
     permissions:
       contents: write
     steps:
