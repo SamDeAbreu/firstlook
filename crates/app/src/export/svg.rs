@@ -264,9 +264,14 @@ impl Writer<'_> {
                     color = t.fallback_color;
                 }
                 let color = color.gamma_multiply(t.opacity_factor);
-                let family = match format.font_id.family {
-                    egui::FontFamily::Monospace => "monospace",
-                    _ => "sans-serif",
+                let (family, weight) = match &format.font_id.family {
+                    egui::FontFamily::Monospace => ("monospace", ""),
+                    egui::FontFamily::Name(n) => crate::theme::FIGURE_FONTS
+                        .iter()
+                        .find(|f| f.0 == n.as_ref())
+                        .map(|f| (f.1, if f.2 { " font-weight=\"bold\"" } else { "" }))
+                        .unwrap_or(("sans-serif", "")),
+                    _ => ("sans-serif", ""),
                 };
                 for row in &g.rows {
                     let glyphs: Vec<_> = row
@@ -296,7 +301,7 @@ impl Writer<'_> {
                     };
                     let _ = write!(
                         out,
-                        "<text x=\"{}\" y=\"{y}\" font-family=\"{family}\" font-size=\"{}\" {}{rot} xml:space=\"preserve\">{}</text>",
+                        "<text x=\"{}\" y=\"{y}\" font-family=\"{family}\"{weight} font-size=\"{}\" {}{rot} xml:space=\"preserve\">{}</text>",
                         xs.join(" "),
                         fmt(format.font_id.size),
                         paint("fill", color),
@@ -445,6 +450,9 @@ pub fn svg_to_pdf(svg: &str) -> Result<Vec<u8>, String> {
     }
     if let Some(f) = first(egui::FontFamily::Monospace) {
         db.set_monospace_family(f);
+    }
+    for (_, _, _, data) in crate::theme::FIGURE_FONTS {
+        db.load_font_source(Source::Binary(std::sync::Arc::new(data.to_vec())));
     }
     let tree = usvg::Tree::from_str(svg, &options).map_err(|e| format!("SVG: {e}"))?;
     svg2pdf::to_pdf(

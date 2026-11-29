@@ -1,33 +1,48 @@
-//! The figure editor: the page on screen, the grid, panels and insets, and
-//! the page drawing shared with the export.
+//! The figure editor: the page on screen, the grid, panels and insets,
+//! text and arrows, the formatting controls, and the page drawing shared
+//! with the export.
 
 use super::{
-    Figure, Frame, PT_PER_CM, PageMap, Panel, PanelView, Place, draw_axes, draw_colorbar, frame_of,
-    has_colorbar, margins,
+    Axes, BarSpace, BarSpec, FigArrow, FigText, Figure, FontKind, Frame, INK, Legend, LetterFormat,
+    PT_PER_CM, PageMap, Panel, PanelView, Place, SharedBar, draw_arrow, draw_axes, draw_colorbar,
+    frame_of, has_colorbar, margins, step_ticks, text_rotated,
 };
-use crate::panes::{Pane, PaneId};
+use crate::panes::{Dash, MarkerKind, Pane, PaneId};
+use crate::state::ColorSettings;
 use crate::ui::layout::PaneCtx;
 use crate::{Action, FirstLookApp};
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
+
+/// Something on the page other than a panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Item {
+    Text(usize),
+    Arrow(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Drag {
+    InsetMove(usize),
+    InsetSize(usize),
+    Text(usize),
+    ArrowFrom(usize),
+    ArrowTo(usize),
+}
 
 /// The editor's state.
 #[derive(Default)]
 pub struct FigureEditor {
     pub figure: Figure,
     pub selected: Option<usize>,
+    pub item: Option<Item>,
     /// Screen points per page point; `None` fits the page in the window.
     pub zoom: Option<f32>,
-    /// An inset being moved or resized: (panel, resize, start place).
-    drag: Option<(usize, bool, Place)>,
+    drag: Option<Drag>,
 }
 
 impl FigureEditor {
     pub fn panel_of(&self, pane: PaneId) -> Option<usize> {
         self.figure.panels.iter().position(|p| p.pane == pane)
-    }
-
-    pub fn is_figure_pane(&self, pane: PaneId) -> bool {
-        self.panel_of(pane).is_some()
     }
 }
 
@@ -66,33 +81,127 @@ fn restore(pane: &mut Pane, view: Option<PanelView>, z: f32, rect: Rect) {
     }
 }
 
-/// The data rectangle of a panel (screen), given its frame kind.
-pub fn data_rect(fig: &Figure, panel: &Panel, pane: &Pane, map: PageMap) -> Rect {
+fn color_of(p: &Pane) -> Option<(&ColorSettings, (f64, f64))> {
+    match p {
+        Pane::Map(m) => Some((&m.color, m.range)),
+        Pane::Mesh(m) => Some((&m.color, m.range)),
+        Pane::Scene(s) => Some((&s.color, s.range)),
+        _ => None,
+    }
+}
+
+fn color_mut(p: &mut Pane) -> Option<(&mut ColorSettings, &mut (f64, f64))> {
+    match p {
+        Pane::Map(m) => Some((&mut m.color, &mut m.range)),
+        Pane::Mesh(m) => Some((&mut m.color, &mut m.range)),
+        Pane::Scene(s) => Some((&mut s.color, &mut s.range)),
+        _ => None,
+    }
+}
+
+/// The default colorbar label: long name (or name) and units.
+fn bar_label(p: &Pane) -> String {
+    let var = match p {
+        Pane::Map(m) => &m.var,
+        Pane::Mesh(m) => &m.var,
+        Pane::Scene(s) => &s.var,
+        _ => return String::new(),
+    };
+    let name = var.attr_str("long_name").unwrap_or(&var.name);
+    match var.units() {
+        Some(u) => format!("{name} [{u}]"),
+        None => name.to_string(),
+    }
+}
+
+fn norm_of(c: &ColorSettings, range: (f64, f64)) -> firstlook_render::Norm {
+    firstlook_render::Norm {
+        kind: c.norm,
+        vmin: range.0,
+        vmax: range.1,
+        linthresh: c.linthresh,
+        levels: c.levels,
+    }
+}
+
+/// The room each panel keeps for colorbars: its own, or a shared one
+/// when it is on the group's right (or bottom) edge.
+fn bar_spaces(app: &FirstLookApp, fig: &Figure) -> Vec<BarSpace> {
+    let mut out = vec![BarSpace::None; fig.panels.len()];
+    for (i, p) in fig.panels.iter().enumerate() {
+        let colored = app
+            .panes
+            .get(&p.pane)
+            .is_some_and(|e| has_colorbar(&e.pane));
+        if fig.bar_of(i).is_none() && p.colorbar && colored {
+            out[i] = if p.colorbar_below {
+                BarSpace::Below
+            } else {
+                BarSpace::Right
+            };
+        }
+    }
+    for b in &fig.bars {
+        let rects: Vec<(usize, Rect)> = b
+            .panels
+            .iter()
+            .filter_map(|&i| fig.panels.get(i).map(|p| (i, fig.panel_rect(p))))
+            .collect();
+        let edge = if b.below {
+            rects.iter().map(|r| r.1.bottom()).fold(f32::MIN, f32::max)
+        } else {
+            rects.iter().map(|r| r.1.right()).fold(f32::MIN, f32::max)
+        };
+        for (i, r) in rects {
+            let at_edge = if b.below {
+                (r.bottom() - edge).abs() < 1.0
+            } else {
+                (r.right() - edge).abs() < 1.0
+            };
+            if at_edge {
+                out[i] = if b.below {
+                    BarSpace::Below
+                } else {
+                    BarSpace::Right
+                };
+            }
+        }
+    }
+    out
+}
+
+/// The data rectangle of a panel (screen).
+fn data_rect(fig: &Figure, panel: &Panel, pane: &Pane, bar: BarSpace, map: PageMap) -> Rect {
     let prect = map.rect(fig.panel_rect(panel));
-    let frame = frame_of(pane);
-    let cb = panel.colorbar && has_colorbar(pane);
-    let [l, r, t, b] = margins(&fig.style, frame, cb);
+    let [l, r, t, b] = margins(&fig.style, frame_of(pane), bar, !panel.title.is_empty());
     Rect::from_min_max(
         prect.min + vec2(l, t) * map.z,
         prect.max - vec2(r, b) * map.z,
     )
 }
 
-/// Draw the page: white paper, every panel's data, axes and colorbars.
-/// Returns each panel's rectangle on screen. `editing` draws placeholders
-/// for empty cells and keeps panel views in sync with the screen.
-pub fn draw_page(
-    app: &mut FirstLookApp,
-    ui: &mut Ui,
-    map: PageMap,
-    editing: bool,
-) -> Vec<(usize, Rect)> {
+/// Where things were drawn, for the editor's interaction.
+#[derive(Default)]
+pub struct PageOut {
+    pub panels: Vec<(usize, Rect)>,
+    pub texts: Vec<Rect>,
+    pub arrows: Vec<(Pos2, Pos2)>,
+}
+
+/// Draw the page: white paper, every panel's data, axes, legends and
+/// colorbars, shared colorbars, letters, text and arrows. `editing` draws
+/// placeholders and keeps panel views in sync with the screen.
+pub fn draw_page(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, editing: bool) -> PageOut {
+    sync_shared_colors(app);
     let fig = app.figure.figure.clone();
+    let style = &fig.style;
     let z = map.z;
     let page = map.rect(Rect::from_min_size(Pos2::ZERO, fig.page()));
     let painter = ui.painter().with_clip_rect(page.intersect(ui.clip_rect()));
     painter.rect_filled(page, 0.0, Color32::WHITE);
-    let mut out = Vec::new();
+    let spaces = bar_spaces(app, &fig);
+    let mut out = PageOut::default();
+    let mut frames: Vec<Option<Rect>> = vec![None; fig.panels.len()];
     let cells =
         (0..fig.panels.len()).filter(|i| matches!(fig.panels[*i].place, Place::Cell { .. }));
     let insets =
@@ -106,7 +215,7 @@ pub fn draw_page(
     for i in order {
         let panel = &fig.panels[i];
         let prect = map.rect(fig.panel_rect(panel));
-        out.push((i, prect));
+        out.panels.push((i, prect));
         if matches!(panel.place, Place::Inset { .. }) {
             painter.rect_filled(prect, 0.0, Color32::WHITE);
         }
@@ -138,7 +247,7 @@ pub fn draw_page(
             }
             continue;
         }
-        let data = data_rect(&fig, panel, &entry.pane, map);
+        let data = data_rect(&fig, panel, &entry.pane, spaces[i], map);
         if !data.is_positive() || data.width() < 4.0 || data.height() < 4.0 {
             continue;
         }
@@ -165,8 +274,8 @@ pub fn draw_page(
             annotations,
             exporting: true,
             print: true,
-            // Coastlines 0.55 pt, series 0.9 pt on paper.
-            line_scale: z * 0.55,
+            // Coastlines 0.55 pt, series 0.9 pt on paper (× the style).
+            line_scale: z * 0.55 * style.data_line,
         };
         match &mut entry.pane {
             Pane::Map(m) => crate::ui::map_view::show(&mut pctx, m, &mut child),
@@ -181,138 +290,390 @@ pub fn draw_page(
                 p.view = v;
             }
         }
-        // Axes and colorbars, drawn on the page around the data.
         let deco = painter.with_clip_rect(prect.expand(2.0 * z).intersect(painter.clip_rect()));
-        let style = &fig.style;
-        let mut framed = data;
-        match &entry.pane {
-            Pane::Map(m) if m.projection.is_none() => {
-                if let Some(mp) = m.mapping(data) {
-                    let (nx, ny) = m.extent();
-                    let ext = Rect::from_two_pos(
-                        mp.to_screen([0.0, 0.0]),
-                        mp.to_screen([nx as f64, ny as f64]),
-                    );
-                    let vis = ext.intersect(data);
-                    if vis.is_positive() {
-                        framed = vis;
-                        let ix = (
-                            mp.to_index(vis.left_center())[0],
-                            mp.to_index(vis.right_center())[0],
-                        );
-                        let iy = (
-                            mp.to_index(vis.center_top())[1],
-                            mp.to_index(vis.center_bottom())[1],
-                        );
-                        let n =
-                            |len: f32| ((len / z) / (style.tick_pt * 4.5)).clamp(2.0, 9.0) as usize;
-                        let xt = crate::ui::axes::axis_ticks(
-                            &m.coords[m.x_dim],
-                            ix.0,
-                            ix.1,
-                            n(vis.width()),
-                            |s| mp.x_to_screen(s),
-                        );
-                        let yt = crate::ui::axes::axis_ticks(
-                            &m.coords[m.y_dim],
-                            iy.0,
-                            iy.1,
-                            n(vis.height()),
-                            |s| mp.y_to_screen(s),
-                        );
-                        draw_axes(
-                            &deco,
-                            vis,
-                            style,
-                            z,
-                            &xt,
-                            &yt,
-                            &m.coords[m.x_dim].dim.label(),
-                            &m.coords[m.y_dim].dim.label(),
-                        );
-                    }
-                }
-            }
-            Pane::Line(l) => {
-                if let Some(ax) = &l.drawn {
-                    let n = |len: f32| ((len / z) / (style.tick_pt * 7.0)).clamp(2.0, 8.0) as usize;
-                    let sx = |x: f64| {
-                        data.left() + ((x - ax.x.0) / (ax.x.1 - ax.x.0)) as f32 * data.width()
-                    };
-                    let sy = |y: f64| {
-                        data.bottom() - ((y - ax.y.0) / (ax.y.1 - ax.y.0)) as f32 * data.height()
-                    };
-                    let xs = match &ax.time {
-                        Some(t) => crate::ui::axes::time_ticks(t, ax.x.0, ax.x.1, n(data.width())),
-                        None => crate::ui::axes::nice_ticks(ax.x.0, ax.x.1, n(data.width())),
-                    };
-                    let step = xs
-                        .windows(2)
-                        .map(|w| w[1] - w[0])
-                        .next()
-                        .unwrap_or(ax.x.1 - ax.x.0);
-                    let xt: Vec<(f32, String)> = xs
-                        .iter()
-                        .filter(|x| (ax.x.0..=ax.x.1).contains(*x))
-                        .map(|x| {
-                            (
-                                sx(*x),
-                                crate::ui::line_view::format_x(ax.time.as_ref(), *x, step),
-                            )
-                        })
-                        .collect();
-                    let ys = crate::ui::axes::nice_ticks(ax.y.0, ax.y.1, n(data.height()));
-                    let yl = crate::ui::axes::format_ticks(&ys);
-                    let yt: Vec<(f32, String)> = ys
-                        .iter()
-                        .zip(yl)
-                        .filter(|(y, _)| (ax.y.0..=ax.y.1).contains(*y))
-                        .map(|(y, l)| (sy(*y), l))
-                        .collect();
-                    draw_axes(&deco, data, style, z, &xt, &yt, &ax.x_label, &ax.y_label);
-                }
-            }
-            _ => {}
+        let framed = axes_for(&deco, &entry.pane, panel, data, style, z);
+        frames[i] = Some(framed);
+        if !panel.title.is_empty() {
+            deco.text(
+                pos2(framed.center().x, framed.top() - style.title_pt * 0.35 * z),
+                Align2::CENTER_BOTTOM,
+                &panel.title,
+                style.font(style.title_pt * z, false),
+                INK,
+            );
         }
-        if panel.colorbar
-            && let Some((cmap, reversed, norm, label)) = colorbar_of(&entry.pane)
-            && let Some(ci) = colormaps.index_of(&cmap)
+        if let Pane::Line(l) = &entry.pane {
+            legend(&deco, l, panel.legend, framed, style, z);
+        }
+        if fig.bar_of(i).is_none()
+            && spaces[i] != BarSpace::None
+            && let Some((c, range)) = color_of(&entry.pane)
+            && let Some(ci) = colormaps.index_of(&c.cmap)
         {
+            let label = panel
+                .colorbar_label
+                .clone()
+                .unwrap_or_else(|| bar_label(&entry.pane));
             draw_colorbar(
                 &deco,
                 framed,
+                spaces[i] == BarSpace::Below,
                 style,
                 z,
-                colormaps.get(ci),
-                reversed,
-                &norm,
-                &label,
+                &BarSpec {
+                    cm: colormaps.get(ci),
+                    reversed: c.reversed,
+                    norm: &norm_of(c, range),
+                    label: &label,
+                    step: None,
+                },
             );
         }
+    }
+    // Shared colorbars, along the union of their panels' frames.
+    for b in &fig.bars {
+        let union = b
+            .panels
+            .iter()
+            .filter_map(|&i| frames.get(i).copied().flatten())
+            .reduce(|a, r| a.union(r));
+        let lead = b.panels.first().and_then(|&i| fig.panels.get(i));
+        let (Some(union), Some(lead)) = (union, lead) else {
+            continue;
+        };
+        let Some(entry) = app.panes.get(&lead.pane) else {
+            continue;
+        };
+        let Some((c, range)) = color_of(&entry.pane) else {
+            continue;
+        };
+        let Some(ci) = app.colormaps.index_of(&c.cmap) else {
+            continue;
+        };
+        let label = b.label.clone().unwrap_or_else(|| bar_label(&entry.pane));
+        draw_colorbar(
+            &painter,
+            union,
+            b.below,
+            style,
+            z,
+            &BarSpec {
+                cm: app.colormaps.get(ci),
+                reversed: c.reversed,
+                norm: &norm_of(c, range),
+                label: &label,
+                step: None,
+            },
+        );
+    }
+    // Panel letters, in reading order.
+    if style.letters {
+        for (k, i) in fig.reading_order().into_iter().enumerate() {
+            let p = &fig.panels[i];
+            let text = style.letter_format.apply(k);
+            let font = style.font(style.letter_pt * z, style.letter_bold);
+            match (style.letter_inside, frames[i]) {
+                (true, Some(f)) => {
+                    let pos = f.min + vec2(2.5, 1.5) * z;
+                    let galley = painter.layout_no_wrap(text.clone(), font.clone(), INK);
+                    let r = Rect::from_min_size(pos, galley.size());
+                    // Keep it readable over data.
+                    painter.rect_filled(r.expand(0.8 * z), 0.0, Color32::from_white_alpha(200));
+                    painter.text(pos, Align2::LEFT_TOP, &text, font, INK);
+                }
+                _ => {
+                    let r = map.rect(fig.panel_rect(p));
+                    painter.text(r.min, Align2::LEFT_TOP, &text, font, INK);
+                }
+            }
+        }
+    }
+    // Free text and arrows, on top.
+    for a in &fig.arrows {
+        let (p, q) = (map.cm(a.from[0], a.from[1]), map.cm(a.to[0], a.to[1]));
+        draw_arrow(&painter, p, q, a.width_pt * z, a.head, a.color);
+        out.arrows.push((p, q));
+    }
+    for t in &fig.texts {
+        let r = text_rotated(
+            &painter,
+            map.cm(t.x, t.y),
+            Align2::LEFT_TOP,
+            &t.text,
+            style.font(t.size_pt * z, t.bold),
+            t.color,
+            -t.angle_deg.to_radians(),
+        );
+        out.texts.push(r);
     }
     out
 }
 
-/// What a pane's colorbar shows: colormap, reversed, normalization, label.
-fn colorbar_of(p: &Pane) -> Option<(String, bool, firstlook_render::Norm, String)> {
-    let (c, range, var) = match p {
-        Pane::Map(m) => (&m.color, m.range, &m.var),
-        Pane::Mesh(m) => (&m.color, m.range, &m.var),
-        Pane::Scene(s) => (&s.color, s.range, &s.var),
-        _ => return None,
+/// Panels sharing a colorbar take the first one's colors and limits.
+fn sync_shared_colors(app: &mut FirstLookApp) {
+    let bars = app.figure.figure.bars.clone();
+    for b in bars {
+        let panes: Vec<PaneId> = b
+            .panels
+            .iter()
+            .filter_map(|&i| app.figure.figure.panels.get(i).map(|p| p.pane))
+            .collect();
+        let Some(lead) = panes.first() else { continue };
+        let Some((c, range)) = app
+            .panes
+            .get(lead)
+            .and_then(|e| color_of(&e.pane))
+            .map(|(c, r)| (c.clone(), r))
+        else {
+            continue;
+        };
+        for p in &panes[1..] {
+            if let Some((oc, or)) = app.panes.get_mut(p).and_then(|e| color_mut(&mut e.pane)) {
+                let mut nc = c.clone();
+                nc.limits = crate::state::LimitsMode::Manual;
+                nc.manual = range;
+                if *oc != nc {
+                    *oc = nc;
+                }
+                *or = range;
+            }
+        }
+    }
+}
+
+type TickFn<'a> = &'a dyn Fn(f64) -> f32;
+
+/// Ticks of a map axis between source indices `s`: every `step` in data
+/// units when given, else chosen.
+fn map_ticks(
+    coord: &firstlook_core::coords::Coord,
+    s: (f64, f64),
+    step: Option<f64>,
+    n: usize,
+    to: TickFn,
+) -> Vec<(f32, String)> {
+    match step {
+        Some(st) if coord.dim.time.is_none() => {
+            let (s0, s1) = (s.0.min(s.1), s.0.max(s.1));
+            let c0 = coord.value_at(s0 - 0.5);
+            let c1 = coord.value_at(s1 - 0.5);
+            step_ticks(c0, c1, st)
+                .into_iter()
+                .filter_map(|v| {
+                    let i = coord.index_of(v).unwrap_or(v) + 0.5;
+                    (i >= s0 - 1e-6 && i <= s1 + 1e-6)
+                        .then(|| (to(i), crate::ui::axes::format_coord(coord, v, false)))
+                })
+                .collect()
+        }
+        _ => crate::ui::axes::axis_ticks(coord, s.0, s.1, n, to),
+    }
+}
+
+/// Axes (or a plain frame) around a panel's data; returns the frame.
+fn axes_for(
+    painter: &egui::Painter,
+    pane: &Pane,
+    panel: &Panel,
+    data: Rect,
+    style: &super::FigStyle,
+    z: f32,
+) -> Rect {
+    let n = |len: f32, per: f32| ((len / z) / (style.tick_pt * per)).clamp(2.0, 9.0) as usize;
+    match pane {
+        Pane::Map(m) if m.projection.is_none() => {
+            let Some(mp) = m.mapping(data) else {
+                return data;
+            };
+            let (nx, ny) = m.extent();
+            let ext = Rect::from_two_pos(
+                mp.to_screen([0.0, 0.0]),
+                mp.to_screen([nx as f64, ny as f64]),
+            );
+            let vis = ext.intersect(data);
+            if !vis.is_positive() {
+                return data;
+            }
+            let ix = (
+                mp.to_index(vis.left_center())[0],
+                mp.to_index(vis.right_center())[0],
+            );
+            let iy = (
+                mp.to_index(vis.center_top())[1],
+                mp.to_index(vis.center_bottom())[1],
+            );
+            let xc = &m.coords[m.x_dim];
+            let yc = &m.coords[m.y_dim];
+            let xt = map_ticks(xc, ix, panel.x_step, n(vis.width(), 4.5), &|s| {
+                mp.x_to_screen(s)
+            });
+            let yt = map_ticks(yc, iy, panel.y_step, n(vis.height(), 4.5), &|s| {
+                mp.y_to_screen(s)
+            });
+            let xl = panel.x_label.clone().unwrap_or_else(|| xc.dim.label());
+            let yl = panel.y_label.clone().unwrap_or_else(|| yc.dim.label());
+            draw_axes(
+                painter,
+                vis,
+                style,
+                z,
+                &Axes {
+                    xt: &xt,
+                    yt: &yt,
+                    x_label: &xl,
+                    y_label: &yl,
+                    grid: panel.grid,
+                },
+            );
+            vis
+        }
+        Pane::Line(l) => {
+            let Some(ax) = &l.drawn else {
+                return data;
+            };
+            let sx =
+                |x: f64| data.left() + ((x - ax.x.0) / (ax.x.1 - ax.x.0)) as f32 * data.width();
+            let sy =
+                |y: f64| data.bottom() - ((y - ax.y.0) / (ax.y.1 - ax.y.0)) as f32 * data.height();
+            let xs = match (&ax.time, panel.x_step) {
+                (Some(t), _) => {
+                    crate::ui::axes::time_ticks(t, ax.x.0, ax.x.1, n(data.width(), 7.0))
+                }
+                (None, Some(st)) => step_ticks(ax.x.0, ax.x.1, st),
+                (None, None) => crate::ui::axes::nice_ticks(ax.x.0, ax.x.1, n(data.width(), 7.0)),
+            };
+            let step = xs
+                .windows(2)
+                .map(|w| w[1] - w[0])
+                .next()
+                .unwrap_or(ax.x.1 - ax.x.0);
+            let xt: Vec<(f32, String)> = xs
+                .iter()
+                .filter(|x| (ax.x.0..=ax.x.1).contains(*x))
+                .map(|x| {
+                    (
+                        sx(*x),
+                        crate::ui::line_view::format_x(ax.time.as_ref(), *x, step),
+                    )
+                })
+                .collect();
+            let ys = match panel.y_step {
+                Some(st) => step_ticks(ax.y.0, ax.y.1, st),
+                None => crate::ui::axes::nice_ticks(ax.y.0, ax.y.1, n(data.height(), 4.5)),
+            };
+            let yl = crate::ui::axes::format_ticks(&ys);
+            let (ylo, yhi) = (ax.y.0.min(ax.y.1), ax.y.0.max(ax.y.1));
+            let yt: Vec<(f32, String)> = ys
+                .iter()
+                .zip(yl)
+                .filter(|(y, _)| (ylo..=yhi).contains(*y))
+                .map(|(y, l)| (sy(*y), l))
+                .collect();
+            let xl = panel.x_label.clone().unwrap_or_else(|| ax.x_label.clone());
+            let ylab = panel.y_label.clone().unwrap_or_else(|| ax.y_label.clone());
+            draw_axes(
+                painter,
+                data,
+                style,
+                z,
+                &Axes {
+                    xt: &xt,
+                    yt: &yt,
+                    x_label: &xl,
+                    y_label: &ylab,
+                    grid: panel.grid,
+                },
+            );
+            data
+        }
+        _ => data,
+    }
+}
+
+/// A line plot's legend inside its frame.
+fn legend(
+    painter: &egui::Painter,
+    l: &crate::panes::LinePane,
+    pos: Legend,
+    frame: Rect,
+    style: &super::FigStyle,
+    z: f32,
+) {
+    if pos == Legend::None {
+        return;
+    }
+    let shown: Vec<&crate::panes::Series> = l.series.iter().filter(|s| s.visible).collect();
+    if shown.is_empty() {
+        return;
+    }
+    let font = style.font(style.tick_pt * z, false);
+    let row = style.tick_pt * 1.35 * z;
+    let sample = 14.0 * z;
+    let pad = 3.0 * z;
+    let width = shown
+        .iter()
+        .map(|s| {
+            painter
+                .layout_no_wrap(s.label.clone(), font.clone(), INK)
+                .size()
+                .x
+        })
+        .fold(0.0, f32::max)
+        + sample
+        + 3.0 * pad;
+    let size = vec2(width, row * shown.len() as f32 + pad * 1.2);
+    let inset = 4.0 * z;
+    let min = match pos {
+        Legend::UpperLeft => frame.min + vec2(inset, inset),
+        Legend::LowerLeft => pos2(frame.left() + inset, frame.bottom() - inset - size.y),
+        Legend::LowerRight => frame.max - vec2(inset, inset) - size,
+        _ => pos2(frame.right() - inset - size.x, frame.top() + inset),
     };
-    let norm = firstlook_render::Norm {
-        kind: c.norm,
-        vmin: range.0,
-        vmax: range.1,
-        linthresh: c.linthresh,
-        levels: c.levels,
-    };
-    let label = match var.units() {
-        Some(u) => format!("{} [{u}]", var.attr_str("long_name").unwrap_or(&var.name)),
-        None => var.attr_str("long_name").unwrap_or(&var.name).to_string(),
-    };
-    Some((c.cmap.clone(), c.reversed, norm, label))
+    let r = Rect::from_min_size(min, size);
+    painter.rect_filled(r, 0.0, Color32::from_white_alpha(230));
+    painter.rect_stroke(
+        r,
+        0.0,
+        Stroke::new(style.line_pt * 0.6 * z, Color32::from_gray(150)),
+        egui::StrokeKind::Inside,
+    );
+    for (k, s) in shown.iter().enumerate() {
+        let y = r.top() + pad * 0.6 + row * (k as f32 + 0.5);
+        let x0 = r.left() + pad;
+        let w = 1.6 * 0.55 * z * style.data_line * s.style.width;
+        let (a, b) = (pos2(x0, y), pos2(x0 + sample, y));
+        match s.style.dash {
+            Dash::Solid => {
+                painter.line_segment([a, b], Stroke::new(w, s.color));
+            }
+            Dash::Dashed => {
+                let u = w.max(0.3);
+                painter.extend(egui::Shape::dashed_line(
+                    &[a, b],
+                    Stroke::new(w, s.color),
+                    6.6 * u,
+                    4.4 * u,
+                ));
+            }
+            Dash::Dotted => {
+                let u = w.max(0.5);
+                painter.extend(egui::Shape::dotted_line(&[a, b], s.color, 2.0 * u, 0.6 * u));
+            }
+        }
+        if matches!(
+            s.style.marker,
+            MarkerKind::Circle | MarkerKind::Square | MarkerKind::Triangle
+        ) {
+            painter.circle_filled(pos2(x0 + sample / 2.0, y), 1.4 * z * s.style.width, s.color);
+        }
+        painter.text(
+            pos2(x0 + sample + pad, y),
+            Align2::LEFT_CENTER,
+            &s.label,
+            font.clone(),
+            INK,
+        );
+    }
 }
 
 /// The central area in Figure mode.
@@ -342,14 +703,15 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
                 0.0,
                 Color32::from_black_alpha(60),
             );
-            let panels = draw_page(app, ui, map, true);
-            interact(app, ui, map, &panels);
+            let drawn = draw_page(app, ui, map, true);
+            interact(app, ui, map, &drawn);
             grid_overlay(app, ui, map);
         });
 }
 
-/// Click to select; empty cells; inset dragging; the selection outline.
-fn interact(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, panels: &[(usize, Rect)]) {
+/// Click to select; empty cells; dragging insets, text and arrows.
+fn interact(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, drawn: &PageOut) {
+    let accent = crate::theme::ACCENT;
     let fig = &app.figure.figure;
     // Empty grid cells: click to add a panel there.
     let mut add = None;
@@ -360,11 +722,13 @@ fn interact(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, panels: &[(usize,
             }
             let rect = map.rect(fig.cell_rect(r, c, 1, 1));
             let resp = ui.interact(rect, ui.scope_id().with(("fig_cell", r, c)), Sense::click());
-            let hovered = resp.hovered();
             ui.painter().rect_stroke(
                 rect,
                 2.0,
-                Stroke::new(1.0, Color32::from_gray(if hovered { 120 } else { 190 })),
+                Stroke::new(
+                    1.0,
+                    Color32::from_gray(if resp.hovered() { 120 } else { 190 }),
+                ),
                 egui::StrokeKind::Inside,
             );
             ui.painter().text(
@@ -381,49 +745,87 @@ fn interact(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, panels: &[(usize,
     }
     if let Some((r, c)) = add {
         let id = app.add_pane(Pane::Empty);
-        app.figure.figure.panels.push(Panel {
-            pane: id,
-            place: Place::Cell {
+        app.figure.figure.panels.push(Panel::at(
+            id,
+            Place::Cell {
                 row: r,
                 col: c,
                 rows: 1,
                 cols: 1,
             },
-            colorbar: true,
-            view: None,
-        });
+        ));
         select(app, app.figure.figure.panels.len() - 1);
     }
-    // Panels: a click selects (insets first: they are on top).
+    // A press selects what is on top: arrows, text, insets, cells.
     let ptr = ui.input(|i| i.pointer.interact_pos());
     let pressed = ui.input(|i| i.pointer.primary_pressed());
     if pressed && let Some(p) = ptr {
-        let hit = panels
+        let near_arrow = drawn
+            .arrows
+            .iter()
+            .position(|(a, b)| seg_dist(p, *a, *b) < 5.0);
+        let on_text = drawn.texts.iter().position(|r| r.expand(2.0).contains(p));
+        let on_panel = drawn
+            .panels
             .iter()
             .rev()
             .find(|(_, r)| r.contains(p))
             .map(|(i, _)| *i);
-        if let Some(i) = hit {
+        if let Some(a) = near_arrow {
+            app.figure.item = Some(Item::Arrow(a));
+            app.figure.selected = None;
+        } else if let Some(t) = on_text {
+            app.figure.item = Some(Item::Text(t));
+            app.figure.selected = None;
+        } else if let Some(i) = on_panel {
             select(app, i);
         }
+    }
+    // Handles for the selected text or arrow.
+    match app.figure.item {
+        Some(Item::Text(t)) if t < drawn.texts.len() => {
+            let r = drawn.texts[t];
+            ui.painter().rect_stroke(
+                r.expand(2.0),
+                2.0,
+                Stroke::new(1.2, accent),
+                egui::StrokeKind::Outside,
+            );
+            let resp = ui.interact(
+                r.expand(2.0),
+                ui.scope_id().with(("fig_text", t)),
+                Sense::drag(),
+            );
+            drag(app, &resp, Drag::Text(t), map);
+        }
+        Some(Item::Arrow(a)) if a < drawn.arrows.len() => {
+            let (p, q) = drawn.arrows[a];
+            for (k, (pt, d)) in [(p, Drag::ArrowFrom(a)), (q, Drag::ArrowTo(a))]
+                .into_iter()
+                .enumerate()
+            {
+                ui.painter().circle_filled(pt, 4.0, accent);
+                let h = Rect::from_center_size(pt, vec2(12.0, 12.0));
+                let resp = ui.interact(h, ui.scope_id().with(("fig_arrow", a, k)), Sense::drag());
+                drag(app, &resp, d, map);
+            }
+        }
+        _ => {}
     }
     // The selected panel: outline, and handles for insets.
     let Some(sel) = app.figure.selected else {
         return;
     };
-    let Some((_, rect)) = panels.iter().find(|(i, _)| *i == sel).copied() else {
+    let Some((_, rect)) = drawn.panels.iter().find(|(i, _)| *i == sel).copied() else {
         return;
     };
-    let accent = crate::theme::ACCENT;
     ui.painter().rect_stroke(
         rect.expand(2.0),
         2.0,
         Stroke::new(1.5, accent),
         egui::StrokeKind::Outside,
     );
-    let place = app.figure.figure.panels[sel].place;
-    if let Place::Inset { .. } = place {
-        // Move by the top strip; resize by the bottom-right corner.
+    if let Some(Place::Inset { .. }) = app.figure.figure.panels.get(sel).map(|p| p.place) {
         let strip = Rect::from_min_size(rect.min - vec2(0.0, 14.0), vec2(rect.width(), 12.0));
         let corner = Rect::from_center_size(rect.max, vec2(12.0, 12.0));
         ui.painter()
@@ -446,28 +848,59 @@ fn interact(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, panels: &[(usize,
             ui.scope_id().with(("inset_size", sel)),
             Sense::drag(),
         );
-        for (resp, resize) in [(mv, false), (rs, true)] {
-            if resp.drag_started() {
-                app.figure.drag = Some((sel, resize, place));
-            }
-            if resp.dragged()
-                && let Some((i, resize, _)) = app.figure.drag
-                && i == sel
-                && let Place::Inset { x, y, w, h } = &mut app.figure.figure.panels[sel].place
-            {
-                let d = resp.drag_delta() / map.z / PT_PER_CM;
-                if resize {
-                    *w = (*w + d.x).max(0.5);
-                    *h = (*h + d.y).max(0.5);
-                } else {
-                    *x += d.x;
-                    *y += d.y;
+        drag(app, &mv, Drag::InsetMove(sel), map);
+        drag(app, &rs, Drag::InsetSize(sel), map);
+    }
+}
+
+fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let t = ((p - a).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
+    (a + ab * t - p).length()
+}
+
+/// Apply a drag on a handle (deltas in cm).
+fn drag(app: &mut FirstLookApp, resp: &egui::Response, what: Drag, map: PageMap) {
+    if resp.drag_started() {
+        app.figure.drag = Some(what);
+    }
+    if resp.dragged() && app.figure.drag == Some(what) {
+        let d = resp.drag_delta() / map.z / PT_PER_CM;
+        let f = &mut app.figure.figure;
+        match what {
+            Drag::InsetMove(i) | Drag::InsetSize(i) => {
+                if let Some(Place::Inset { x, y, w, h }) = f.panels.get_mut(i).map(|p| &mut p.place)
+                {
+                    if matches!(what, Drag::InsetSize(_)) {
+                        *w = (*w + d.x).max(0.5);
+                        *h = (*h + d.y).max(0.5);
+                    } else {
+                        *x += d.x;
+                        *y += d.y;
+                    }
                 }
             }
-            if resp.drag_stopped() {
-                app.figure.drag = None;
+            Drag::Text(t) => {
+                if let Some(t) = f.texts.get_mut(t) {
+                    t.x += d.x;
+                    t.y += d.y;
+                }
+            }
+            Drag::ArrowFrom(a) | Drag::ArrowTo(a) => {
+                if let Some(arrow) = f.arrows.get_mut(a) {
+                    let p = if matches!(what, Drag::ArrowFrom(_)) {
+                        &mut arrow.from
+                    } else {
+                        &mut arrow.to
+                    };
+                    p[0] += d.x;
+                    p[1] += d.y;
+                }
             }
         }
+    }
+    if resp.drag_stopped() {
+        app.figure.drag = None;
     }
 }
 
@@ -489,12 +922,13 @@ fn grid_overlay(app: &FirstLookApp, ui: &Ui, map: PageMap) {
 
 pub fn select(app: &mut FirstLookApp, i: usize) {
     app.figure.selected = Some(i);
+    app.figure.item = None;
     if let Some(p) = app.figure.figure.panels.get(i) {
         app.actions.push(Action::Focus(p.pane));
     }
 }
 
-/// The bar above the page: page size, grid, zoom, export.
+/// The bar above the page: page size, grid, add, zoom, export.
 fn toolbar(app: &mut FirstLookApp, ui: &mut Ui) {
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
@@ -571,23 +1005,44 @@ fn toolbar(app: &mut FirstLookApp, ui: &mut Ui) {
             let id = app.add_pane(Pane::Empty);
             let f = &mut app.figure.figure;
             let (w, h) = (f.width_cm * 0.3, f.height_cm * 0.35);
-            f.panels.push(Panel {
-                pane: id,
-                place: Place::Inset {
+            f.panels.push(Panel::at(
+                id,
+                Place::Inset {
                     x: f.width_cm - w - 1.0,
                     y: 0.8,
                     w,
                     h,
                 },
-                colorbar: false,
-                view: None,
-            });
+            ));
             let n = app.figure.figure.panels.len() - 1;
             select(app, n);
         }
+        if ui.button("+ Text").clicked() {
+            let f = &mut app.figure.figure;
+            f.texts.push(FigText {
+                x: f.width_cm / 2.0,
+                y: f.height_cm / 2.0,
+                ..Default::default()
+            });
+            app.figure.item = Some(Item::Text(app.figure.figure.texts.len() - 1));
+            app.figure.selected = None;
+        }
+        if ui.button("+ Arrow").clicked() {
+            let f = &mut app.figure.figure;
+            let (cx, cy) = (f.width_cm / 2.0, f.height_cm / 2.0);
+            f.arrows.push(FigArrow {
+                from: [cx - 1.0, cy - 0.5],
+                to: [cx, cy],
+                ..Default::default()
+            });
+            app.figure.item = Some(Item::Arrow(app.figure.figure.arrows.len() - 1));
+            app.figure.selected = None;
+        }
         ui.separator();
-        let fit = app.figure.zoom.is_none();
-        if ui.selectable_label(fit, "Fit").clicked() {
+        if ui
+            .selectable_label(app.figure.zoom.is_none(), "Fit")
+            .clicked()
+        {
             app.figure.zoom = None;
         }
         if ui
@@ -611,19 +1066,322 @@ fn toolbar(app: &mut FirstLookApp, ui: &mut Ui) {
     ui.add_space(2.0);
 }
 
-/// The selected panel's placement, at the top of the right panel.
+/// An optional label: a text field that is "automatic" when empty.
+fn label_field(ui: &mut Ui, name: &str, value: &mut Option<String>, auto: &str) {
+    ui.label(name);
+    let mut text = value.clone().unwrap_or_default();
+    let r = ui.add(
+        egui::TextEdit::singleline(&mut text)
+            .hint_text(auto)
+            .desired_width(170.0),
+    );
+    if r.changed() {
+        *value = if text.is_empty() { None } else { Some(text) };
+    }
+    ui.end_row();
+}
+
+/// An optional number with an on/off box ("auto" when off).
+fn opt_value(ui: &mut Ui, name: &str, value: &mut Option<f64>, default: f64) {
+    ui.label(name);
+    ui.horizontal(|ui| {
+        let mut on = value.is_some();
+        if ui.checkbox(&mut on, "").changed() {
+            *value = on.then_some(default);
+        }
+        match value {
+            Some(v) => {
+                let speed = (v.abs() * 0.01).max(1e-6);
+                ui.add(egui::DragValue::new(v).speed(speed));
+            }
+            None => {
+                ui.label(RichText::new("auto").weak());
+            }
+        }
+    });
+    ui.end_row();
+}
+
+/// An optional (from, to) range with an on/off box.
+fn limits_row(ui: &mut Ui, name: &str, value: &mut Option<(f64, f64)>, current: (f64, f64)) {
+    ui.label(name);
+    ui.horizontal(|ui| {
+        let mut on = value.is_some();
+        if ui.checkbox(&mut on, "").changed() {
+            *value = on.then_some(current);
+        }
+        match value {
+            Some((a, b)) => {
+                let sp = ((*b - *a).abs() * 0.005).max(1e-9);
+                ui.add(egui::DragValue::new(a).speed(sp));
+                ui.label("to");
+                ui.add(egui::DragValue::new(b).speed(sp));
+            }
+            None => {
+                ui.label(RichText::new("auto").weak());
+            }
+        }
+    });
+    ui.end_row();
+}
+
+/// The right panel in Figure mode: the selected text or arrow, or the
+/// selected panel (placement, labels, axes, colorbar, legend, series),
+/// and the figure's style.
 pub fn panel_controls(app: &mut FirstLookApp, ui: &mut Ui) {
-    let Some(sel) = app.figure.selected else {
-        ui.label(RichText::new("Click a panel on the page to edit it.").weak());
-        return;
+    if let Some(item) = app.figure.item {
+        item_controls(app, ui, item);
+        ui.separator();
+    }
+    if let Some(sel) = app.figure.selected
+        && sel < app.figure.figure.panels.len()
+    {
+        panel_section(app, ui, sel);
+    } else if app.figure.item.is_none() {
+        ui.label(RichText::new("Click a panel, text or arrow on the page to edit it.").weak());
+    }
+    egui::CollapsingHeader::new(RichText::new("Figure style").strong())
+        .id_salt("fig_style")
+        .default_open(app.figure.selected.is_none() && app.figure.item.is_none())
+        .show(ui, |ui| style_section(&mut app.figure.figure.style, ui));
+    ui.separator();
+}
+
+fn item_controls(app: &mut FirstLookApp, ui: &mut Ui, item: Item) {
+    let f = &mut app.figure.figure;
+    let delete;
+    match item {
+        Item::Text(i) => {
+            let Some(t) = f.texts.get_mut(i) else { return };
+            ui.label(RichText::new("Text").strong());
+            ui.add(
+                egui::TextEdit::multiline(&mut t.text)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY),
+            );
+            egui::Grid::new("fig_text").num_columns(2).show(ui, |ui| {
+                ui.label("Size");
+                ui.add(
+                    egui::DragValue::new(&mut t.size_pt)
+                        .range(4.0..=72.0)
+                        .speed(0.1)
+                        .suffix(" pt"),
+                );
+                ui.end_row();
+                ui.label("Bold");
+                ui.checkbox(&mut t.bold, "");
+                ui.end_row();
+                ui.label("Color");
+                ui.color_edit_button_srgba(&mut t.color);
+                ui.end_row();
+                ui.label("Angle");
+                ui.add(
+                    egui::DragValue::new(&mut t.angle_deg)
+                        .range(-180.0..=180.0)
+                        .suffix("°"),
+                );
+                ui.end_row();
+                ui.label("Position");
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut t.x).speed(0.02).suffix(" cm"));
+                    ui.add(egui::DragValue::new(&mut t.y).speed(0.02).suffix(" cm"));
+                });
+                ui.end_row();
+            });
+            ui.label(
+                RichText::new("Drag it on the page to move it.")
+                    .weak()
+                    .small(),
+            );
+            delete = ui.button("Delete text").clicked();
+            if delete {
+                f.texts.remove(i);
+            }
+        }
+        Item::Arrow(i) => {
+            let Some(a) = f.arrows.get_mut(i) else { return };
+            ui.label(RichText::new("Arrow").strong());
+            egui::Grid::new("fig_arrow").num_columns(2).show(ui, |ui| {
+                ui.label("Width");
+                ui.add(
+                    egui::DragValue::new(&mut a.width_pt)
+                        .range(0.1..=10.0)
+                        .speed(0.02)
+                        .suffix(" pt"),
+                );
+                ui.end_row();
+                ui.label("Head");
+                ui.checkbox(&mut a.head, "");
+                ui.end_row();
+                ui.label("Color");
+                ui.color_edit_button_srgba(&mut a.color);
+                ui.end_row();
+            });
+            ui.label(RichText::new("Drag its ends on the page.").weak().small());
+            delete = ui.button("Delete arrow").clicked();
+            if delete {
+                f.arrows.remove(i);
+            }
+        }
+    }
+    if delete {
+        app.figure.item = None;
+    }
+}
+
+fn style_section(s: &mut super::FigStyle, ui: &mut Ui) {
+    egui::Grid::new("fig_style_grid")
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label("Font");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut s.font, FontKind::Sans, "Sans (Arial-like)");
+                ui.radio_value(&mut s.font, FontKind::Serif, "Serif (Times-like)");
+            });
+            ui.end_row();
+            let size = |ui: &mut Ui, name: &str, v: &mut f32| {
+                ui.label(name);
+                ui.add(
+                    egui::DragValue::new(v)
+                        .range(3.0..=30.0)
+                        .speed(0.1)
+                        .suffix(" pt"),
+                );
+                ui.end_row();
+            };
+            size(ui, "Tick labels", &mut s.tick_pt);
+            size(ui, "Axis labels", &mut s.label_pt);
+            size(ui, "Titles", &mut s.title_pt);
+            size(ui, "Letters", &mut s.letter_pt);
+            ui.label("Axis lines");
+            ui.add(
+                egui::DragValue::new(&mut s.line_pt)
+                    .range(0.1..=3.0)
+                    .speed(0.01)
+                    .suffix(" pt"),
+            );
+            ui.end_row();
+            ui.label("Data lines");
+            ui.add(
+                egui::DragValue::new(&mut s.data_line)
+                    .range(0.2..=5.0)
+                    .speed(0.01)
+                    .suffix(" ×"),
+            )
+            .on_hover_text("Coastlines and series, relative to the default");
+            ui.end_row();
+            ui.label("Ticks");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::DragValue::new(&mut s.tick_len_pt)
+                        .range(0.0..=10.0)
+                        .speed(0.05)
+                        .suffix(" pt"),
+                );
+                ui.radio_value(&mut s.ticks_inward, false, "out");
+                ui.radio_value(&mut s.ticks_inward, true, "in");
+            });
+            ui.end_row();
+            ui.label("Colorbar width");
+            ui.add(
+                egui::DragValue::new(&mut s.colorbar_pt)
+                    .range(2.0..=30.0)
+                    .speed(0.1)
+                    .suffix(" pt"),
+            );
+            ui.end_row();
+            ui.label("Panel letters");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut s.letters, "");
+                egui::ComboBox::from_id_salt("fig_letter_fmt")
+                    .selected_text(s.letter_format.apply(0))
+                    .width(60.0)
+                    .show_ui(ui, |ui| {
+                        for f in LetterFormat::ALL {
+                            ui.selectable_value(&mut s.letter_format, f, f.apply(0));
+                        }
+                    });
+                ui.checkbox(&mut s.letter_bold, "bold");
+                ui.checkbox(&mut s.letter_inside, "inside");
+            });
+            ui.end_row();
+        });
+}
+
+/// What the controls need to know about a panel's pane.
+struct PaneInfo {
+    frame: Frame,
+    colored: bool,
+    is_line: bool,
+    auto_x: String,
+    auto_y: String,
+    auto_bar: String,
+}
+
+fn pane_info(p: Option<&Pane>) -> PaneInfo {
+    let Some(p) = p else {
+        return PaneInfo {
+            frame: Frame::Empty,
+            colored: false,
+            is_line: false,
+            auto_x: String::new(),
+            auto_y: String::new(),
+            auto_bar: String::new(),
+        };
     };
+    let (auto_x, auto_y) = match p {
+        Pane::Map(m) => (m.coords[m.x_dim].dim.label(), m.coords[m.y_dim].dim.label()),
+        Pane::Line(l) => l
+            .drawn
+            .as_ref()
+            .map(|d| (d.x_label.clone(), d.y_label.clone()))
+            .unwrap_or_default(),
+        _ => Default::default(),
+    };
+    PaneInfo {
+        frame: frame_of(p),
+        colored: has_colorbar(p),
+        is_line: matches!(p, Pane::Line(_)),
+        auto_x,
+        auto_y,
+        auto_bar: bar_label(p),
+    }
+}
+
+fn panel_section(app: &mut FirstLookApp, ui: &mut Ui, sel: usize) {
     let (nr, nc) = (app.figure.figure.rows.len(), app.figure.figure.cols.len());
+    let pane_id = app.figure.figure.panels[sel].pane;
+    let info = pane_info(app.panes.get(&pane_id).map(|e| &e.pane));
+    let order = app.figure.figure.reading_order();
+    let fmt = app.figure.figure.style.letter_format;
+    // Other panels a colorbar can be shared with.
+    let others: Vec<(usize, String)> = order
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| **i != sel)
+        .filter(|(_, i)| {
+            app.figure
+                .figure
+                .panels
+                .get(**i)
+                .and_then(|p| app.panes.get(&p.pane))
+                .is_some_and(|e| has_colorbar(&e.pane))
+        })
+        .map(|(k, i)| (*i, fmt.apply(k)))
+        .collect();
+    let letter = order
+        .iter()
+        .position(|&i| i == sel)
+        .map(|k| fmt.apply(k))
+        .unwrap_or_default();
+    let bar = app.figure.figure.bar_of(sel);
     let mut remove = false;
-    let mut to_inset = None;
-    let Some(p) = app.figure.figure.panels.get_mut(sel) else {
-        return;
-    };
-    ui.label(RichText::new(format!("Panel {}", sel + 1)).strong());
+    let mut to_inset = false;
+    let mut reset = false;
+    let mut share: Option<usize> = None;
+    let f = &mut app.figure.figure;
+    ui.label(RichText::new(format!("Panel {letter}")).strong());
+    let p = &mut f.panels[sel];
     match &mut p.place {
         Place::Cell {
             row,
@@ -632,12 +1390,15 @@ pub fn panel_controls(app: &mut FirstLookApp, ui: &mut Ui) {
             cols,
         } => {
             egui::Grid::new("fig_place").num_columns(4).show(ui, |ui| {
+                let one_based =
+                    |v: f64, _: std::ops::RangeInclusive<usize>| format!("{}", v as usize + 1);
+                let parse = |s: &str| s.parse::<f64>().ok().map(|v| v - 1.0);
                 ui.label("Row");
                 ui.add(
                     egui::DragValue::new(row)
                         .range(0..=nr - 1)
-                        .custom_formatter(|v, _| format!("{}", v as usize + 1))
-                        .custom_parser(|s| s.parse::<f64>().ok().map(|v| v - 1.0)),
+                        .custom_formatter(one_based)
+                        .custom_parser(parse),
                 );
                 ui.label("spans");
                 ui.add(egui::DragValue::new(rows).range(1..=nr - *row));
@@ -646,8 +1407,8 @@ pub fn panel_controls(app: &mut FirstLookApp, ui: &mut Ui) {
                 ui.add(
                     egui::DragValue::new(col)
                         .range(0..=nc - 1)
-                        .custom_formatter(|v, _| format!("{}", v as usize + 1))
-                        .custom_parser(|s| s.parse::<f64>().ok().map(|v| v - 1.0)),
+                        .custom_formatter(one_based)
+                        .custom_parser(parse),
                 );
                 ui.label("spans");
                 ui.add(egui::DragValue::new(cols).range(1..=nc - *col));
@@ -655,9 +1416,7 @@ pub fn panel_controls(app: &mut FirstLookApp, ui: &mut Ui) {
             });
             *rows = (*rows).clamp(1, nr - *row);
             *cols = (*cols).clamp(1, nc - *col);
-            if ui.small_button("Make it an inset").clicked() {
-                to_inset = Some(());
-            }
+            to_inset = ui.small_button("Make it an inset").clicked();
         }
         Place::Inset { x, y, w, h } => {
             egui::Grid::new("fig_inset").num_columns(4).show(ui, |ui| {
@@ -689,19 +1448,97 @@ pub fn panel_controls(app: &mut FirstLookApp, ui: &mut Ui) {
             );
         }
     }
-    ui.checkbox(&mut p.colorbar, "Colorbar");
-    if p.view.is_some() && ui.small_button("Reset zoom").clicked() {
-        p.view = None;
-        let pane = p.pane;
-        if let Some(Pane::Map(m)) = app.panes.get_mut(&pane).map(|e| &mut e.pane) {
-            m.needs_fit = true;
-            m.auto_fit = true;
+    egui::Grid::new("fig_labels").num_columns(2).show(ui, |ui| {
+        ui.label("Title");
+        ui.add(
+            egui::TextEdit::singleline(&mut p.title)
+                .hint_text("none")
+                .desired_width(170.0),
+        );
+        ui.end_row();
+        if info.frame == Frame::Axes {
+            label_field(ui, "x label", &mut p.x_label, &info.auto_x);
+            label_field(ui, "y label", &mut p.y_label, &info.auto_y);
+            opt_value(ui, "x tick step", &mut p.x_step, 1.0);
+            opt_value(ui, "y tick step", &mut p.y_step, 1.0);
+            ui.label("Gridlines");
+            ui.checkbox(&mut p.grid, "");
+            ui.end_row();
         }
+        if info.is_line {
+            ui.label("Legend");
+            egui::ComboBox::from_id_salt("fig_legend")
+                .selected_text(p.legend.label())
+                .show_ui(ui, |ui| {
+                    for l in Legend::ALL {
+                        ui.selectable_value(&mut p.legend, l, l.label());
+                    }
+                });
+            ui.end_row();
+        }
+    });
+    if info.colored {
+        ui.add_space(4.0);
+        match bar {
+            Some(b) => {
+                let sb = &mut f.bars[b];
+                ui.label(RichText::new("Shared colorbar").strong());
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut sb.below, false, "Right");
+                    ui.radio_value(&mut sb.below, true, "Below");
+                });
+                egui::Grid::new("fig_sbar").num_columns(2).show(ui, |ui| {
+                    label_field(ui, "Label", &mut sb.label, &info.auto_bar);
+                });
+                ui.label(
+                    RichText::new("Colors and limits follow the first panel of the group.")
+                        .weak()
+                        .small(),
+                );
+                if ui.small_button("Stop sharing").clicked() {
+                    sb.panels.retain(|&k| k != sel);
+                }
+                f.bars.retain(|b| b.panels.len() > 1);
+            }
+            None => {
+                let p = &mut f.panels[sel];
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut p.colorbar, "Colorbar");
+                    ui.add_enabled_ui(p.colorbar, |ui| {
+                        ui.radio_value(&mut p.colorbar_below, false, "right");
+                        ui.radio_value(&mut p.colorbar_below, true, "below");
+                    });
+                });
+                if p.colorbar {
+                    egui::Grid::new("fig_bar").num_columns(2).show(ui, |ui| {
+                        label_field(ui, "Label", &mut p.colorbar_label, &info.auto_bar);
+                    });
+                }
+                if !others.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Share one colorbar with");
+                        for (i, l) in &others {
+                            if ui.small_button(l).clicked() {
+                                share = Some(*i);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+    if f.panels[sel].view.is_some() && ui.small_button("Reset zoom").clicked() {
+        reset = true;
     }
     if ui.button("Remove panel").clicked() {
         remove = true;
     }
-    if let Some(()) = to_inset {
+    if info.is_line
+        && let Some(Pane::Line(l)) = app.panes.get_mut(&pane_id).map(|e| &mut e.pane)
+    {
+        series_controls(ui, l);
+    }
+    if to_inset {
         let f = &mut app.figure.figure;
         let r = f.panel_rect(&f.panels[sel]);
         f.panels[sel].place = Place::Inset {
@@ -711,14 +1548,105 @@ pub fn panel_controls(app: &mut FirstLookApp, ui: &mut Ui) {
             h: r.height() / PT_PER_CM * 0.5,
         };
     }
+    if let Some(other) = share {
+        let f = &mut app.figure.figure;
+        match f.bar_of(other) {
+            Some(b) => f.bars[b].panels.push(sel),
+            // The panel shared from leads: the others take its colors.
+            None => f.bars.push(SharedBar {
+                panels: vec![sel, other],
+                below: false,
+                label: None,
+            }),
+        }
+    }
+    if reset {
+        app.figure.figure.panels[sel].view = None;
+        if let Some(Pane::Map(m)) = app.panes.get_mut(&pane_id).map(|e| &mut e.pane) {
+            m.needs_fit = true;
+            m.auto_fit = true;
+        }
+    }
     if remove {
-        let p = app.figure.figure.panels.remove(sel);
+        let p = app.figure.figure.remove_panel(sel);
         app.figure.selected = None;
         if let Some(e) = app.panes.remove(&p.pane) {
             crate::cancel_pane(&e.pane);
         }
     }
     ui.separator();
+}
+
+/// A line plot's series (color, legend label, width, dashes, markers)
+/// and its axis limits.
+fn series_controls(ui: &mut Ui, l: &mut crate::panes::LinePane) {
+    ui.add_space(4.0);
+    ui.label(RichText::new("Series").strong());
+    egui::Grid::new("fig_series")
+        .num_columns(2)
+        .striped(true)
+        .show(ui, |ui| {
+            for s in &mut l.series {
+                ui.color_edit_button_srgba(&mut s.color);
+                ui.add(egui::TextEdit::singleline(&mut s.label).desired_width(170.0));
+                ui.end_row();
+                ui.label("");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut s.style.width)
+                            .range(0.2..=6.0)
+                            .speed(0.02)
+                            .prefix("width ")
+                            .suffix("×"),
+                    );
+                    let dash = match s.style.dash {
+                        Dash::Solid => "solid",
+                        Dash::Dashed => "dashed",
+                        Dash::Dotted => "dotted",
+                    };
+                    egui::ComboBox::from_id_salt(("dash", s.id))
+                        .width(64.0)
+                        .selected_text(dash)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut s.style.dash, Dash::Solid, "solid");
+                            ui.selectable_value(&mut s.style.dash, Dash::Dashed, "dashed");
+                            ui.selectable_value(&mut s.style.dash, Dash::Dotted, "dotted");
+                        });
+                    let marks = [
+                        (MarkerKind::Auto, "auto"),
+                        (MarkerKind::None, "no marks"),
+                        (MarkerKind::Circle, "circles"),
+                        (MarkerKind::Square, "squares"),
+                        (MarkerKind::Triangle, "triangles"),
+                    ];
+                    let current = marks
+                        .iter()
+                        .find(|m| m.0 == s.style.marker)
+                        .map(|m| m.1)
+                        .unwrap_or("auto");
+                    egui::ComboBox::from_id_salt(("marker", s.id))
+                        .width(64.0)
+                        .selected_text(current)
+                        .show_ui(ui, |ui| {
+                            for (m, n) in marks {
+                                ui.selectable_value(&mut s.style.marker, m, n);
+                            }
+                        });
+                });
+                ui.end_row();
+            }
+        });
+    egui::Grid::new("fig_line_limits")
+        .num_columns(2)
+        .show(ui, |ui| {
+            let (dx, dy) = l
+                .drawn
+                .as_ref()
+                .map(|d| (d.x, d.y))
+                .unwrap_or(((0.0, 1.0), (0.0, 1.0)));
+            limits_row(ui, "x limits", &mut l.x_range, dx);
+            limits_row(ui, "y limits", &mut l.y_range, dy);
+        });
 }
 
 impl FirstLookApp {
@@ -733,23 +1661,38 @@ impl FirstLookApp {
         else {
             return;
         };
+        // Series looks are not part of a view; carry them over.
+        let looks: Vec<(crate::panes::SeriesStyle, Color32, String)> =
+            match self.panes.get(&id).map(|e| &e.pane) {
+                Some(Pane::Line(l)) => l
+                    .series
+                    .iter()
+                    .map(|s| (s.style, s.color, s.label.clone()))
+                    .collect(),
+                _ => vec![],
+            };
         let new = self.instantiate_pane(&state, &ids);
         if let Some(e) = self.panes.get_mut(&new) {
             e.linked = false;
+            if let Pane::Line(l) = &mut e.pane {
+                for (s, (style, color, label)) in l.series.iter_mut().zip(looks) {
+                    s.style = style;
+                    s.color = color;
+                    s.label = label;
+                }
+            }
         }
         self.load_map_coords(new);
         let (row, col) = self.figure.figure.free_cell();
-        self.figure.figure.panels.push(Panel {
-            pane: new,
-            place: Place::Cell {
+        self.figure.figure.panels.push(Panel::at(
+            new,
+            Place::Cell {
                 row,
                 col,
                 rows: 1,
                 cols: 1,
             },
-            colorbar: true,
-            view: None,
-        });
+        ));
         self.figure.selected = Some(self.figure.figure.panels.len() - 1);
         self.notify(
             crate::NoticeKind::Info,

@@ -249,7 +249,19 @@ pub fn tick(app: &mut FirstLookApp, frame: &eframe::Frame) {
         return;
     }
     let ex = app.fig_export.take().unwrap();
-    let mut prims = ex_ctx.tessellate(out.shapes.clone(), ppp);
+    // Vector formats take only the data from the raster (everything else
+    // is drawn as vectors over it); raster formats take the whole page.
+    let raster_shapes: Vec<egui::epaint::ClippedShape> =
+        if matches!(ex.format, FigFormat::Pdf | FigFormat::Svg) {
+            out.shapes
+                .iter()
+                .filter(|s| matches!(s.shape, egui::Shape::Callback(_)))
+                .cloned()
+                .collect()
+        } else {
+            out.shapes.clone()
+        };
+    let mut prims = ex_ctx.tessellate(raster_shapes, ppp);
     for p in &mut prims {
         if let Primitive::Mesh(m) = &mut p.primitive {
             m.texture_id = remap(m.texture_id);

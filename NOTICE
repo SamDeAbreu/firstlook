@@ -30,6 +30,12 @@ OpenH264 (MP4 export) — Copyright (c) 2013, Cisco Systems. BSD-2-Clause.
 Export libraries (Rust): image (MIT OR Apache-2.0), svg2pdf, usvg, fontdb
 (MIT OR Apache-2.0), mp4 (MIT).
 
+Liberation Sans and Liberation Serif 2.1.5 (figure fonts,
+crates/app/assets/fonts) — Copyright (c) 2012 Red Hat, Inc., with Reserved
+Font Name Liberation; digitized data copyright (c) 2010 Google Corporation.
+SIL Open Font License 1.1; the full text is in
+crates/app/assets/fonts/LICENSE-Liberation.txt.
+
 Browser front end and `firstlook serve` (Rust): tungstenite, httparse,
 getrandom, flate2, wasm-bindgen, js-sys, web-sys, wasm-bindgen-futures
 (MIT OR Apache-2.0).

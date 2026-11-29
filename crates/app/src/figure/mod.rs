@@ -5,7 +5,8 @@
 //! a span of cells, or floats on top as an inset. Every panel owns a pane
 //! (a map, line plot, 3-D view, …) that is not part of the viewing layout;
 //! the pane's own view draws the data inside the panel's frame, and the
-//! figure draws print-style axes, labels and colorbars around it.
+//! figure draws print-style axes, labels, legends and colorbars around it,
+//! panel letters, free text and arrows.
 //!
 //! The page is laid out in typographic points (1/72 in): on screen it is
 //! drawn scaled to fit, and for export it is drawn again in its own egui
@@ -16,7 +17,7 @@ pub mod render;
 pub mod ui;
 
 use crate::panes::{Pane, PaneId};
-use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, pos2, vec2};
+use egui::{Align2, Color32, FontFamily, FontId, Pos2, Rect, Stroke, pos2, vec2};
 use serde::{Deserialize, Serialize};
 
 /// Points per centimetre.
@@ -44,18 +45,94 @@ pub enum Place {
     Inset { x: f32, y: f32, w: f32, h: f32 },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Legend {
+    None,
+    #[default]
+    UpperRight,
+    UpperLeft,
+    LowerRight,
+    LowerLeft,
+}
+
+impl Legend {
+    pub const ALL: [Legend; 5] = [
+        Legend::None,
+        Legend::UpperRight,
+        Legend::UpperLeft,
+        Legend::LowerRight,
+        Legend::LowerLeft,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Legend::None => "None",
+            Legend::UpperRight => "Upper right",
+            Legend::UpperLeft => "Upper left",
+            Legend::LowerRight => "Lower right",
+            Legend::LowerLeft => "Lower left",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Panel {
     /// The pane drawn in this panel (not in the viewing layout).
     #[serde(skip)]
     pub pane: PaneId,
     pub place: Place,
-    /// A colorbar beside the panel (maps, meshes, 3-D views).
+    /// A colorbar of its own (maps, meshes, 3-D views), right or below.
     pub colorbar: bool,
+    pub colorbar_below: bool,
+    pub title: String,
+    /// Axis and colorbar labels; `None` uses the data's names and units.
+    pub x_label: Option<String>,
+    pub y_label: Option<String>,
+    pub colorbar_label: Option<String>,
+    /// Tick spacing in data units; `None` picks it.
+    pub x_step: Option<f64>,
+    pub y_step: Option<f64>,
+    pub grid: bool,
+    pub legend: Legend,
     /// The extent shown, per page point (kept when zoomed, so the export
     /// shows what the screen shows).
     #[serde(skip)]
     pub view: Option<PanelView>,
+}
+
+impl Default for Panel {
+    fn default() -> Self {
+        Panel {
+            pane: 0,
+            place: Place::Cell {
+                row: 0,
+                col: 0,
+                rows: 1,
+                cols: 1,
+            },
+            colorbar: true,
+            colorbar_below: false,
+            title: String::new(),
+            x_label: None,
+            y_label: None,
+            colorbar_label: None,
+            x_step: None,
+            y_step: None,
+            grid: false,
+            legend: Legend::UpperRight,
+            view: None,
+        }
+    }
+}
+
+impl Panel {
+    pub fn at(pane: PaneId, place: Place) -> Panel {
+        Panel {
+            pane,
+            place,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -64,29 +141,169 @@ pub enum PanelView {
     Geo(crate::panes::GeoView),
 }
 
-/// Sizes in points.
+/// One colorbar for several panels: their colors follow the first one.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SharedBar {
+    /// Panels by index into `Figure::panels`.
+    pub panels: Vec<usize>,
+    pub below: bool,
+    pub label: Option<String>,
+}
+
+/// Free text on the page (cm from the top-left corner).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FigText {
+    pub x: f32,
+    pub y: f32,
+    pub text: String,
+    pub size_pt: f32,
+    pub bold: bool,
+    pub color: Color32,
+    pub angle_deg: f32,
+}
+
+impl Default for FigText {
+    fn default() -> Self {
+        FigText {
+            x: 1.0,
+            y: 1.0,
+            text: "Text".into(),
+            size_pt: 8.0,
+            bold: false,
+            color: INK,
+            angle_deg: 0.0,
+        }
+    }
+}
+
+/// An arrow on the page (cm), head at `to`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FigArrow {
+    pub from: [f32; 2],
+    pub to: [f32; 2],
+    pub width_pt: f32,
+    pub head: bool,
+    pub color: Color32,
+}
+
+impl Default for FigArrow {
+    fn default() -> Self {
+        FigArrow {
+            from: [1.0, 1.0],
+            to: [2.5, 2.0],
+            width_pt: 0.8,
+            head: true,
+            color: INK,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FontKind {
+    /// Liberation Sans (Arial's metrics).
+    #[default]
+    Sans,
+    /// Liberation Serif (Times New Roman's metrics).
+    Serif,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LetterFormat {
+    /// (a)
+    #[default]
+    Paren,
+    /// a)
+    Close,
+    /// a
+    Plain,
+    /// A
+    Upper,
+    /// (A)
+    UpperParen,
+}
+
+impl LetterFormat {
+    pub const ALL: [LetterFormat; 5] = [
+        LetterFormat::Paren,
+        LetterFormat::Close,
+        LetterFormat::Plain,
+        LetterFormat::Upper,
+        LetterFormat::UpperParen,
+    ];
+    pub fn apply(self, i: usize) -> String {
+        let lower = (b'a' + (i % 26) as u8) as char;
+        let upper = lower.to_ascii_uppercase();
+        match self {
+            LetterFormat::Paren => format!("({lower})"),
+            LetterFormat::Close => format!("{lower})"),
+            LetterFormat::Plain => lower.to_string(),
+            LetterFormat::Upper => upper.to_string(),
+            LetterFormat::UpperParen => format!("({upper})"),
+        }
+    }
+}
+
+/// Typography and lines of the whole figure; sizes in points.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FigStyle {
+    pub font: FontKind,
     pub tick_pt: f32,
     pub label_pt: f32,
+    pub title_pt: f32,
+    pub letter_pt: f32,
     pub line_pt: f32,
     pub tick_len_pt: f32,
+    pub ticks_inward: bool,
     pub colorbar_pt: f32,
+    /// Width of data lines (coastlines, series) relative to the default.
+    pub data_line: f32,
+    pub letters: bool,
+    pub letter_format: LetterFormat,
+    pub letter_bold: bool,
+    /// Letters inside the frame's corner instead of outside it.
+    pub letter_inside: bool,
 }
 
 impl Default for FigStyle {
     fn default() -> Self {
         FigStyle {
+            font: FontKind::Sans,
             tick_pt: 7.0,
             label_pt: 8.0,
+            title_pt: 8.0,
+            letter_pt: 9.0,
             line_pt: 0.6,
             tick_len_pt: 3.0,
+            ticks_inward: false,
             colorbar_pt: 7.0,
+            data_line: 1.0,
+            letters: true,
+            letter_format: LetterFormat::Paren,
+            letter_bold: true,
+            letter_inside: false,
         }
     }
 }
 
+impl FigStyle {
+    /// The figure's font at `size` (already scaled to the screen).
+    pub fn font(&self, size: f32, bold: bool) -> FontId {
+        let name = match (self.font, bold) {
+            (FontKind::Sans, false) => "fig-sans",
+            (FontKind::Sans, true) => "fig-sans-bold",
+            (FontKind::Serif, false) => "fig-serif",
+            (FontKind::Serif, true) => "fig-serif-bold",
+        };
+        FontId::new(size, FontFamily::Name(name.into()))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Figure {
     pub width_cm: f32,
     pub height_cm: f32,
@@ -97,6 +314,9 @@ pub struct Figure {
     pub hgap_cm: f32,
     pub vgap_cm: f32,
     pub panels: Vec<Panel>,
+    pub bars: Vec<SharedBar>,
+    pub texts: Vec<FigText>,
+    pub arrows: Vec<FigArrow>,
     pub style: FigStyle,
     /// Resolution of raster exports and of the data embedded in PDF/SVG.
     pub dpi: u32,
@@ -113,6 +333,9 @@ impl Default for Figure {
             hgap_cm: 0.4,
             vgap_cm: 0.4,
             panels: vec![],
+            bars: vec![],
+            texts: vec![],
+            arrows: vec![],
             style: FigStyle::default(),
             dpi: 600,
         }
@@ -216,6 +439,41 @@ impl Figure {
             }
         }
     }
+
+    /// Panels in reading order (grid cells by row then column, then
+    /// insets): the order of their letters.
+    pub fn reading_order(&self) -> Vec<usize> {
+        let mut cells: Vec<(usize, usize, usize)> = vec![];
+        let mut insets = vec![];
+        for (i, p) in self.panels.iter().enumerate() {
+            match p.place {
+                Place::Cell { row, col, .. } => cells.push((row, col, i)),
+                Place::Inset { .. } => insets.push(i),
+            }
+        }
+        cells.sort();
+        cells.into_iter().map(|c| c.2).chain(insets).collect()
+    }
+
+    /// The shared colorbar panel `i` belongs to.
+    pub fn bar_of(&self, i: usize) -> Option<usize> {
+        self.bars.iter().position(|b| b.panels.contains(&i))
+    }
+
+    /// Remove panel `i`, fixing the indices kept elsewhere.
+    pub fn remove_panel(&mut self, i: usize) -> Panel {
+        let p = self.panels.remove(i);
+        for b in &mut self.bars {
+            b.panels.retain(|&k| k != i);
+            for k in &mut b.panels {
+                if *k > i {
+                    *k -= 1;
+                }
+            }
+        }
+        self.bars.retain(|b| b.panels.len() > 1);
+        p
+    }
 }
 
 /// What kind of frame a pane gets in a figure.
@@ -241,10 +499,22 @@ pub fn has_colorbar(p: &Pane) -> bool {
     matches!(p, Pane::Map(_) | Pane::Mesh(_) | Pane::Scene(_))
 }
 
-/// Space around the data for axes and the colorbar (points): left, right,
-/// top, bottom.
-pub fn margins(style: &FigStyle, frame: Frame, colorbar: bool) -> [f32; 4] {
-    let ticks = style.tick_len_pt + 2.0;
+/// Room a panel keeps for a colorbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarSpace {
+    None,
+    Right,
+    Below,
+}
+
+/// Space around the data for axes, title and colorbar (points): left,
+/// right, top, bottom.
+pub fn margins(style: &FigStyle, frame: Frame, bar: BarSpace, title: bool) -> [f32; 4] {
+    let ticks = if style.ticks_inward {
+        2.0
+    } else {
+        style.tick_len_pt + 2.0
+    };
     let label = style.label_pt * 1.35;
     let (mut l, mut r, mut t, mut b) = match frame {
         Frame::Axes => (
@@ -253,16 +523,20 @@ pub fn margins(style: &FigStyle, frame: Frame, colorbar: bool) -> [f32; 4] {
             style.tick_pt * 0.7,
             ticks + style.tick_pt * 1.25 + label,
         ),
-        _ => (1.0, 1.0, 1.0, 1.0),
+        _ => (2.0, 2.0, 2.0, 2.0),
     };
-    if colorbar {
-        r += 4.0 + style.colorbar_pt + ticks + style.tick_pt * 2.9 + label;
+    let bar_ticks = style.tick_len_pt + 2.0;
+    match bar {
+        BarSpace::Right => r += 4.0 + style.colorbar_pt + bar_ticks + style.tick_pt * 2.9 + label,
+        BarSpace::Below => b += 6.0 + style.colorbar_pt + bar_ticks + style.tick_pt * 1.25 + label,
+        BarSpace::None => {}
     }
-    if frame == Frame::Bare {
-        // Room for a bare panel to breathe.
-        l = l.max(2.0);
-        t = t.max(2.0);
-        b = b.max(2.0);
+    if title {
+        t += style.title_pt * 1.5;
+    }
+    if style.letters && !style.letter_inside {
+        t = t.max(style.letter_pt * 1.3);
+        l = l.max(style.letter_pt * 1.6);
     }
     [l, r, t, b]
 }
@@ -281,12 +555,16 @@ impl PageMap {
     pub fn pos(&self, p: Pos2) -> Pos2 {
         self.origin + p.to_vec2() * self.z
     }
+    /// A point in cm on the page.
+    pub fn cm(&self, x: f32, y: f32) -> Pos2 {
+        self.pos(pos2(x, y) * PT_PER_CM)
+    }
 }
 
 pub const INK: Color32 = Color32::from_rgb(20, 20, 20);
 
 /// Draw text rotated by `angle` (radians) around `pos`, anchored like
-/// `Painter::text`.
+/// `Painter::text`. Returns its bounding box (unrotated).
 pub fn text_rotated(
     painter: &egui::Painter,
     pos: Pos2,
@@ -295,10 +573,9 @@ pub fn text_rotated(
     font: FontId,
     color: Color32,
     angle: f32,
-) {
+) -> Rect {
     let galley = painter.layout_no_wrap(text.to_string(), font, color);
     let size = galley.size();
-    // Anchor offset in the text's own frame, then rotated.
     let off = vec2(
         -size.x
             * match anchor.x() {
@@ -316,32 +593,65 @@ pub fn text_rotated(
     let rot = egui::emath::Rot2::from_angle(angle);
     let start = pos + rot * off;
     painter.add(egui::epaint::TextShape::new(start, galley, color).with_angle(angle));
+    Rect::from_min_size(pos + off, size)
 }
 
-/// Print-style axes around `frame`: outward ticks, labels and titles.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_axes(
-    painter: &egui::Painter,
-    frame: Rect,
-    style: &FigStyle,
-    z: f32,
-    xt: &[(f32, String)],
-    yt: &[(f32, String)],
-    x_label: &str,
-    y_label: &str,
-) {
+/// Ticks at multiples of `step` within [lo, hi].
+pub fn step_ticks(lo: f64, hi: f64, step: f64) -> Vec<f64> {
+    let (lo, hi) = (lo.min(hi), lo.max(hi));
+    if step.is_nan() || step <= 0.0 || (hi - lo) / step > 200.0 {
+        return vec![];
+    }
+    let mut v = (lo / step).ceil() * step;
+    let mut out = vec![];
+    while v <= hi + step * 1e-9 {
+        out.push(if v.abs() < step * 1e-9 { 0.0 } else { v });
+        v += step;
+    }
+    out
+}
+
+/// What to draw around a panel's frame.
+pub struct Axes<'a> {
+    pub xt: &'a [(f32, String)],
+    pub yt: &'a [(f32, String)],
+    pub x_label: &'a str,
+    pub y_label: &'a str,
+    pub grid: bool,
+}
+
+/// Print-style axes around `frame`: ticks, labels and titles.
+pub fn draw_axes(painter: &egui::Painter, frame: Rect, style: &FigStyle, z: f32, a: &Axes) {
     let stroke = Stroke::new(style.line_pt * z, INK);
     let tl = style.tick_len_pt * z;
-    let tick_font = FontId::proportional(style.tick_pt * z);
-    let label_font = FontId::proportional(style.label_pt * z);
+    // Ticks point out (from the frame to `out`) or in.
+    let (out, inn) = if style.ticks_inward {
+        (0.0, tl)
+    } else {
+        (tl, 0.0)
+    };
+    let tick_font = style.font(style.tick_pt * z, false);
+    let label_font = style.font(style.label_pt * z, false);
+    if a.grid {
+        let g = Stroke::new(style.line_pt * 0.5 * z, Color32::from_gray(200));
+        for (x, _) in a.xt {
+            painter.line_segment([pos2(*x, frame.top()), pos2(*x, frame.bottom())], g);
+        }
+        for (y, _) in a.yt {
+            painter.line_segment([pos2(frame.left(), *y), pos2(frame.right(), *y)], g);
+        }
+    }
     painter.rect_stroke(frame, 0.0, stroke, egui::StrokeKind::Middle);
-    for (x, label) in xt {
+    for (x, label) in a.xt {
         painter.line_segment(
-            [pos2(*x, frame.bottom()), pos2(*x, frame.bottom() + tl)],
+            [
+                pos2(*x, frame.bottom() - inn),
+                pos2(*x, frame.bottom() + out),
+            ],
             stroke,
         );
         painter.text(
-            pos2(*x, frame.bottom() + tl + 1.0 * z),
+            pos2(*x, frame.bottom() + out + 1.0 * z),
             Align2::CENTER_TOP,
             label,
             tick_font.clone(),
@@ -349,13 +659,13 @@ pub fn draw_axes(
         );
     }
     let mut widest: f32 = 0.0;
-    for (y, label) in yt {
+    for (y, label) in a.yt {
         painter.line_segment(
-            [pos2(frame.left() - tl, *y), pos2(frame.left(), *y)],
+            [pos2(frame.left() - out, *y), pos2(frame.left() + inn, *y)],
             stroke,
         );
         let r = painter.text(
-            pos2(frame.left() - tl - 1.5 * z, *y),
+            pos2(frame.left() - out - 1.5 * z, *y),
             Align2::RIGHT_CENTER,
             label,
             tick_font.clone(),
@@ -363,25 +673,25 @@ pub fn draw_axes(
         );
         widest = widest.max(r.width());
     }
-    if !x_label.is_empty() {
+    if !a.x_label.is_empty() {
         painter.text(
             pos2(
                 frame.center().x,
-                frame.bottom() + tl + 1.0 * z + style.tick_pt * 1.2 * z,
+                frame.bottom() + out + 1.0 * z + style.tick_pt * 1.2 * z,
             ),
             Align2::CENTER_TOP,
-            x_label,
+            a.x_label,
             label_font.clone(),
             INK,
         );
     }
-    if !y_label.is_empty() {
-        let x = frame.left() - tl - 1.5 * z - widest - 1.5 * z;
+    if !a.y_label.is_empty() {
+        let x = frame.left() - out - 1.5 * z - widest - 1.5 * z;
         text_rotated(
             painter,
             pos2(x, frame.center().y),
             Align2::CENTER_BOTTOM,
-            y_label,
+            a.y_label,
             label_font,
             INK,
             -std::f32::consts::FRAC_PI_2,
@@ -389,33 +699,59 @@ pub fn draw_axes(
     }
 }
 
-/// A vertical colorbar with ticks and a label, right of `frame`.
-#[allow(clippy::too_many_arguments)]
+/// What a colorbar shows.
+pub struct BarSpec<'a> {
+    pub cm: &'a firstlook_render::Colormap,
+    pub reversed: bool,
+    pub norm: &'a firstlook_render::Norm,
+    pub label: &'a str,
+    pub step: Option<f64>,
+}
+
+/// A colorbar beside `along` (right of it, or below it when `below`).
 pub fn draw_colorbar(
     painter: &egui::Painter,
-    frame: Rect,
+    along: Rect,
+    below: bool,
     style: &FigStyle,
     z: f32,
-    cm: &firstlook_render::Colormap,
-    reversed: bool,
-    norm: &firstlook_render::Norm,
-    label: &str,
+    spec: &BarSpec,
 ) {
-    let bar = Rect::from_min_size(
-        pos2(frame.right() + 4.0 * z, frame.top()),
-        vec2(style.colorbar_pt * z, frame.height()),
-    );
-    // A vertical gradient: one quad per step.
+    let w = style.colorbar_pt * z;
+    let bar = if below {
+        let top = along.bottom()
+            + if style.ticks_inward {
+                2.0
+            } else {
+                style.tick_len_pt + 2.0
+            } * z
+            + style.tick_pt * 1.25 * z
+            + style.label_pt * 1.35 * z
+            + 6.0 * z;
+        Rect::from_min_size(pos2(along.left(), top), vec2(along.width(), w))
+    } else {
+        Rect::from_min_size(
+            pos2(along.right() + 4.0 * z, along.top()),
+            vec2(w, along.height()),
+        )
+    };
+    // The gradient: one quad per step.
     let steps = 128;
     let mut mesh = egui::Mesh::default();
     for k in 0..=steps {
         let t = k as f32 / steps as f32;
-        let [r, g, b] = cm.sample(t, reversed);
+        let [r, g, b] = spec.cm.sample(t, spec.reversed);
         let c = Color32::from_rgb(r, g, b);
-        let y = bar.bottom() - t * bar.height();
         let i = mesh.vertices.len() as u32;
-        mesh.colored_vertex(pos2(bar.left(), y), c);
-        mesh.colored_vertex(pos2(bar.right(), y), c);
+        if below {
+            let x = bar.left() + t * bar.width();
+            mesh.colored_vertex(pos2(x, bar.top()), c);
+            mesh.colored_vertex(pos2(x, bar.bottom()), c);
+        } else {
+            let y = bar.bottom() - t * bar.height();
+            mesh.colored_vertex(pos2(bar.left(), y), c);
+            mesh.colored_vertex(pos2(bar.right(), y), c);
+        }
         if k > 0 {
             mesh.add_triangle(i - 2, i - 1, i);
             mesh.add_triangle(i - 1, i + 1, i);
@@ -425,50 +761,110 @@ pub fn draw_colorbar(
     let stroke = Stroke::new(style.line_pt * z, INK);
     painter.rect_stroke(bar, 0.0, stroke, egui::StrokeKind::Middle);
     let tl = style.tick_len_pt * z;
-    let lo = norm.value_at(0.0);
-    let hi = norm.value_at(1.0);
-    let ticks = crate::ui::axes::nice_ticks(
-        lo.min(hi),
-        lo.max(hi),
-        (bar.height() / (style.tick_pt * z * 3.0)) as usize,
-    );
+    let lo = spec.norm.value_at(0.0);
+    let hi = spec.norm.value_at(1.0);
+    let len = if below { bar.width() } else { bar.height() };
+    let ticks = match spec.step {
+        Some(s) => step_ticks(lo, hi, s),
+        None => crate::ui::axes::nice_ticks(
+            lo.min(hi),
+            lo.max(hi),
+            (len / (style.tick_pt * z * if below { 5.0 } else { 3.0 })) as usize,
+        ),
+    };
     let labels = crate::ui::axes::format_ticks(&ticks);
+    let font = style.font(style.tick_pt * z, false);
     let mut widest: f32 = 0.0;
     for (v, l) in ticks.iter().zip(labels) {
-        let t = norm.apply(*v) as f32;
+        let t = spec.norm.apply(*v) as f32;
         if !(-1e-4..=1.0001).contains(&t) {
             continue;
         }
-        let y = bar.bottom() - t * bar.height();
-        painter.line_segment([pos2(bar.right(), y), pos2(bar.right() + tl, y)], stroke);
-        let r = painter.text(
-            pos2(bar.right() + tl + 1.5 * z, y),
-            Align2::LEFT_CENTER,
-            l,
-            FontId::proportional(style.tick_pt * z),
+        if below {
+            let x = bar.left() + t * bar.width();
+            painter.line_segment([pos2(x, bar.bottom()), pos2(x, bar.bottom() + tl)], stroke);
+            painter.text(
+                pos2(x, bar.bottom() + tl + 1.0 * z),
+                Align2::CENTER_TOP,
+                l,
+                font.clone(),
+                INK,
+            );
+        } else {
+            let y = bar.bottom() - t * bar.height();
+            painter.line_segment([pos2(bar.right(), y), pos2(bar.right() + tl, y)], stroke);
+            let r = painter.text(
+                pos2(bar.right() + tl + 1.5 * z, y),
+                Align2::LEFT_CENTER,
+                l,
+                font.clone(),
+                INK,
+            );
+            widest = widest.max(r.width());
+        }
+    }
+    if spec.label.is_empty() {
+        return;
+    }
+    // A long label shrinks to the bar's length (down to 60 %).
+    let mut size = style.label_pt * z;
+    let w = painter
+        .layout_no_wrap(spec.label.to_string(), style.font(size, false), INK)
+        .size()
+        .x;
+    if w > len {
+        size *= (len / w).max(0.6);
+    }
+    if below {
+        painter.text(
+            pos2(
+                bar.center().x,
+                bar.bottom() + tl + 1.0 * z + style.tick_pt * 1.2 * z,
+            ),
+            Align2::CENTER_TOP,
+            spec.label,
+            style.font(size, false),
             INK,
         );
-        widest = widest.max(r.width());
-    }
-    if !label.is_empty() {
-        // A long label shrinks to the bar's height (down to 60 %).
-        let mut size = style.label_pt * z;
-        let w = painter
-            .layout_no_wrap(label.to_string(), FontId::proportional(size), INK)
-            .size()
-            .x;
-        if w > bar.height() {
-            size *= (bar.height() / w).max(0.6);
-        }
+    } else {
         text_rotated(
             painter,
             pos2(bar.right() + tl + 3.0 * z + widest, bar.center().y),
             Align2::CENTER_TOP,
-            label,
-            FontId::proportional(size),
+            spec.label,
+            style.font(size, false),
             INK,
             -std::f32::consts::FRAC_PI_2,
         );
+    }
+}
+
+/// An arrow from `a` to `b` (screen), with a filled head.
+pub fn draw_arrow(
+    painter: &egui::Painter,
+    a: Pos2,
+    b: Pos2,
+    width: f32,
+    head: bool,
+    color: Color32,
+) {
+    let d = b - a;
+    let len = d.length();
+    if len < 0.5 {
+        return;
+    }
+    let dir = d / len;
+    let head_len = (width * 5.0).max(3.0).min(len * 0.6);
+    let end = if head { b - dir * head_len * 0.8 } else { b };
+    painter.line_segment([a, end], Stroke::new(width, color));
+    if head {
+        let n = vec2(-dir.y, dir.x) * head_len * 0.45;
+        let base = b - dir * head_len;
+        painter.add(egui::Shape::convex_polygon(
+            vec![b, base + n, base - n],
+            color,
+            Stroke::NONE,
+        ));
     }
 }
 
@@ -509,32 +905,100 @@ mod tests {
     #[test]
     fn free_cells_fill_then_add_rows() {
         let mut f = Figure::default();
-        f.panels.push(Panel {
-            pane: 1,
-            place: Place::Cell {
+        f.panels.push(Panel::at(
+            1,
+            Place::Cell {
                 row: 0,
                 col: 0,
                 rows: 1,
                 cols: 1,
             },
-            colorbar: true,
-            view: None,
-        });
+        ));
         assert_eq!(f.free_cell(), (0, 1));
-        f.panels.push(Panel {
-            pane: 2,
-            place: Place::Cell {
+        f.panels.push(Panel::at(
+            2,
+            Place::Cell {
                 row: 0,
                 col: 1,
                 rows: 1,
                 cols: 1,
             },
-            colorbar: true,
-            view: None,
-        });
+        ));
         let h = f.height_cm;
         assert_eq!(f.free_cell(), (1, 0));
         assert_eq!(f.rows.len(), 2);
         assert!((f.height_cm - 2.0 * h).abs() < 1e-4);
+    }
+
+    #[test]
+    fn letters_follow_reading_order() {
+        let mut f = Figure::default();
+        f.panels.push(Panel::at(
+            1,
+            Place::Inset {
+                x: 1.0,
+                y: 1.0,
+                w: 2.0,
+                h: 2.0,
+            },
+        ));
+        f.panels.push(Panel::at(
+            2,
+            Place::Cell {
+                row: 0,
+                col: 1,
+                rows: 1,
+                cols: 1,
+            },
+        ));
+        f.panels.push(Panel::at(
+            3,
+            Place::Cell {
+                row: 0,
+                col: 0,
+                rows: 1,
+                cols: 1,
+            },
+        ));
+        assert_eq!(f.reading_order(), vec![2, 1, 0]);
+        assert_eq!(LetterFormat::Paren.apply(0), "(a)");
+        assert_eq!(LetterFormat::UpperParen.apply(2), "(C)");
+        assert_eq!(LetterFormat::Close.apply(1), "b)");
+    }
+
+    #[test]
+    fn removing_a_panel_keeps_shared_bars_consistent() {
+        let mut f = Figure::default();
+        for i in 0..3usize {
+            f.panels.push(Panel::at(
+                i as u64,
+                Place::Cell {
+                    row: 0,
+                    col: i,
+                    rows: 1,
+                    cols: 1,
+                },
+            ));
+        }
+        f.bars.push(SharedBar {
+            panels: vec![0, 2],
+            ..Default::default()
+        });
+        f.bars.push(SharedBar {
+            panels: vec![1, 2],
+            ..Default::default()
+        });
+        f.remove_panel(0);
+        // The first bar is left with one panel and goes; the second shifts.
+        assert_eq!(f.bars.len(), 1);
+        assert_eq!(f.bars[0].panels, vec![0, 1]);
+    }
+
+    #[test]
+    fn step_ticks_are_multiples() {
+        assert_eq!(step_ticks(-1.0, 31.0, 10.0), vec![0.0, 10.0, 20.0, 30.0]);
+        assert_eq!(step_ticks(5.0, 0.0, 2.5), vec![0.0, 2.5, 5.0]);
+        assert!(step_ticks(0.0, 1.0, 0.0).is_empty());
+        assert!(step_ticks(0.0, 1e6, 1.0).is_empty());
     }
 }

@@ -53,7 +53,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
                 if figure_mode {
                     egui::ScrollArea::vertical()
                         .id_salt("fig_panel_controls")
-                        .max_height(ui.available_height() * 0.4)
+                        .max_height(ui.available_height() * 0.62)
                         .show(ui, |ui| crate::figure::ui::panel_controls(app, ui));
                 }
                 controls::show(app, ui)

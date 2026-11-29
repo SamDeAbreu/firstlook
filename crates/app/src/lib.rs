@@ -1249,6 +1249,7 @@ impl FirstLookApp {
             coords,
             state: None,
             xs: Arc::from(Vec::<f64>::new()),
+            style: Default::default(),
         });
         Some(id)
     }

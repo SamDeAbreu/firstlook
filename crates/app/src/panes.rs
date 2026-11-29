@@ -587,6 +587,42 @@ pub struct Series {
     pub state: Option<SeriesState>,
     /// X position of each value on the pane's axis (see `line_view::series_xs`).
     pub xs: Arc<[f64]>,
+    pub style: SeriesStyle,
+}
+
+/// How a series is drawn: width (× the default), dashes, markers.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SeriesStyle {
+    pub width: f32,
+    pub dash: Dash,
+    pub marker: MarkerKind,
+}
+
+impl Default for SeriesStyle {
+    fn default() -> Self {
+        SeriesStyle {
+            width: 1.0,
+            dash: Dash::Solid,
+            marker: MarkerKind::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Dash {
+    Solid,
+    Dashed,
+    Dotted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum MarkerKind {
+    /// Dots when there are few points.
+    Auto,
+    None,
+    Circle,
+    Square,
+    Triangle,
 }
 
 impl Series {
@@ -637,6 +673,8 @@ pub struct LinePane {
     pub series: Vec<Series>,
     /// Visible x range (None = fit all).
     pub x_range: Option<(f64, f64)>,
+    /// Fixed y range (None = fit the data).
+    pub y_range: Option<(f64, f64)>,
     pub next_color: usize,
     /// Set when drawn as a figure panel: what the axes around it show.
     pub drawn: Option<LineAxes>,
@@ -657,6 +695,7 @@ impl LinePane {
         LinePane {
             series: vec![],
             x_range: None,
+            y_range: None,
             next_color: 0,
             drawn: None,
         }

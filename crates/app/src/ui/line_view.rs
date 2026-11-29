@@ -149,7 +149,7 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
         (y0, y1) = (0.0, 1.0);
     }
     let pad = ((y1 - y0) * 0.06).max(1e-9 * y1.abs().max(1.0));
-    let (y0, y1) = (y0 - pad, y1 + pad);
+    let (y0, y1) = p.y_range.unwrap_or((y0 - pad, y1 + pad));
     let sy = |y: f64| plot.bottom() - ((y - y0) / (y1 - y0)) as f32 * plot.height();
 
     if ctx.print {
@@ -239,6 +239,7 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
             a,
             b,
             ctx.line_scale,
+            s.style,
         );
     }
 
@@ -335,7 +336,10 @@ fn draw_series(
     a: f64,
     b: f64,
     scale: f32,
+    style: crate::panes::SeriesStyle,
 ) {
+    use crate::panes::{Dash, MarkerKind};
+    let scale = scale * style.width.max(0.1);
     let n = v.len().min(xs.len());
     let in_view: Vec<usize> = (0..n)
         .filter(|&i| xs[i] >= a - (b - a) * 0.01 && xs[i] <= b + (b - a) * 0.01)
@@ -374,7 +378,18 @@ fn draw_series(
         if run.len() == 1 {
             painter.circle_filled(run[0], 2.0 * scale, color);
         } else if run.len() > 1 {
-            painter.add(Shape::line(std::mem::take(run), stroke));
+            let pts = std::mem::take(run);
+            match style.dash {
+                Dash::Solid => {
+                    painter.add(Shape::line(pts, stroke));
+                }
+                Dash::Dashed => {
+                    painter.extend(Shape::dashed_line(&pts, stroke, 6.0 * scale, 4.0 * scale));
+                }
+                Dash::Dotted => {
+                    painter.extend(Shape::dotted_line(&pts, color, 3.2 * scale, 0.9 * scale));
+                }
+            }
         }
         run.clear();
     };
@@ -386,10 +401,40 @@ fn draw_series(
         }
     }
     flush(&mut run);
-    if in_view.len() <= 64 {
+    let marker = match style.marker {
+        MarkerKind::Auto if in_view.len() <= 64 => MarkerKind::Circle,
+        MarkerKind::Auto => MarkerKind::None,
+        m => m,
+    };
+    if marker != MarkerKind::None {
+        let r = 2.5 * scale;
         for &i in &in_view {
-            if v[i].is_finite() {
-                painter.circle_filled(pos2(sx(xs[i]), sy(v[i] as f64)), 2.5 * scale, color);
+            if !v[i].is_finite() {
+                continue;
+            }
+            let c = pos2(sx(xs[i]), sy(v[i] as f64));
+            match marker {
+                MarkerKind::Square => {
+                    painter.rect_filled(
+                        Rect::from_center_size(c, egui::vec2(1.7 * r, 1.7 * r)),
+                        0.0,
+                        color,
+                    );
+                }
+                MarkerKind::Triangle => {
+                    painter.add(Shape::convex_polygon(
+                        vec![
+                            c + egui::vec2(0.0, -1.15 * r),
+                            c + egui::vec2(r, 0.7 * r),
+                            c + egui::vec2(-r, 0.7 * r),
+                        ],
+                        color,
+                        Stroke::NONE,
+                    ));
+                }
+                _ => {
+                    painter.circle_filled(c, r, color);
+                }
             }
         }
     }
