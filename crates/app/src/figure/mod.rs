@@ -13,6 +13,7 @@
 //! context at the target resolution (see `render`).
 
 pub mod file;
+pub mod math;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod render;
 pub mod ui;
@@ -565,7 +566,8 @@ pub enum BarSpace {
 
 /// Space around the data for axes, title and colorbar (points): left,
 /// right, top, bottom.
-pub fn margins(style: &FigStyle, frame: Frame, bar: BarSpace, title: bool) -> [f32; 4] {
+/// `title` is the title's height in points (0 for none).
+pub fn margins(style: &FigStyle, frame: Frame, bar: BarSpace, title: f32) -> [f32; 4] {
     let ticks = if style.ticks_inward {
         2.0
     } else {
@@ -587,8 +589,8 @@ pub fn margins(style: &FigStyle, frame: Frame, bar: BarSpace, title: bool) -> [f
         BarSpace::Below => b += 6.0 + style.colorbar_pt + bar_ticks + style.tick_pt * 1.25 + label,
         BarSpace::None => {}
     }
-    if title {
-        t += style.title_pt * 1.5;
+    if title > 0.0 {
+        t += title.max(style.title_pt) + style.title_pt * 0.4;
     }
     if style.letters && !style.letter_inside {
         t = t.max(style.letter_pt * 1.3);
@@ -730,25 +732,31 @@ pub fn draw_axes(painter: &egui::Painter, frame: Rect, style: &FigStyle, z: f32,
         widest = widest.max(r.width());
     }
     if !a.x_label.is_empty() {
-        painter.text(
+        math::draw(
+            painter,
             pos2(
                 frame.center().x,
                 frame.bottom() + out + 1.0 * z + style.tick_pt * 1.2 * z,
             ),
             Align2::CENTER_TOP,
             a.x_label,
-            label_font.clone(),
+            style.font,
+            label_font.size,
+            false,
             INK,
+            0.0,
         );
     }
     if !a.y_label.is_empty() {
         let x = frame.left() - out - 1.5 * z - widest - 1.5 * z;
-        text_rotated(
+        math::draw(
             painter,
             pos2(x, frame.center().y),
             Align2::CENTER_BOTTOM,
             a.y_label,
-            label_font,
+            style.font,
+            label_font.size,
+            false,
             INK,
             -std::f32::consts::FRAC_PI_2,
         );
@@ -864,31 +872,34 @@ pub fn draw_colorbar(
     }
     // A long label shrinks to the bar's length (down to 60 %).
     let mut size = style.label_pt * z;
-    let w = painter
-        .layout_no_wrap(spec.label.to_string(), style.font(size, false), INK)
-        .size()
-        .x;
+    let w = math::measure(painter, spec.label, style.font, size, false).x;
     if w > len {
         size *= (len / w).max(0.6);
     }
     if below {
-        painter.text(
+        math::draw(
+            painter,
             pos2(
                 bar.center().x,
                 bar.bottom() + tl + 1.0 * z + style.tick_pt * 1.2 * z,
             ),
             Align2::CENTER_TOP,
             spec.label,
-            style.font(size, false),
+            style.font,
+            size,
+            false,
             INK,
+            0.0,
         );
     } else {
-        text_rotated(
+        math::draw(
             painter,
             pos2(bar.right() + tl + 3.0 * z + widest, bar.center().y),
             Align2::CENTER_TOP,
             spec.label,
-            style.font(size, false),
+            style.font,
+            size,
+            false,
             INK,
             -std::f32::consts::FRAC_PI_2,
         );

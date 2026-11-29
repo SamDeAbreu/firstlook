@@ -75,7 +75,7 @@ pub fn show(app: &mut FirstLookApp, ctx: &egui::Context) {
                     ui.label("zlib: © Jean-loup Gailly and Mark Adler, zlib license.");
                     ui.label("egui_tiles (pane layout): © Rerun Technologies AB, MIT OR Apache-2.0.");
                     ui.label("Export: image (MIT OR Apache-2.0); svg2pdf, usvg and fontdb (MIT OR Apache-2.0); mp4 (MIT).");
-                    ui.label("Figure fonts: Liberation Sans and Serif 2.1.5, © 2012 Red Hat, Inc. (SIL Open Font License 1.1).");
+                    ui.label("Figure fonts: Liberation Sans and Serif 2.1.5, © 2012 Red Hat, Inc. (SIL Open Font License 1.1); DejaVu Sans for math symbols, © 2003 Bitstream, Inc. (Bitstream Vera license).");
                     ui.label("Browser front end and serve mode: tungstenite, httparse, getrandom, flate2, wasm-bindgen, js-sys, web-sys (MIT OR Apache-2.0).");
                     ui.label("OpenH264 (MP4 export): © Cisco Systems, BSD-2-Clause, built from source (Cisco's H.264 patent license covers only its own binaries).");
                     ui.label("Coastlines: made with Natural Earth (naturalearthdata.com), public domain.");

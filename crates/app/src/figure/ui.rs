@@ -5,7 +5,7 @@
 use super::{
     Axes, BarSpace, BarSpec, FigArrow, FigText, Figure, FontKind, Frame, INK, Legend, LetterFormat,
     PT_PER_CM, PageMap, Panel, PanelView, Place, SharedBar, draw_arrow, draw_axes, draw_colorbar,
-    frame_of, has_colorbar, margins, step_ticks, text_rotated,
+    frame_of, has_colorbar, margins, step_ticks,
 };
 use crate::panes::{Dash, MarkerKind, Pane, PaneId};
 use crate::state::ColorSettings;
@@ -171,9 +171,29 @@ fn bar_spaces(app: &FirstLookApp, fig: &Figure) -> Vec<BarSpace> {
 }
 
 /// The data rectangle of a panel (screen).
-fn data_rect(fig: &Figure, panel: &Panel, pane: &Pane, bar: BarSpace, map: PageMap) -> Rect {
+fn data_rect(
+    painter: &egui::Painter,
+    fig: &Figure,
+    panel: &Panel,
+    pane: &Pane,
+    bar: BarSpace,
+    map: PageMap,
+) -> Rect {
     let prect = map.rect(fig.panel_rect(panel));
-    let [l, r, t, b] = margins(&fig.style, frame_of(pane), bar, !panel.title.is_empty());
+    // The title's height, measured (math can make it taller).
+    let title = if panel.title.is_empty() {
+        0.0
+    } else {
+        super::math::measure(
+            painter,
+            &panel.title,
+            fig.style.font,
+            fig.style.title_pt,
+            false,
+        )
+        .y
+    };
+    let [l, r, t, b] = margins(&fig.style, frame_of(pane), bar, title);
     Rect::from_min_max(
         prect.min + vec2(l, t) * map.z,
         prect.max - vec2(r, b) * map.z,
@@ -247,7 +267,7 @@ pub fn draw_page(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, editing: boo
             }
             continue;
         }
-        let data = data_rect(&fig, panel, &entry.pane, spaces[i], map);
+        let data = data_rect(&painter, &fig, panel, &entry.pane, spaces[i], map);
         if !data.is_positive() || data.width() < 4.0 || data.height() < 4.0 {
             continue;
         }
@@ -294,12 +314,16 @@ pub fn draw_page(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, editing: boo
         let framed = axes_for(&deco, &entry.pane, panel, data, style, z);
         frames[i] = Some(framed);
         if !panel.title.is_empty() {
-            deco.text(
+            super::math::draw(
+                &deco,
                 pos2(framed.center().x, framed.top() - style.title_pt * 0.35 * z),
                 Align2::CENTER_BOTTOM,
                 &panel.title,
-                style.font(style.title_pt * z, false),
+                style.font,
+                style.title_pt * z,
+                false,
                 INK,
+                0.0,
             );
         }
         if let Pane::Line(l) = &entry.pane {
@@ -395,12 +419,14 @@ pub fn draw_page(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, editing: boo
         out.arrows.push((p, q));
     }
     for t in &fig.texts {
-        let r = text_rotated(
+        let r = super::math::draw(
             &painter,
             map.cm(t.x, t.y),
             Align2::LEFT_TOP,
             &t.text,
-            style.font(t.size_pt * z, t.bold),
+            style.font,
+            t.size_pt * z,
+            t.bold,
             t.color,
             -t.angle_deg.to_radians(),
         );
@@ -612,12 +638,7 @@ fn legend(
     let pad = 3.0 * z;
     let width = shown
         .iter()
-        .map(|s| {
-            painter
-                .layout_no_wrap(s.label.clone(), font.clone(), INK)
-                .size()
-                .x
-        })
+        .map(|s| super::math::measure(painter, &s.label, style.font, font.size, false).x)
         .fold(0.0, f32::max)
         + sample
         + 3.0 * pad;
@@ -666,12 +687,16 @@ fn legend(
         ) {
             painter.circle_filled(pos2(x0 + sample / 2.0, y), 1.4 * z * s.style.width, s.color);
         }
-        painter.text(
+        super::math::draw(
+            painter,
             pos2(x0 + sample + pad, y),
             Align2::LEFT_CENTER,
             &s.label,
-            font.clone(),
+            style.font,
+            font.size,
+            false,
             INK,
+            0.0,
         );
     }
 }
@@ -1106,15 +1131,20 @@ fn toolbar(app: &mut FirstLookApp, ui: &mut Ui) {
     ui.add_space(2.0);
 }
 
+/// Shown over every field that takes figure text.
+pub const MATH_HINT: &str = "Math goes between dollar signs, as in matplotlib: e.g. SST anomaly [$^\\circ$C], $\\partial T/\\partial x$ [K m$^{-1}$], $\\frac{a}{b}$, $\\sqrt{x}$, $\\bar{u}$, Greek ($\\alpha$, $\\Delta$), $\\mathrm{hPa}$. Type \\$ for a dollar sign.";
+
 /// An optional label: a text field that is "automatic" when empty.
 fn label_field(ui: &mut Ui, name: &str, value: &mut Option<String>, auto: &str) {
     ui.label(name);
     let mut text = value.clone().unwrap_or_default();
-    let r = ui.add(
-        egui::TextEdit::singleline(&mut text)
-            .hint_text(auto)
-            .desired_width(170.0),
-    );
+    let r = ui
+        .add(
+            egui::TextEdit::singleline(&mut text)
+                .hint_text(auto)
+                .desired_width(170.0),
+        )
+        .on_hover_text(MATH_HINT);
     if r.changed() {
         *value = if text.is_empty() { None } else { Some(text) };
     }
@@ -1201,7 +1231,8 @@ fn item_controls(app: &mut FirstLookApp, ui: &mut Ui, item: Item) {
                 egui::TextEdit::multiline(&mut t.text)
                     .desired_rows(2)
                     .desired_width(f32::INFINITY),
-            );
+            )
+            .on_hover_text(MATH_HINT);
             egui::Grid::new("fig_text").num_columns(2).show(ui, |ui| {
                 ui.label("Size");
                 ui.add(
@@ -1562,7 +1593,8 @@ fn panel_section(app: &mut FirstLookApp, ui: &mut Ui, sel: usize) {
             egui::TextEdit::singleline(&mut p.title)
                 .hint_text("none")
                 .desired_width(170.0),
-        );
+        )
+        .on_hover_text(MATH_HINT);
         ui.end_row();
         if info.frame == Frame::Axes {
             label_field(ui, "x label", &mut p.x_label, &info.auto_x);
@@ -1696,7 +1728,8 @@ fn series_controls(ui: &mut Ui, l: &mut crate::panes::LinePane) {
         .show(ui, |ui| {
             for s in &mut l.series {
                 ui.color_edit_button_srgba(&mut s.color);
-                ui.add(egui::TextEdit::singleline(&mut s.label).desired_width(170.0));
+                ui.add(egui::TextEdit::singleline(&mut s.label).desired_width(170.0))
+                    .on_hover_text(MATH_HINT);
                 ui.end_row();
                 ui.label("");
                 ui.horizontal(|ui| {

@@ -268,8 +268,21 @@ impl Writer<'_> {
                     egui::FontFamily::Monospace => ("monospace", ""),
                     egui::FontFamily::Name(n) => crate::theme::FIGURE_FONTS
                         .iter()
-                        .find(|f| f.0 == n.as_ref())
-                        .map(|f| (f.1, if f.2 { " font-weight=\"bold\"" } else { "" }))
+                        .find(|f| f.name == n.as_ref())
+                        .map(|f| {
+                            (
+                                if f.family == "Liberation Sans" {
+                                    "'Liberation Sans', 'DejaVu Sans'"
+                                } else {
+                                    "'Liberation Serif', 'DejaVu Sans'"
+                                },
+                                match (f.bold, f.italic) {
+                                    (true, _) => " font-weight=\"bold\"",
+                                    (false, true) => " font-style=\"italic\"",
+                                    _ => "",
+                                },
+                            )
+                        })
                         .unwrap_or(("sans-serif", "")),
                     _ => ("sans-serif", ""),
                 };
@@ -424,6 +437,14 @@ pub fn svg_to_pdf(svg: &str) -> Result<Vec<u8>, String> {
     use usvg::fontdb::Source;
     let mut options = usvg::Options::default();
     let db = options.fontdb_mut();
+    // Figure fonts first: usvg takes a missing glyph from the first font
+    // that has it, and math symbols should come from DejaVu Sans.
+    for f in [&crate::theme::SYMBOL_FONT]
+        .into_iter()
+        .chain(crate::theme::FIGURE_FONTS.iter())
+    {
+        db.load_font_source(Source::Binary(std::sync::Arc::new(f.data.to_vec())));
+    }
     let defs = egui::FontDefinitions::default();
     // Load egui's fonts and note each one's family name.
     let mut family: HashMap<String, String> = HashMap::new();
@@ -450,9 +471,6 @@ pub fn svg_to_pdf(svg: &str) -> Result<Vec<u8>, String> {
     }
     if let Some(f) = first(egui::FontFamily::Monospace) {
         db.set_monospace_family(f);
-    }
-    for (_, _, _, data) in crate::theme::FIGURE_FONTS {
-        db.load_font_source(Source::Binary(std::sync::Arc::new(data.to_vec())));
     }
     let tree = usvg::Tree::from_str(svg, &options).map_err(|e| format!("SVG: {e}"))?;
     svg2pdf::to_pdf(

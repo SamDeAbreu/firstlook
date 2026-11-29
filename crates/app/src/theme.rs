@@ -19,38 +19,82 @@ const DARK_STRONG_TEXT: Color32 = Color32::from_rgb(0xE6, 0xE8, 0xEB);
 pub const ACCENT: Color32 = Color32::from_rgb(0x0B, 0x63, 0x8C);
 pub const ACCENT_LIGHT: Color32 = Color32::from_rgb(0x2D, 0x8C, 0xC4);
 
+/// A font for figures: egui family name, real family, weight and slant.
+pub struct FigFont {
+    pub name: &'static str,
+    pub family: &'static str,
+    pub bold: bool,
+    pub italic: bool,
+    pub data: &'static [u8],
+}
+
+macro_rules! fig_font {
+    ($name:expr, $family:expr, $bold:expr, $italic:expr, $file:expr) => {
+        FigFont {
+            name: $name,
+            family: $family,
+            bold: $bold,
+            italic: $italic,
+            data: include_bytes!(concat!("../assets/fonts/", $file)),
+        }
+    };
+}
+
 /// Fonts for figures: Liberation Sans and Serif (metric-compatible with
 /// Arial and Times New Roman), SIL Open Font License 1.1; see
-/// `assets/fonts/LICENSE-Liberation.txt`. (egui name, family, bold, data)
-pub const FIGURE_FONTS: [(&str, &str, bool, &[u8]); 4] = [
-    (
+/// `assets/fonts/LICENSE-Liberation.txt`.
+pub const FIGURE_FONTS: [FigFont; 6] = [
+    fig_font!(
         "fig-sans",
         "Liberation Sans",
         false,
-        include_bytes!("../assets/fonts/LiberationSans-Regular.ttf"),
+        false,
+        "LiberationSans-Regular.ttf"
     ),
-    (
+    fig_font!(
         "fig-sans-bold",
         "Liberation Sans",
         true,
-        include_bytes!("../assets/fonts/LiberationSans-Bold.ttf"),
+        false,
+        "LiberationSans-Bold.ttf"
     ),
-    (
+    fig_font!(
+        "fig-sans-italic",
+        "Liberation Sans",
+        false,
+        true,
+        "LiberationSans-Italic.ttf"
+    ),
+    fig_font!(
         "fig-serif",
         "Liberation Serif",
         false,
-        include_bytes!("../assets/fonts/LiberationSerif-Regular.ttf"),
+        false,
+        "LiberationSerif-Regular.ttf"
     ),
-    (
+    fig_font!(
         "fig-serif-bold",
         "Liberation Serif",
         true,
-        include_bytes!("../assets/fonts/LiberationSerif-Bold.ttf"),
+        false,
+        "LiberationSerif-Bold.ttf"
+    ),
+    fig_font!(
+        "fig-serif-italic",
+        "Liberation Serif",
+        false,
+        true,
+        "LiberationSerif-Italic.ttf"
     ),
 ];
 
+/// Math symbols Liberation lacks (∇, ∘, ⟨⟩, …): DejaVu Sans, Bitstream
+/// Vera license; see `assets/fonts/LICENSE-DejaVu.txt`.
+pub const SYMBOL_FONT: FigFont =
+    fig_font!("fig-symbols", "DejaVu Sans", false, false, "DejaVuSans.ttf");
+
 /// egui's fonts plus the figure fonts, each a family of its own (with the
-/// default fonts behind it for missing glyphs).
+/// symbol font and the default fonts behind it for missing glyphs).
 pub fn fonts() -> egui::FontDefinitions {
     let mut defs = egui::FontDefinitions::default();
     let fallback = defs
@@ -58,15 +102,19 @@ pub fn fonts() -> egui::FontDefinitions {
         .get(&egui::FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    for (name, _, _, data) in FIGURE_FONTS {
+    defs.font_data.insert(
+        SYMBOL_FONT.name.to_string(),
+        std::sync::Arc::new(egui::FontData::from_static(SYMBOL_FONT.data)),
+    );
+    for f in &FIGURE_FONTS {
         defs.font_data.insert(
-            name.to_string(),
-            std::sync::Arc::new(egui::FontData::from_static(data)),
+            f.name.to_string(),
+            std::sync::Arc::new(egui::FontData::from_static(f.data)),
         );
-        let mut family = vec![name.to_string()];
+        let mut family = vec![f.name.to_string(), SYMBOL_FONT.name.to_string()];
         family.extend(fallback.iter().cloned());
         defs.families
-            .insert(egui::FontFamily::Name(name.into()), family);
+            .insert(egui::FontFamily::Name(f.name.into()), family);
     }
     defs
 }
