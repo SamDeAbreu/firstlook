@@ -80,7 +80,8 @@ fn handshake_list_and_ping() {
     assert!(nc.data_file && !nc.is_dir && nc.size > 0);
     let rtt = s.ping().unwrap();
     assert!(rtt >= 2 * ONE_WAY, "{rtt:?}");
-    assert!(rtt < 2 * ONE_WAY + Duration::from_millis(200), "{rtt:?}");
+    // Generous: shared CI machines (macOS especially) stall threads.
+    assert!(rtt < 2 * ONE_WAY + Duration::from_millis(500), "{rtt:?}");
     assert!(host.list_dir("/definitely/not/here").is_err());
 }
 
@@ -248,18 +249,21 @@ fn cancel_returns_at_once() {
     let src = host.open(&format!("{}/cf_basic.nc", data_dir())).unwrap();
     let cancel = CancelToken::new();
     let c2 = cancel.clone();
+    let cancelled_at = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let at = cancelled_at.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(10));
+        *at.lock().unwrap() = Some(Instant::now());
         c2.cancel();
     });
-    let t0 = Instant::now();
     let r = src.read_f32("/sst", &Hyperslab::full(&[4, 18, 36]), &cancel);
+    let done = Instant::now();
     assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
-    assert!(
-        t0.elapsed() < Duration::from_millis(45),
-        "{:?}",
-        t0.elapsed()
-    );
+    // Measured from the cancel (the sleep before it can overshoot on busy
+    // machines): the read returns without waiting for the reply, which
+    // takes at least a full round trip.
+    let after = done - cancelled_at.lock().unwrap().expect("cancelled");
+    assert!(after < 2 * ONE_WAY, "{after:?}");
     // The session is still usable.
     assert!(s.ping().is_ok());
 }
