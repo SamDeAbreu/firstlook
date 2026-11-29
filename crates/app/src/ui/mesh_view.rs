@@ -169,7 +169,11 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MeshPane, ui: &mut Ui) {
         } else {
             1.0
         };
-        draw_lines(&graticule(step), graticule_stroke(dark));
+        {
+            let mut g = graticule_stroke(dark);
+            g.width *= ctx.line_scale;
+            draw_lines(&graticule(step), g);
+        }
     }
     if m.coastlines {
         draw_lines(
@@ -178,7 +182,11 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MeshPane, ui: &mut Ui) {
             } else {
                 Detail::Medium
             }),
-            coast_stroke(dark),
+            {
+                let mut s = coast_stroke(dark);
+                s.width *= ctx.line_scale;
+                s
+            },
         );
     }
     let ann_map = |pts: &[[f64; 2]]| -> Vec<Vec<Pos2>> {
@@ -192,7 +200,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MeshPane, ui: &mut Ui) {
         pts.push(pts[0]);
         painter.add(Shape::line(
             pts,
-            Stroke::new(1.2, ui.visuals().weak_text_color()),
+            Stroke::new(1.2 * ctx.line_scale, ui.visuals().weak_text_color()),
         ));
     }
     if let Some(g) = &m.geom {
@@ -211,6 +219,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MeshPane, ui: &mut Ui) {
 
     // ---- Colorbar ----
     if m.values.is_some()
+        && !ctx.print
         && let Some(i) = ctx.colormaps.index_of(&m.color.cmap)
     {
         let bar = Rect::from_min_size(

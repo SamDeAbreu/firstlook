@@ -28,6 +28,8 @@ pub fn show(app: &mut FirstLookApp, root: &mut Ui) {
                 );
                 ui.add_space(10.0);
                 ui.separator();
+                mode_switch(app, ui);
+                ui.separator();
                 #[cfg(not(target_arch = "wasm32"))]
                 if icons::button(
                     ui,
@@ -288,4 +290,45 @@ fn view_menu(app: &mut FirstLookApp, ui: &mut Ui) {
                 .small(),
         );
     });
+}
+
+/// View / Figure.
+fn mode_switch(app: &mut FirstLookApp, ui: &mut Ui) {
+    use crate::Mode;
+    let mut mode = app.mode;
+    if icons::button(
+        ui,
+        Icon::Heatmap,
+        Some("View"),
+        mode == Mode::View,
+        "Explore the data in tiled panes",
+    )
+    .clicked()
+    {
+        mode = Mode::View;
+    }
+    let n = app.figure.figure.panels.len();
+    let tip = if n == 0 {
+        "Compose a figure for a paper: panels on a page at its printed size. Send panes to it with the page button in their tab bars.".to_string()
+    } else {
+        format!("Compose a figure for a paper ({n} panels)")
+    };
+    if icons::button(ui, Icon::Figure, Some("Figure"), mode == Mode::Figure, &tip).clicked() {
+        mode = Mode::Figure;
+    }
+    if mode != app.mode {
+        app.mode = mode;
+        // The controls follow the panes of the mode shown.
+        app.focused = match mode {
+            Mode::Figure => app
+                .figure
+                .selected
+                .and_then(|s| app.figure.figure.panels.get(s))
+                .map(|p| p.pane),
+            Mode::View => app.tree.tiles.iter().find_map(|(_, t)| match t {
+                egui_tiles::Tile::Pane(p) => Some(*p),
+                _ => None,
+            }),
+        };
+    }
 }

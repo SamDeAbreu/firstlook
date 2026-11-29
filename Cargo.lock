@@ -1720,6 +1720,7 @@ name = "firstlook-app"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "crc32fast",
  "eframe",
  "egui",
  "egui-wgpu",
@@ -1738,6 +1739,7 @@ dependencies = [
  "serde",
  "serde_json",
  "svg2pdf",
+ "tiff",
  "web-time",
 ]
 

@@ -32,6 +32,12 @@ pub struct PaneCtx<'a> {
     /// Drawing a frame for export: leave out tool strips, hover cards and
     /// other interactive overlays.
     pub exporting: bool,
+    /// Drawing a figure panel: fill the given rectangle with data only;
+    /// the figure draws the axes, labels and colorbar around it.
+    pub print: bool,
+    /// Multiplies line widths and marker sizes (figure panels draw them in
+    /// page points, whatever the zoom).
+    pub line_scale: f32,
 }
 
 /// Where each pane was drawn this frame (and on which layer), for export.
@@ -99,6 +105,8 @@ impl Behavior<PaneId> for Shell<'_> {
             looping,
             annotations: self.annotations,
             exporting: self.exporting,
+            print: false,
+            line_scale: 1.0,
         };
         self.rects.insert(id, (ui.max_rect(), ui.layer_id()));
         let bg = crate::theme::canvas_bg(ui.visuals().dark_mode);
@@ -204,6 +212,15 @@ impl Behavior<PaneId> for Shell<'_> {
         };
         if icons::small(ui, icon, tip).clicked() {
             self.actions.push(Action::Maximize(active));
+        }
+        if icons::small(
+            ui,
+            icons::Icon::Figure,
+            "Send to figure: add a copy of this pane to the figure (Figure mode, in the top bar)",
+        )
+        .clicked()
+        {
+            self.actions.push(Action::SendToFigure(active));
         }
         if icons::small(ui, icons::Icon::SplitDown, "Split: new pane below").clicked() {
             self.actions.push(Action::Split {

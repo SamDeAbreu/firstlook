@@ -638,6 +638,18 @@ pub struct LinePane {
     /// Visible x range (None = fit all).
     pub x_range: Option<(f64, f64)>,
     pub next_color: usize,
+    /// Set when drawn as a figure panel: what the axes around it show.
+    pub drawn: Option<LineAxes>,
+}
+
+/// The ranges a line plot was drawn with, for a figure's axes.
+#[derive(Debug, Clone)]
+pub struct LineAxes {
+    pub x: (f64, f64),
+    pub y: (f64, f64),
+    pub time: Option<firstlook_core::cf::CfTime>,
+    pub x_label: String,
+    pub y_label: String,
 }
 
 impl LinePane {
@@ -646,6 +658,7 @@ impl LinePane {
             series: vec![],
             x_range: None,
             next_color: 0,
+            drawn: None,
         }
     }
 

@@ -220,81 +220,7 @@ impl FirstLookApp {
                 continue;
             };
             let ds = |d: DatasetId| ds_index.get(&d).copied();
-            let state = match &e.pane {
-                Pane::Map(m) => ds(m.dataset).map(|dataset| PaneState::Map {
-                    dataset,
-                    var: m.var.path.clone(),
-                    x_dim: m.x_dim,
-                    y_dim: m.y_dim,
-                    indices: m.indices.clone(),
-                    color: m.color.clone(),
-                    projection: m.projection,
-                    coastlines: m.coastlines,
-                    graticule: m.graticule,
-                    lock_aspect: m.lock_aspect,
-                    overlays: m
-                        .overlays
-                        .iter()
-                        .map(|o| OverlayRef {
-                            var: o.var.path.clone(),
-                            color: o.color.clone(),
-                            visible: o.visible,
-                        })
-                        .collect(),
-                    linked: e.linked,
-                }),
-                Pane::Line(l) => Some(PaneState::Line {
-                    series: l
-                        .series
-                        .iter()
-                        .filter_map(|s| {
-                            Some(SeriesRef {
-                                dataset: ds(s.dataset)?,
-                                var: s.var.path.clone(),
-                                along: s.along,
-                                fixed: s.fixed.clone(),
-                                kind: s.kind.clone(),
-                                label: s.label.clone(),
-                                visible: s.visible,
-                            })
-                        })
-                        .collect(),
-                    linked: e.linked,
-                }),
-                Pane::Scene(s) => ds(s.dataset).map(|dataset| PaneState::Scene {
-                    dataset,
-                    var: s.var.path.clone(),
-                    kind: s.kind,
-                    x_dim: s.x_dim,
-                    y_dim: s.y_dim,
-                    z_dim: s.z_dim,
-                    indices: s.indices.clone(),
-                    color: s.color.clone(),
-                    camera: s.camera,
-                    exaggeration: s.exaggeration,
-                    mode: s.mode,
-                    density: s.density,
-                    steps: s.steps,
-                    curve: s.curve.clone(),
-                    point_size: s.point_size,
-                    points: s.points.clone(),
-                    crop: s.crop,
-                    solid_cuts: s.solid_cuts,
-                    show_box: s.show_box,
-                    linked: e.linked,
-                }),
-                Pane::Mesh(m) => ds(m.dataset).map(|dataset| PaneState::Mesh {
-                    dataset,
-                    var: m.var.path.clone(),
-                    indices: m.indices.clone(),
-                    color: m.color.clone(),
-                    projection: m.projection,
-                    coastlines: m.coastlines,
-                    graticule: m.graticule,
-                    linked: e.linked,
-                }),
-                Pane::Empty => Some(PaneState::Empty),
-            };
+            let state = Self::pane_state(e, &ds);
             panes.push(state.unwrap_or(PaneState::Empty));
         }
         ViewState {
@@ -307,6 +233,88 @@ impl FirstLookApp {
                 .focused
                 .and_then(|f| order.iter().position(|p| *p == f)),
             annotations: self.annotations.clone(),
+        }
+    }
+
+    /// A pane as saved in views (datasets by their index in `ds`).
+    pub(crate) fn pane_state(
+        e: &crate::panes::PaneEntry,
+        ds: &dyn Fn(DatasetId) -> Option<usize>,
+    ) -> Option<PaneState> {
+        match &e.pane {
+            Pane::Map(m) => ds(m.dataset).map(|dataset| PaneState::Map {
+                dataset,
+                var: m.var.path.clone(),
+                x_dim: m.x_dim,
+                y_dim: m.y_dim,
+                indices: m.indices.clone(),
+                color: m.color.clone(),
+                projection: m.projection,
+                coastlines: m.coastlines,
+                graticule: m.graticule,
+                lock_aspect: m.lock_aspect,
+                overlays: m
+                    .overlays
+                    .iter()
+                    .map(|o| OverlayRef {
+                        var: o.var.path.clone(),
+                        color: o.color.clone(),
+                        visible: o.visible,
+                    })
+                    .collect(),
+                linked: e.linked,
+            }),
+            Pane::Line(l) => Some(PaneState::Line {
+                series: l
+                    .series
+                    .iter()
+                    .filter_map(|s| {
+                        Some(SeriesRef {
+                            dataset: ds(s.dataset)?,
+                            var: s.var.path.clone(),
+                            along: s.along,
+                            fixed: s.fixed.clone(),
+                            kind: s.kind.clone(),
+                            label: s.label.clone(),
+                            visible: s.visible,
+                        })
+                    })
+                    .collect(),
+                linked: e.linked,
+            }),
+            Pane::Scene(s) => ds(s.dataset).map(|dataset| PaneState::Scene {
+                dataset,
+                var: s.var.path.clone(),
+                kind: s.kind,
+                x_dim: s.x_dim,
+                y_dim: s.y_dim,
+                z_dim: s.z_dim,
+                indices: s.indices.clone(),
+                color: s.color.clone(),
+                camera: s.camera,
+                exaggeration: s.exaggeration,
+                mode: s.mode,
+                density: s.density,
+                steps: s.steps,
+                curve: s.curve.clone(),
+                point_size: s.point_size,
+                points: s.points.clone(),
+                crop: s.crop,
+                solid_cuts: s.solid_cuts,
+                show_box: s.show_box,
+                linked: e.linked,
+            }),
+            Pane::Mesh(m) => ds(m.dataset).map(|dataset| PaneState::Mesh {
+                dataset,
+                var: m.var.path.clone(),
+                indices: m.indices.clone(),
+                color: m.color.clone(),
+                projection: m.projection,
+                coastlines: m.coastlines,
+                graticule: m.graticule,
+                linked: e.linked,
+            }),
+            Pane::Empty => Some(PaneState::Empty),
         }
     }
 
@@ -434,6 +442,44 @@ impl FirstLookApp {
     }
 
     /// Everything is open and defined: replace the panes with the view's.
+    /// Make a pane from its saved form (series are read again).
+    pub(crate) fn instantiate_pane(&mut self, ps: &PaneState, ids: &[DatasetId]) -> PaneId {
+        let (pane, linked) = self.build_pane(ps, ids);
+        let id = self.add_pane(pane);
+        if let Some(e) = self.panes.get_mut(&id) {
+            e.linked = linked;
+        }
+        if let PaneState::Line { series, .. } = ps {
+            for s in series {
+                let Some(ds) = ids.get(s.dataset).and_then(|d| self.dataset(*d)) else {
+                    continue;
+                };
+                let meta = ds.meta.clone();
+                let Some(var) = meta.variable(&s.var).cloned() else {
+                    continue;
+                };
+                let cf = firstlook_core::cf::VarCf::analyze(&meta, &var);
+                let sid = self.add_series(
+                    id,
+                    ids[s.dataset],
+                    &var,
+                    cf,
+                    s.along,
+                    s.fixed.clone(),
+                    s.kind.clone(),
+                    s.label.clone(),
+                );
+                if let (Some(sid), Some(Pane::Line(l))) =
+                    (sid, self.panes.get_mut(&id).map(|e| &mut e.pane))
+                    && let Some(se) = l.series.iter_mut().find(|x| x.id == sid)
+                {
+                    se.visible = s.visible;
+                }
+            }
+        }
+        id
+    }
+
     pub(crate) fn finish_view(&mut self, ids: Vec<DatasetId>, errors: Vec<String>) {
         let Some(p) = self.pending_view.take() else {
             return;
@@ -459,39 +505,7 @@ impl FirstLookApp {
         self.maximized = None;
         let mut pane_ids = Vec::with_capacity(state.panes.len());
         for ps in &state.panes {
-            let (pane, linked) = self.build_pane(ps, &ids);
-            let id = self.add_pane(pane);
-            if let Some(e) = self.panes.get_mut(&id) {
-                e.linked = linked;
-            }
-            if let PaneState::Line { series, .. } = ps {
-                for s in series {
-                    let Some(ds) = ids.get(s.dataset).and_then(|d| self.dataset(*d)) else {
-                        continue;
-                    };
-                    let meta = ds.meta.clone();
-                    let Some(var) = meta.variable(&s.var).cloned() else {
-                        continue;
-                    };
-                    let cf = firstlook_core::cf::VarCf::analyze(&meta, &var);
-                    let sid = self.add_series(
-                        id,
-                        ids[s.dataset],
-                        &var,
-                        cf,
-                        s.along,
-                        s.fixed.clone(),
-                        s.kind.clone(),
-                        s.label.clone(),
-                    );
-                    if let (Some(sid), Some(Pane::Line(l))) =
-                        (sid, self.panes.get_mut(&id).map(|e| &mut e.pane))
-                        && let Some(se) = l.series.iter_mut().find(|x| x.id == sid)
-                    {
-                        se.visible = s.visible;
-                    }
-                }
-            }
+            let id = self.instantiate_pane(ps, &ids);
             pane_ids.push(id);
         }
         // Layout.

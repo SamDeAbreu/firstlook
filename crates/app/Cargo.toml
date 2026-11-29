@@ -31,7 +31,9 @@ parking_lot.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 # Export: raster images and animations, and SVG → PDF.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "tiff"] }
+tiff = "0.11"
+crc32fast = "1.4"
 svg2pdf = "0.13"
 # MP4 animations: OpenH264 (built from source) and an MP4 muxer.
 openh264 = "0.9"

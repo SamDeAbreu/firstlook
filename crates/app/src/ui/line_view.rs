@@ -38,7 +38,7 @@ pub fn series_xs(s: &Series) -> Vec<f64> {
     }
 }
 
-fn format_x(t: Option<&CfTime>, v: f64, step: f64) -> String {
+pub(crate) fn format_x(t: Option<&CfTime>, v: f64, step: f64) -> String {
     match t {
         Some(t) => match t.decode(v) {
             Some(d) => d.format(
@@ -73,7 +73,11 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
         );
         return;
     }
-    let plot = Rect::from_min_max(rect.min + vec2(72.0, 30.0), rect.max - vec2(18.0, 46.0));
+    let plot = if ctx.print {
+        rect
+    } else {
+        Rect::from_min_max(rect.min + vec2(72.0, 30.0), rect.max - vec2(18.0, 46.0))
+    };
     if !plot.is_positive() {
         return;
     }
@@ -148,26 +152,20 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
     let (y0, y1) = (y0 - pad, y1 + pad);
     let sy = |y: f64| plot.bottom() - ((y - y0) / (y1 - y0)) as f32 * plot.height();
 
-    // Axes.
-    let grid = Stroke::new(
-        1.0,
-        if dark {
-            Color32::from_white_alpha(20)
-        } else {
-            Color32::from_black_alpha(25)
-        },
-    );
-    let yt = nice_ticks(y0, y1, (plot.height() / 55.0) as usize);
-    for (v, label) in yt.iter().zip(format_ticks(&yt)) {
-        let y = sy(*v);
-        painter.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], grid);
-        painter.text(
-            pos2(plot.left() - 8.0, y),
-            Align2::RIGHT_CENTER,
-            label,
-            FontId::proportional(11.0),
-            text,
-        );
+    if ctx.print {
+        let first = p.series.iter().find(|s| s.visible);
+        p.drawn = Some(crate::panes::LineAxes {
+            x: (a, b),
+            y: (y0, y1),
+            time: tx,
+            x_label: first.map(|s| s.x_coord().dim.label()).unwrap_or_default(),
+            y_label: first
+                .map(|s| match s.var.units() {
+                    Some(u) => format!("{} [{u}]", s.var.name),
+                    None => s.var.name.clone(),
+                })
+                .unwrap_or_default(),
+        });
     }
     let n_xt = (plot.width() / 140.0).max(2.0) as usize;
     let xt = match &tx {
@@ -175,31 +173,54 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
         None => nice_ticks(a, b, n_xt),
     };
     let step = xt.windows(2).map(|w| w[1] - w[0]).next().unwrap_or(b - a);
-    for v in &xt {
-        let x = sx(*v, a, b);
-        painter.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], grid);
+    if !ctx.print {
+        // Axes.
+        let grid = Stroke::new(
+            1.0,
+            if dark {
+                Color32::from_white_alpha(20)
+            } else {
+                Color32::from_black_alpha(25)
+            },
+        );
+        let yt = nice_ticks(y0, y1, (plot.height() / 55.0) as usize);
+        for (v, label) in yt.iter().zip(format_ticks(&yt)) {
+            let y = sy(*v);
+            painter.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], grid);
+            painter.text(
+                pos2(plot.left() - 8.0, y),
+                Align2::RIGHT_CENTER,
+                label,
+                FontId::proportional(11.0),
+                text,
+            );
+        }
+        for v in &xt {
+            let x = sx(*v, a, b);
+            painter.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], grid);
+            painter.text(
+                pos2(x, plot.bottom() + 6.0),
+                Align2::CENTER_TOP,
+                format_x(tx.as_ref(), *v, step),
+                FontId::proportional(11.0),
+                text,
+            );
+        }
+        painter.rect_stroke(plot, 0.0, grid, egui::StrokeKind::Outside);
+        let xlabel = p
+            .series
+            .iter()
+            .find(|s| s.visible)
+            .map(|s| s.x_coord().dim.label())
+            .unwrap_or_default();
         painter.text(
-            pos2(x, plot.bottom() + 6.0),
+            pos2(plot.center().x, plot.bottom() + 24.0),
             Align2::CENTER_TOP,
-            format_x(tx.as_ref(), *v, step),
-            FontId::proportional(11.0),
-            text,
+            xlabel,
+            FontId::proportional(12.0),
+            weak,
         );
     }
-    painter.rect_stroke(plot, 0.0, grid, egui::StrokeKind::Outside);
-    let xlabel = p
-        .series
-        .iter()
-        .find(|s| s.visible)
-        .map(|s| s.x_coord().dim.label())
-        .unwrap_or_default();
-    painter.text(
-        pos2(plot.center().x, plot.bottom() + 24.0),
-        Align2::CENTER_TOP,
-        xlabel,
-        FontId::proportional(12.0),
-        weak,
-    );
 
     // Series, drawn as a min/max envelope per pixel column when dense.
     let clip = painter.with_clip_rect(plot.expand(1.0));
@@ -207,10 +228,23 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
         let (true, Some(v)) = (s.visible, s.values()) else {
             continue;
         };
-        draw_series(&clip, xs, v, s.color, plot, |x| sx(x, a, b), &sy, a, b);
+        draw_series(
+            &clip,
+            xs,
+            v,
+            s.color,
+            plot,
+            |x| sx(x, a, b),
+            &sy,
+            a,
+            b,
+            ctx.line_scale,
+        );
     }
 
-    legend(&painter, plot, p, text, weak, dark);
+    if !ctx.print {
+        legend(&painter, plot, p, text, weak, dark);
+    }
 
     // Hover: values of every series at the pointer's x.
     if let Some(ptr) = resp.hover_pos()
@@ -300,12 +334,13 @@ fn draw_series(
     sy: &impl Fn(f64) -> f32,
     a: f64,
     b: f64,
+    scale: f32,
 ) {
     let n = v.len().min(xs.len());
     let in_view: Vec<usize> = (0..n)
         .filter(|&i| xs[i] >= a - (b - a) * 0.01 && xs[i] <= b + (b - a) * 0.01)
         .collect();
-    let stroke = Stroke::new(1.6, color);
+    let stroke = Stroke::new(1.6 * scale, color);
     if in_view.len() > (plot.width() * 2.0) as usize {
         // Envelope: one vertical segment per pixel column.
         let cols = plot.width().max(1.0) as usize + 1;
@@ -325,7 +360,7 @@ fn draw_series(
                 painter.line_segment([pos2(x, sy(lo[c])), pos2(x, sy(hi[c]))], stroke);
                 let mid = pos2(x, sy((lo[c] + hi[c]) / 2.0));
                 if let Some(p) = prev {
-                    painter.line_segment([p, mid], Stroke::new(1.0, color));
+                    painter.line_segment([p, mid], Stroke::new(scale, color));
                 }
                 prev = Some(mid);
             } else {
@@ -337,7 +372,7 @@ fn draw_series(
     let mut run: Vec<Pos2> = Vec::new();
     let flush = |run: &mut Vec<Pos2>| {
         if run.len() == 1 {
-            painter.circle_filled(run[0], 2.0, color);
+            painter.circle_filled(run[0], 2.0 * scale, color);
         } else if run.len() > 1 {
             painter.add(Shape::line(std::mem::take(run), stroke));
         }
@@ -354,7 +389,7 @@ fn draw_series(
     if in_view.len() <= 64 {
         for &i in &in_view {
             if v[i].is_finite() {
-                painter.circle_filled(pos2(sx(xs[i]), sy(v[i] as f64)), 2.5, color);
+                painter.circle_filled(pos2(sx(xs[i]), sy(v[i] as f64)), 2.5 * scale, color);
             }
         }
     }

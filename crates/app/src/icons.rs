@@ -46,6 +46,8 @@ pub enum Icon {
     ToolLine,
     ToolPen,
     Export,
+    /// A page with panels (Figure mode).
+    Figure,
 }
 
 pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -358,6 +360,17 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             for &(x, y) in &pts[..5] {
                 p.circle_filled(at(x, y), 1.3 * u, color);
             }
+        }
+        Icon::Figure => {
+            line(&[
+                (3.0, 2.0),
+                (13.0, 2.0),
+                (13.0, 14.0),
+                (3.0, 14.0),
+                (3.0, 2.0),
+            ]);
+            line(&[(3.0, 8.0), (13.0, 8.0)]);
+            line(&[(8.0, 2.0), (8.0, 8.0)]);
         }
         Icon::Export => {
             line(&[(8.0, 10.5), (8.0, 2.0)]);

@@ -282,17 +282,19 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
         }
     }
 
-    axes::draw(
-        &painter,
-        &mp,
-        &axes::AxesSpec {
-            x: &m.coords[m.x_dim],
-            y: &m.coords[m.y_dim],
-            extent: (nx, ny),
-            grid: ctx.settings.show_grid,
-        },
-        dark,
-    );
+    if !ctx.print {
+        axes::draw(
+            &painter,
+            &mp,
+            &axes::AxesSpec {
+                x: &m.coords[m.x_dim],
+                y: &m.coords[m.y_dim],
+                extent: (nx, ny),
+                grid: ctx.settings.show_grid,
+            },
+            dark,
+        );
+    }
 
     // Coastlines over longitude/latitude grids.
     if m.coastlines
@@ -304,7 +306,8 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
         } else {
             firstlook_render::coast::Detail::Medium
         };
-        let stroke = super::geo_view::coast_stroke(dark);
+        let mut stroke = super::geo_view::coast_stroke(dark);
+        stroke.width *= ctx.line_scale;
         for line in firstlook_render::coast::coastlines(detail) {
             let mut run: Vec<egui::Pos2> = Vec::new();
             let mut last: Option<f64> = None;
@@ -492,7 +495,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
         }
     }
 
-    let over_bar = if m.stats.is_some() || m.shown_plane.is_some() {
+    let over_bar = if !ctx.print && (m.stats.is_some() || m.shown_plane.is_some()) {
         let mut open = ctx.picker_open;
         let data_bottom = mp
             .to_screen([0.0, 0.0])
@@ -552,7 +555,9 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
             *ctx.hover = Some(readout);
         }
     }
-    status_badge(ui, rect, m, !overview_done);
+    if !ctx.print {
+        status_badge(ui, rect, m, !overview_done);
+    }
 }
 
 /// Color range from the limits mode and the plane's statistics. Keeps the

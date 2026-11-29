@@ -122,7 +122,9 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
             a.paint(&painter, &map);
         }
         // Compact colorbar.
-        if let Some(i) = ctx.colormaps.index_of(&s.color.cmap) {
+        if !ctx.print
+            && let Some(i) = ctx.colormaps.index_of(&s.color.cmap)
+        {
             let bar = Rect::from_min_size(
                 pos2(rect.center().x - 140.0, rect.bottom() - 34.0),
                 vec2(280.0, 12.0),

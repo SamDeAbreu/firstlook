@@ -13,12 +13,12 @@ pub(crate) mod geo_view;
 mod hover;
 pub(crate) mod layout;
 pub(crate) mod line_view;
-mod map_view;
-mod mesh_view;
+pub(crate) mod map_view;
+pub(crate) mod mesh_view;
 mod notices;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod remote_ui;
-mod scene_view;
+pub(crate) mod scene_view;
 pub(crate) mod tools;
 mod top_bar;
 mod tree;
@@ -38,63 +38,84 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
             .frame(widgets::side_frame(ui))
             .show(ui, |ui| tree::show(app, ui));
     }
+    let figure_mode = app.mode == crate::Mode::Figure;
     let has_content = !matches!(
         app.focused_pane().map(|e| &e.pane),
         None | Some(crate::panes::Pane::Empty)
     ) || app.panes.len() > 1;
-    if has_content && app.settings.show_controls {
+    if (has_content || figure_mode) && app.settings.show_controls {
         egui::Panel::right("firstlook_controls")
             .resizable(true)
             .default_size(300.0)
             .size_range(200.0..=600.0)
             .frame(widgets::side_frame(ui))
-            .show(ui, |ui| controls::show(app, ui));
+            .show(ui, |ui| {
+                if figure_mode {
+                    egui::ScrollArea::vertical()
+                        .id_salt("fig_panel_controls")
+                        .max_height(ui.available_height() * 0.4)
+                        .show(ui, |ui| crate::figure::ui::panel_controls(app, ui));
+                }
+                controls::show(app, ui)
+            });
     }
-    egui::CentralPanel::default()
-        .frame(egui::Frame::NONE.fill(crate::theme::canvas_bg(ui.visuals().dark_mode)))
-        .show(ui, |ui| {
-            let all_empty = app
-                .panes
-                .values()
-                .all(|e| matches!(e.pane, crate::panes::Pane::Empty));
-            if app.datasets.is_empty() && all_empty && app.panes.len() <= 1 {
-                empty::show(app, ui);
-            } else {
-                let mut shell = layout::Shell {
-                    panes: &mut app.panes,
-                    store: &mut app.store,
-                    colormaps: &app.colormaps,
-                    settings: &app.settings,
-                    requests: &mut app.requests,
-                    actions: &mut app.actions,
-                    hover: &mut app.hover,
-                    picker: &mut app.picker,
-                    focused: app.focused,
-                    maximized: app.maximized,
-                    annotations: &app.annotations,
-                    exporting: app.exporting,
-                    rects: &mut app.pane_rects,
-                    has_data: !app.datasets.is_empty(),
-                    playing: app.playback.map(|p| p.pane),
-                    looping: app.settings.play_loop,
-                    remote: app
-                        .datasets
-                        .iter()
-                        .filter(|d| d.source.is_remote())
-                        .map(|d| d.id)
-                        .collect(),
-                };
-                app.tree.ui(&mut shell, ui);
-            }
-            app.canvas_rect = Some((ui.max_rect(), ui.layer_id()));
-            if !app.exporting {
+    if figure_mode {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(crate::theme::canvas_bg(ui.visuals().dark_mode)))
+            .show(ui, |ui| {
+                crate::figure::ui::show(app, ui);
+                app.canvas_rect = Some((ui.max_rect(), ui.layer_id()));
                 notices::show(app, ui);
-            }
-        });
+            });
+    } else {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(crate::theme::canvas_bg(ui.visuals().dark_mode)))
+            .show(ui, |ui| {
+                let all_empty = app
+                    .panes
+                    .values()
+                    .all(|e| matches!(e.pane, crate::panes::Pane::Empty));
+                if app.datasets.is_empty() && all_empty && app.panes.len() <= 1 {
+                    empty::show(app, ui);
+                } else {
+                    let mut shell = layout::Shell {
+                        panes: &mut app.panes,
+                        store: &mut app.store,
+                        colormaps: &app.colormaps,
+                        settings: &app.settings,
+                        requests: &mut app.requests,
+                        actions: &mut app.actions,
+                        hover: &mut app.hover,
+                        picker: &mut app.picker,
+                        focused: app.focused,
+                        maximized: app.maximized,
+                        annotations: &app.annotations,
+                        exporting: app.exporting,
+                        rects: &mut app.pane_rects,
+                        has_data: !app.datasets.is_empty(),
+                        playing: app.playback.map(|p| p.pane),
+                        looping: app.settings.play_loop,
+                        remote: app
+                            .datasets
+                            .iter()
+                            .filter(|d| d.source.is_remote())
+                            .map(|d| d.id)
+                            .collect(),
+                    };
+                    app.tree.ui(&mut shell, ui);
+                }
+                app.canvas_rect = Some((ui.max_rect(), ui.layer_id()));
+                if !app.exporting {
+                    notices::show(app, ui);
+                }
+            });
+    }
     about::show(app, &ctx);
     crate::derive::dialog(app, &ctx);
     #[cfg(not(target_arch = "wasm32"))]
     export_ui::dialog(app, &ctx);
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::figure::render::dialog(app, &ctx);
     #[cfg(not(target_arch = "wasm32"))]
     {
         remote_ui::connect_dialog(app, &ctx);

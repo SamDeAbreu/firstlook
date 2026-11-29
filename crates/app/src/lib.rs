@@ -6,6 +6,7 @@ pub mod annotations;
 mod derive;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod export;
+pub mod figure;
 pub mod icons;
 pub mod jobs;
 pub mod mesh_pane;
@@ -110,6 +111,18 @@ pub(crate) enum SaveKind {
         pane: PaneId,
         format: export::DataFormat,
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    Figure {
+        format: figure::render::FigFormat,
+    },
+}
+
+/// Viewing data, or composing a figure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    View,
+    Figure,
 }
 
 /// An animation along a pane's stepping dimension.
@@ -275,6 +288,8 @@ pub enum Action {
     ToggleLink(PaneId),
     /// Show only this pane (or restore the layout if it already is).
     Maximize(PaneId),
+    /// Copy a pane into the figure.
+    SendToFigure(PaneId),
     /// Add an annotation (drawn with the pen tool).
     AddAnnotation(annotations::Shape),
     RemoveSeries {
@@ -337,6 +352,12 @@ pub struct FirstLookApp {
     /// In the browser: the server the page came from.
     #[cfg(target_arch = "wasm32")]
     pub(crate) web: Option<web_server::WebServer>,
+    pub(crate) mode: Mode,
+    pub(crate) figure: figure::ui::FigureEditor,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fig_dialog: Option<figure::render::FigFormat>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fig_export: Option<figure::render::FigExport>,
     /// Paths chosen in save dialogs, and what to save there.
     save_rx: std::sync::mpsc::Receiver<(SaveKind, PathBuf)>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -474,6 +495,12 @@ impl FirstLookApp {
             anim_capture: None,
             #[cfg(target_arch = "wasm32")]
             web: None,
+            mode: Mode::View,
+            figure: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            fig_dialog: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            fig_export: None,
             save_rx,
             save_tx,
             panes: HashMap::new(),
@@ -1574,6 +1601,7 @@ impl FirstLookApp {
                     }
                 }
                 Action::Maximize(p) => self.toggle_maximize(p),
+                Action::SendToFigure(p) => self.send_to_figure(p),
                 Action::AddAnnotation(shape) => {
                     let n = self.annotations.len();
                     self.annotations
@@ -2330,6 +2358,14 @@ impl FirstLookApp {
     /// Save to a path chosen in a dialog.
     fn save_to(&mut self, kind: SaveKind, path: PathBuf) {
         match kind {
+            #[cfg(not(target_arch = "wasm32"))]
+            SaveKind::Figure { format } => {
+                let mut path = path;
+                if path.extension().is_none() {
+                    path.set_extension(format.ext());
+                }
+                self.fig_export = Some(figure::render::FigExport::new(path, format));
+            }
             SaveKind::View => {
                 let mut path = path;
                 if path.extension().is_none() {
@@ -2544,26 +2580,32 @@ impl FirstLookApp {
             export::Target::All => self.pane_rects.contains_key(id),
         };
         self.panes
-            .iter()
-            .filter(|(id, _)| shown(id))
-            .all(|(_, e)| match &e.pane {
-                Pane::Map(m) => {
-                    m.tiles_missing == 0
-                        && m.shown_plane.as_ref() == Some(&m.plane())
-                        && m.stats.is_some()
-                }
-                Pane::Scene(s) => {
-                    s.loading.is_none() && s.data_key.as_deref() == Some(s.wanted_key().as_str())
-                }
-                Pane::Mesh(m) => {
-                    m.loading.is_none() && m.values_key.as_deref() == Some(m.values_key().as_str())
-                }
-                Pane::Line(l) => l
-                    .series
-                    .iter()
-                    .all(|s| !matches!(s.state, Some(panes::SeriesState::Loading { .. }))),
-                Pane::Empty => true,
-            })
+            .keys()
+            .filter(|id| shown(id))
+            .all(|id| self.pane_ready(*id))
+    }
+
+    /// Whether a pane has everything it needs drawn (tiles, 3-D data, series).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn pane_ready(&self, id: PaneId) -> bool {
+        self.panes.get(&id).is_none_or(|e| match &e.pane {
+            Pane::Map(m) => {
+                m.tiles_missing == 0
+                    && m.shown_plane.as_ref() == Some(&m.plane())
+                    && m.stats.is_some()
+            }
+            Pane::Scene(s) => {
+                s.loading.is_none() && s.data_key.as_deref() == Some(s.wanted_key().as_str())
+            }
+            Pane::Mesh(m) => {
+                m.loading.is_none() && m.values_key.as_deref() == Some(m.values_key().as_str())
+            }
+            Pane::Line(l) => l
+                .series
+                .iter()
+                .all(|s| !matches!(s.state, Some(panes::SeriesState::Loading { .. }))),
+            Pane::Empty => true,
+        })
     }
 
     /// Drive an animation capture: step, wait until drawn, screenshot,
@@ -2948,7 +2990,7 @@ impl eframe::App for FirstLookApp {
         eframe::set_value(storage, SETTINGS_KEY, &self.settings);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let started = Instant::now();
         self.handle_messages();
@@ -2969,6 +3011,10 @@ impl eframe::App for FirstLookApp {
         self.export_tick(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.anim_tick(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        figure::render::tick(self, frame);
+        #[cfg(target_arch = "wasm32")]
+        let _ = frame;
         self.apply_actions();
         self.request_series();
         self.pump_tiles();

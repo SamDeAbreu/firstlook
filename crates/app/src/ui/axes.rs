@@ -228,7 +228,7 @@ pub fn format_ticks(ticks: &[f64]) -> Vec<String> {
 }
 
 /// Ticks along one axis: returns (screen position, label).
-fn axis_ticks(
+pub(crate) fn axis_ticks(
     coord: &Coord,
     s0: f64,
     s1: f64,

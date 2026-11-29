@@ -355,7 +355,11 @@ pub fn show(
         } else {
             5.0
         };
-        draw_lines(&graticule(step), graticule_stroke(dark));
+        {
+            let mut g = graticule_stroke(dark);
+            g.width *= ctx.line_scale;
+            draw_lines(&graticule(step), g);
+        }
     }
     if m.coastlines {
         let detail = if span_deg > 100.0 {
@@ -363,14 +367,16 @@ pub fn show(
         } else {
             Detail::Medium
         };
-        draw_lines(coastlines(detail), coast_stroke(dark));
+        let mut stroke = coast_stroke(dark);
+        stroke.width *= ctx.line_scale;
+        draw_lines(coastlines(detail), stroke);
     }
     if outline.len() > 2 {
         let mut pts: Vec<Pos2> = outline.iter().map(|q| to_screen(*q)).collect();
         pts.push(pts[0]);
         painter.add(Shape::line(
             pts,
-            Stroke::new(1.2, ui.visuals().weak_text_color()),
+            Stroke::new(1.2 * ctx.line_scale, ui.visuals().weak_text_color()),
         ));
     }
 
@@ -546,7 +552,7 @@ pub fn show(
         });
     }
 
-    let over_bar = if m.stats.is_some() || m.shown_plane.is_some() {
+    let over_bar = if !ctx.print && (m.stats.is_some() || m.shown_plane.is_some()) {
         let mut open = ctx.picker_open;
         let data_bottom = to_screen([0.0, wmin[1].max(params.extent()[1])]).y;
         let over = colorbar::overlay(ui, rect, data_bottom, m, ctx.colormaps, &mut open);
@@ -593,7 +599,9 @@ pub fn show(
         }
         *ctx.hover = Some(readout);
     }
-    status_badge(ui, rect, m, !overview_done);
+    if !ctx.print {
+        status_badge(ui, rect, m, !overview_done);
+    }
 }
 
 /// The map's edge in plane coordinates: the globe's horizon, the polar

@@ -450,7 +450,9 @@ pub fn svg_to_pdf(svg: &str) -> Result<Vec<u8>, String> {
     svg2pdf::to_pdf(
         &tree,
         svg2pdf::ConversionOptions::default(),
-        svg2pdf::PageOptions::default(),
+        // usvg turns the SVG's points into CSS pixels (96 per inch); say so,
+        // so a page of W pt becomes a PDF page of W pt.
+        svg2pdf::PageOptions { dpi: 96.0 },
     )
     .map_err(|e| format!("PDF: {e}"))
 }
@@ -458,6 +460,27 @@ pub fn svg_to_pdf(svg: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pdf_pages_keep_their_size_in_points() {
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"504.57pt\" height=\"226.77pt\" viewBox=\"0 0 504.57 226.77\"><rect width=\"10\" height=\"10\"/></svg>";
+        let pdf = svg_to_pdf(svg).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        let i = text.find("/MediaBox").unwrap();
+        let nums: Vec<f32> = text[i + 9..]
+            .split(']')
+            .next()
+            .unwrap()
+            .trim_start_matches([' ', '['])
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect();
+        // 17.8 cm × 8 cm.
+        assert!(
+            (nums[2] - 504.57).abs() < 0.1 && (nums[3] - 226.77).abs() < 0.1,
+            "{nums:?}"
+        );
+    }
     use egui::epaint::{CircleShape, RectShape};
     use egui::{CornerRadius, Stroke, StrokeKind, pos2, vec2};
 
