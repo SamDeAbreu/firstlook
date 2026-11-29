@@ -15,6 +15,8 @@
 pub mod file;
 pub mod math;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod python;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod render;
 pub mod ui;
 
@@ -772,17 +774,10 @@ pub struct BarSpec<'a> {
     pub step: Option<f64>,
 }
 
-/// A colorbar beside `along` (right of it, or below it when `below`).
-pub fn draw_colorbar(
-    painter: &egui::Painter,
-    along: Rect,
-    below: bool,
-    style: &FigStyle,
-    z: f32,
-    spec: &BarSpec,
-) {
+/// Where a colorbar goes beside `along` (right of it, or below it).
+pub fn bar_rect(along: Rect, below: bool, style: &FigStyle, z: f32) -> Rect {
     let w = style.colorbar_pt * z;
-    let bar = if below {
+    if below {
         let top = along.bottom()
             + if style.ticks_inward {
                 2.0
@@ -798,7 +793,19 @@ pub fn draw_colorbar(
             pos2(along.right() + 4.0 * z, along.top()),
             vec2(w, along.height()),
         )
-    };
+    }
+}
+
+/// A colorbar beside `along` (right of it, or below it when `below`).
+pub fn draw_colorbar(
+    painter: &egui::Painter,
+    along: Rect,
+    below: bool,
+    style: &FigStyle,
+    z: f32,
+    spec: &BarSpec,
+) {
+    let bar = bar_rect(along, below, style, z);
     // The gradient: one quad per step.
     let steps = 128;
     let mut mesh = egui::Mesh::default();

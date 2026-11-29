@@ -19,14 +19,17 @@ pub enum FigFormat {
     Svg,
     Png,
     Tiff,
+    /// A matplotlib script with the data next to it.
+    Python,
 }
 
 impl FigFormat {
-    pub const ALL: [FigFormat; 4] = [
+    pub const ALL: [FigFormat; 5] = [
         FigFormat::Pdf,
         FigFormat::Svg,
         FigFormat::Png,
         FigFormat::Tiff,
+        FigFormat::Python,
     ];
 
     pub fn label(self) -> &'static str {
@@ -35,6 +38,7 @@ impl FigFormat {
             FigFormat::Svg => "SVG (vector)",
             FigFormat::Png => "PNG",
             FigFormat::Tiff => "TIFF",
+            FigFormat::Python => "Python (matplotlib)",
         }
     }
 
@@ -44,6 +48,7 @@ impl FigFormat {
             FigFormat::Svg => "svg",
             FigFormat::Png => "png",
             FigFormat::Tiff => "tif",
+            FigFormat::Python => "py",
         }
     }
 }
@@ -85,6 +90,14 @@ impl FigExport {
 
 /// The dialog: format and resolution, then a file name.
 pub fn open_dialog(app: &mut FirstLookApp) {
+    if app.figure.figure.panels.is_empty() && app.figure.figure.texts.is_empty() {
+        app.notify(
+            NoticeKind::Error,
+            "The figure is empty: add panels first (click a cell, or send panes from View mode)."
+                .to_string(),
+        );
+        return;
+    }
     app.fig_dialog = Some(app.fig_dialog.unwrap_or(FigFormat::Pdf));
 }
 
@@ -140,7 +153,9 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                     f.height_cm,
                     px.x,
                     px.y,
-                    if matches!(format, FigFormat::Pdf | FigFormat::Svg) {
+                    if format == FigFormat::Python {
+                        "Writes NAME.py (matplotlib, and cartopy for maps), NAME_data.nc with the data each panel shows, and images of 3-D and mesh panels at this resolution. Running the script writes NAME.pdf and NAME.png."
+                    } else if matches!(format, FigFormat::Pdf | FigFormat::Svg) {
                         "Text, axes, lines and coastlines are vectors; the data is embedded at this resolution."
                     } else {
                         "The resolution is recorded in the file."
@@ -214,8 +229,9 @@ pub fn tick(app: &mut FirstLookApp, frame: &eframe::Frame) {
         .entry(egui::ViewportId::ROOT)
         .or_default()
         .native_pixels_per_point = Some(ppp);
+    let mut page_out = None;
     let mut out = ex_ctx.run_ui(raw, |ui| {
-        super::ui::draw_page(
+        page_out = Some(super::ui::draw_page(
             app,
             ui,
             PageMap {
@@ -223,7 +239,7 @@ pub fn tick(app: &mut FirstLookApp, frame: &eframe::Frame) {
                 z: 1.0,
             },
             false,
-        );
+        ));
     });
     // Keep the renderer's copy of this context's textures (fonts) current.
     {
@@ -251,21 +267,51 @@ pub fn tick(app: &mut FirstLookApp, frame: &eframe::Frame) {
     let ex = app.fig_export.take().unwrap();
     // Vector formats take only the data from the raster (everything else
     // is drawn as vectors over it); raster formats take the whole page.
-    let raster_shapes: Vec<egui::epaint::ClippedShape> =
-        if matches!(ex.format, FigFormat::Pdf | FigFormat::Svg) {
-            out.shapes
-                .iter()
-                .filter(|s| matches!(s.shape, egui::Shape::Callback(_)))
-                .cloned()
-                .collect()
-        } else {
-            out.shapes.clone()
-        };
+    let raster_shapes: Vec<egui::epaint::ClippedShape> = if matches!(
+        ex.format,
+        FigFormat::Pdf | FigFormat::Svg | FigFormat::Python
+    ) {
+        out.shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::Shape::Callback(_)))
+            .cloned()
+            .collect()
+    } else {
+        out.shapes.clone()
+    };
     let mut prims = ex_ctx.tessellate(raster_shapes, ppp);
     for p in &mut prims {
         if let Primitive::Mesh(m) = &mut p.primitive {
             m.texture_id = remap(m.texture_id);
         }
+    }
+    if ex.format == FigFormat::Python {
+        // The script and its data: planes are read in the background.
+        let plan = render(rs, &prims, page, ppp).and_then(|img| {
+            let page_out = page_out.ok_or("the page was not laid out")?;
+            super::python::plan(app, &page_out, &img, ppp, &ex.path)
+        });
+        {
+            let mut r = rs.renderer.write();
+            for id in &ex.textures {
+                r.free_texture(id);
+            }
+        }
+        match plan {
+            Ok(plan) => {
+                app.notify(
+                    NoticeKind::Info,
+                    "Writing the Python script and its data…".to_string(),
+                );
+                app.jobs.spawn(move || {
+                    Some(crate::Msg::Exported {
+                        result: super::python::write(plan),
+                    })
+                });
+            }
+            Err(e) => app.notify(NoticeKind::Error, format!("Python export failed: {e}")),
+        }
+        return;
     }
     let result = render(rs, &prims, page, ppp)
         .and_then(|img| write(&ex, &img, &out.shapes, page, ppp, app.figure.figure.dpi));
@@ -432,6 +478,7 @@ fn write(
         ))?,
         FigFormat::Png => png_with_dpi(img, dpi)?,
         FigFormat::Tiff => tiff_with_dpi(img, dpi)?,
+        FigFormat::Python => return Err("not an image format".into()),
     };
     std::fs::write(&ex.path, bytes).map_err(|e| format!("{}: {e}", ex.path.display()))
 }

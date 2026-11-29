@@ -100,7 +100,7 @@ fn color_mut(p: &mut Pane) -> Option<(&mut ColorSettings, &mut (f64, f64))> {
 }
 
 /// The default colorbar label: long name (or name) and units.
-fn bar_label(p: &Pane) -> String {
+pub(crate) fn bar_label(p: &Pane) -> String {
     let var = match p {
         Pane::Map(m) => &m.var,
         Pane::Mesh(m) => &m.var,
@@ -126,7 +126,7 @@ fn norm_of(c: &ColorSettings, range: (f64, f64)) -> firstlook_render::Norm {
 
 /// The room each panel keeps for colorbars: its own, or a shared one
 /// when it is on the group's right (or bottom) edge.
-fn bar_spaces(app: &FirstLookApp, fig: &Figure) -> Vec<BarSpace> {
+pub(crate) fn bar_spaces_for(app: &FirstLookApp, fig: &Figure) -> Vec<BarSpace> {
     let mut out = vec![BarSpace::None; fig.panels.len()];
     for (i, p) in fig.panels.iter().enumerate() {
         let colored = app
@@ -204,6 +204,9 @@ fn data_rect(
 #[derive(Default)]
 pub struct PageOut {
     pub panels: Vec<(usize, Rect)>,
+    /// Per panel: the frame around its data, and the area its view drew.
+    pub frames: Vec<Option<Rect>>,
+    pub data: Vec<Option<Rect>>,
     pub texts: Vec<Rect>,
     pub arrows: Vec<(Pos2, Pos2)>,
 }
@@ -219,9 +222,10 @@ pub fn draw_page(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, editing: boo
     let page = map.rect(Rect::from_min_size(Pos2::ZERO, fig.page()));
     let painter = ui.painter().with_clip_rect(page.intersect(ui.clip_rect()));
     painter.rect_filled(page, 0.0, Color32::WHITE);
-    let spaces = bar_spaces(app, &fig);
+    let spaces = bar_spaces_for(app, &fig);
     let mut out = PageOut::default();
     let mut frames: Vec<Option<Rect>> = vec![None; fig.panels.len()];
+    let mut datas: Vec<Option<Rect>> = vec![None; fig.panels.len()];
     let cells =
         (0..fig.panels.len()).filter(|i| matches!(fig.panels[*i].place, Place::Cell { .. }));
     let insets =
@@ -313,6 +317,7 @@ pub fn draw_page(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, editing: boo
         let deco = painter.with_clip_rect(prect.expand(2.0 * z).intersect(painter.clip_rect()));
         let framed = axes_for(&deco, &entry.pane, panel, data, style, z);
         frames[i] = Some(framed);
+        datas[i] = Some(data);
         if !panel.title.is_empty() {
             super::math::draw(
                 &deco,
@@ -432,6 +437,8 @@ pub fn draw_page(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, editing: boo
         );
         out.texts.push(r);
     }
+    out.frames = frames;
+    out.data = datas;
     out
 }
 
