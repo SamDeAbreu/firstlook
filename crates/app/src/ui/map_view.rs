@@ -365,7 +365,10 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
     }
 
     for t in &m.transects {
-        super::tools::paint_transect(&painter, &[mp.to_screen(t[0]), mp.to_screen(t[1])]);
+        super::tools::paint_transect(
+            &painter,
+            &[mp.to_screen(t.ends[0]), mp.to_screen(t.ends[1])],
+        );
     }
     {
         // Annotations: data coordinates → index space → screen.

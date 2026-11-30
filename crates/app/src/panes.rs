@@ -61,6 +61,14 @@ pub struct AreaMarker {
     pub color: Color32,
 }
 
+/// A section line on a map and the variable that holds the section (once
+/// it is defined): closing the section's pane removes the line.
+#[derive(Debug, Clone)]
+pub struct Transect {
+    pub ends: [[f64; 2]; 2],
+    pub var: Option<String>,
+}
+
 pub struct MapPane {
     pub dataset: DatasetId,
     pub source_uid: u64,
@@ -95,7 +103,7 @@ pub struct MapPane {
     pub tool: crate::ui::tools::Tool,
     pub draft: crate::ui::tools::Draft,
     /// Lines drawn for sections (source index space).
-    pub transects: Vec<[[f64; 2]; 2]>,
+    pub transects: Vec<Transect>,
     /// Cell under the last right-click (for its menu).
     pub menu_at: Option<(usize, usize)>,
     /// Detail level drawn last frame and the overview level.
@@ -678,9 +686,15 @@ pub struct LinePane {
     pub next_color: usize,
     /// Set when drawn as a figure panel: what the axes around it show.
     pub drawn: Option<LineAxes>,
+    /// The coordinate runs up the vertical axis and the values across
+    /// (e.g. for vertical profiles).
+    pub swap: bool,
+    /// The coordinate and value ranges drawn last frame (for the controls).
+    pub shown: Option<((f64, f64), (f64, f64))>,
 }
 
-/// The ranges a line plot was drawn with, for a figure's axes.
+/// The ranges a line plot was drawn with, for a figure's axes (as shown:
+/// x across, y up). With `swap` the coordinate (and `time`) is on y.
 #[derive(Debug, Clone)]
 pub struct LineAxes {
     pub x: (f64, f64),
@@ -688,6 +702,7 @@ pub struct LineAxes {
     pub time: Option<firstlook_core::cf::CfTime>,
     pub x_label: String,
     pub y_label: String,
+    pub swap: bool,
 }
 
 impl LinePane {
@@ -698,6 +713,8 @@ impl LinePane {
             y_range: None,
             next_color: 0,
             drawn: None,
+            swap: false,
+            shown: None,
         }
     }
 

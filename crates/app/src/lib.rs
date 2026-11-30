@@ -1643,6 +1643,30 @@ impl FirstLookApp {
                 let ids: Vec<u64> = l.series.iter().map(|s| s.id).collect();
                 self.forget_markers(&ids);
             }
+            // A section's pane closed: take its line off the maps.
+            let shown: Vec<String> = match &e.pane {
+                Pane::Map(m) => vec![m.var.path.clone()],
+                Pane::Line(l) => l.series.iter().map(|s| s.var.path.clone()).collect(),
+                _ => vec![],
+            };
+            let still: std::collections::HashSet<String> = self
+                .panes
+                .values()
+                .flat_map(|e| match &e.pane {
+                    Pane::Map(m) => vec![m.var.path.clone()],
+                    Pane::Line(l) => l.series.iter().map(|s| s.var.path.clone()).collect(),
+                    _ => vec![],
+                })
+                .collect();
+            for e in self.panes.values_mut() {
+                if let Pane::Map(m) = &mut e.pane {
+                    m.transects.retain(|t| {
+                        t.var
+                            .as_ref()
+                            .is_none_or(|v| !shown.contains(v) || still.contains(v))
+                    });
+                }
+            }
         }
         ui::layout::remove(&mut self.tree, p);
         if self.focused == Some(p) {
@@ -1930,7 +1954,10 @@ impl FirstLookApp {
                 n,
             },
         };
-        m.transects.push([a, b]);
+        m.transects.push(panes::Transect {
+            ends: [a, b],
+            var: None,
+        });
         let steps: Vec<(String, usize)> = m
             .var
             .dims
@@ -1965,6 +1992,11 @@ impl FirstLookApp {
         let var = match result {
             Ok(v) => v,
             Err(e) => {
+                if let Some(Pane::Map(m)) = self.panes.get_mut(&from).map(|e| &mut e.pane)
+                    && let Some(i) = m.transects.iter().rposition(|t| t.var.is_none())
+                {
+                    m.transects.remove(i);
+                }
                 self.notify(
                     NoticeKind::Error,
                     format!("Could not take the section: {e}"),
@@ -1973,6 +2005,12 @@ impl FirstLookApp {
             }
         };
         self.refresh_meta(dataset);
+        // The newest line on the source map belongs to this section.
+        if let Some(Pane::Map(m)) = self.panes.get_mut(&from).map(|e| &mut e.pane)
+            && let Some(t) = m.transects.iter_mut().rev().find(|t| t.var.is_none())
+        {
+            t.var = Some(var.path.clone());
+        }
         let Some(ds) = self.dataset(dataset) else {
             return;
         };
@@ -2123,7 +2161,37 @@ impl FirstLookApp {
         }
     }
 
-    /// A click on a line pane at `x`: move linked maps to that time/value.
+    /// The time shown by the focused pane, or else by the first linked
+    /// pane with a time dimension: where time series draw their marker.
+    pub(crate) fn time_cursor(&self) -> Option<firstlook_core::cf::CalDateTime> {
+        let of = |id: &PaneId| -> Option<firstlook_core::cf::CalDateTime> {
+            let (coords, cf, indices) = match &self.panes.get(id)?.pane {
+                Pane::Map(m) => (&m.coords, &m.cf, &m.indices),
+                Pane::Scene(s) => (&s.coords, &s.cf, &s.indices),
+                Pane::Mesh(m) => (&m.coords, &m.cf, &m.indices),
+                _ => return None,
+            };
+            let d = (0..coords.len()).find(|&d| {
+                cf.dims.get(d).is_some_and(|c| c.kind == AxisKind::Time)
+                    && coords[d].dim.time.is_some()
+            })?;
+            let c = &coords[d];
+            c.dim.time.as_ref()?.decode(c.value(*indices.get(d)?))
+        };
+        self.focused.as_ref().and_then(of).or_else(|| {
+            let mut ids: Vec<&PaneId> = self
+                .panes
+                .iter()
+                .filter(|(_, e)| e.linked)
+                .map(|(id, _)| id)
+                .collect();
+            ids.sort();
+            ids.into_iter().find_map(of)
+        })
+    }
+
+    /// A click or drag on a line pane at `x`: move linked panes to that
+    /// time (or coordinate value).
     fn jump_to(&mut self, pane: PaneId, x: f64, time: Option<CfTime>) {
         if !self.panes.get(&pane).is_some_and(|e| e.linked) {
             return;
@@ -2131,19 +2199,29 @@ impl FirstLookApp {
         let targets: Vec<PaneId> = self
             .panes
             .iter()
-            .filter(|(id, e)| **id != pane && e.linked && matches!(e.pane, Pane::Map(_)))
+            .filter(|(id, e)| {
+                **id != pane
+                    && e.linked
+                    && matches!(e.pane, Pane::Map(_) | Pane::Scene(_) | Pane::Mesh(_))
+            })
             .map(|(id, _)| *id)
             .collect();
         for t in targets {
-            let Some(Pane::Map(m)) = self.panes.get(&t).map(|e| &e.pane) else {
+            let Some((coords, free)) = self.pane_dims(t) else {
                 continue;
             };
-            let dim = m.free_dims().into_iter().find(|&d| match &time {
-                Some(_) => m.cf.dims[d].kind == AxisKind::Time,
-                None => m.cf.dims[d].len > 1,
+            let cf_kind = |d: usize| match self.panes.get(&t).map(|e| &e.pane) {
+                Some(Pane::Map(m)) => m.cf.dims.get(d).map(|c| c.kind),
+                Some(Pane::Scene(s)) => s.cf.dims.get(d).map(|c| c.kind),
+                Some(Pane::Mesh(m)) => m.cf.dims.get(d).map(|c| c.kind),
+                _ => None,
+            };
+            let dim = free.into_iter().find(|&d| match &time {
+                Some(_) => cf_kind(d) == Some(AxisKind::Time),
+                None => coords[d].len() > 1,
             });
             let Some(d) = dim else { continue };
-            let c = &m.coords[d];
+            let c = &coords[d];
             let v = match (&time, &c.dim.time) {
                 (Some(axis), Some(own)) => axis.decode(x).map(|date| own.encode(&date)),
                 (None, None) => Some(x),

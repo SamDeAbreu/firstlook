@@ -449,7 +449,7 @@ pub fn show(
     }
 
     for t in &m.transects {
-        for run in idx_path(&t[..], false) {
+        for run in idx_path(&t.ends[..], false) {
             super::tools::paint_transect(&painter, &run);
         }
     }

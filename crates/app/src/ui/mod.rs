@@ -5,7 +5,7 @@ mod about;
 pub(crate) mod axes;
 mod bottom_bar;
 mod colorbar;
-mod controls;
+pub(crate) mod controls;
 mod empty;
 #[cfg(not(target_arch = "wasm32"))]
 mod export_ui;
@@ -85,6 +85,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
                 if app.datasets.is_empty() && all_empty && app.panes.len() <= 1 {
                     empty::show(app, ui);
                 } else {
+                    let time_cursor = app.time_cursor();
                     let mut shell = layout::Shell {
                         panes: &mut app.panes,
                         store: &mut app.store,
@@ -108,6 +109,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
                             .filter(|d| d.source.is_remote())
                             .map(|d| d.id)
                             .collect(),
+                        time_cursor,
                     };
                     app.tree.ui(&mut shell, ui);
                 }

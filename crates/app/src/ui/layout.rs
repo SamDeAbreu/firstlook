@@ -38,6 +38,10 @@ pub struct PaneCtx<'a> {
     /// Multiplies line widths and marker sizes (figure panels draw them in
     /// page points, whatever the zoom).
     pub line_scale: f32,
+    /// The pane follows linked steps (and moves them).
+    pub linked: bool,
+    /// The time the linked panes show, for the marker on time series.
+    pub time_cursor: Option<firstlook_core::cf::CalDateTime>,
 }
 
 /// Where each pane was drawn this frame (and on which layer), for export.
@@ -63,6 +67,8 @@ pub struct Shell<'a> {
     pub looping: bool,
     /// Datasets read over the network (deeper prefetch while playing).
     pub remote: std::collections::HashSet<crate::state::DatasetId>,
+    /// The time the linked panes show.
+    pub time_cursor: Option<firstlook_core::cf::CalDateTime>,
 }
 
 impl Shell<'_> {
@@ -88,6 +94,7 @@ impl Behavior<PaneId> for Shell<'_> {
             _ => 1,
         };
         let looping = self.looping;
+        let linked = entry.linked;
         let Some(entry) = self.panes.get_mut(&id) else {
             return UiResponse::None;
         };
@@ -107,6 +114,8 @@ impl Behavior<PaneId> for Shell<'_> {
             exporting: self.exporting,
             print: false,
             line_scale: 1.0,
+            linked,
+            time_cursor: self.time_cursor,
         };
         self.rects.insert(id, (ui.max_rect(), ui.layer_id()));
         let bg = crate::theme::canvas_bg(ui.visuals().dark_mode);

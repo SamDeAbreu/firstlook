@@ -300,6 +300,8 @@ pub fn draw_page(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, editing: boo
             print: true,
             // Coastlines 0.55 pt, series 0.9 pt on paper (× the style).
             line_scale: z * 0.55 * style.data_line,
+            linked: false,
+            time_cursor: None,
         };
         match &mut entry.pane {
             Pane::Map(m) => crate::ui::map_view::show(&mut pctx, m, &mut child),
@@ -568,39 +570,36 @@ fn axes_for(
                 |x: f64| data.left() + ((x - ax.x.0) / (ax.x.1 - ax.x.0)) as f32 * data.width();
             let sy =
                 |y: f64| data.bottom() - ((y - ax.y.0) / (ax.y.1 - ax.y.0)) as f32 * data.height();
-            let xs = match (&ax.time, panel.x_step) {
-                (Some(t), _) => {
-                    crate::ui::axes::time_ticks(t, ax.x.0, ax.x.1, n(data.width(), 7.0))
-                }
-                (None, Some(st)) => step_ticks(ax.x.0, ax.x.1, st),
-                (None, None) => crate::ui::axes::nice_ticks(ax.x.0, ax.x.1, n(data.width(), 7.0)),
+            // Ticks for one axis: dates when it carries the time.
+            let ticks = |range: (f64, f64), len: f32, per: f32, step: Option<f64>, time: bool| {
+                let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
+                let vals = match (time.then_some(ax.time.as_ref()).flatten(), step) {
+                    (Some(t), _) => crate::ui::axes::time_ticks(t, lo, hi, n(len, per)),
+                    (None, Some(st)) => step_ticks(lo, hi, st),
+                    (None, None) => crate::ui::axes::nice_ticks(lo, hi, n(len, per)),
+                };
+                let vals: Vec<f64> = vals.into_iter().filter(|v| (lo..=hi).contains(v)).collect();
+                let labels: Vec<String> = if time && ax.time.is_some() {
+                    let st = vals
+                        .windows(2)
+                        .map(|w| w[1] - w[0])
+                        .next()
+                        .unwrap_or(hi - lo);
+                    vals.iter()
+                        .map(|v| crate::ui::line_view::format_x(ax.time.as_ref(), *v, st))
+                        .collect()
+                } else {
+                    crate::ui::axes::format_ticks(&vals)
+                };
+                vals.into_iter().zip(labels).collect::<Vec<(f64, String)>>()
             };
-            let step = xs
-                .windows(2)
-                .map(|w| w[1] - w[0])
-                .next()
-                .unwrap_or(ax.x.1 - ax.x.0);
-            let xt: Vec<(f32, String)> = xs
-                .iter()
-                .filter(|x| (ax.x.0..=ax.x.1).contains(*x))
-                .map(|x| {
-                    (
-                        sx(*x),
-                        crate::ui::line_view::format_x(ax.time.as_ref(), *x, step),
-                    )
-                })
+            let xt: Vec<(f32, String)> = ticks(ax.x, data.width(), 7.0, panel.x_step, !ax.swap)
+                .into_iter()
+                .map(|(v, l)| (sx(v), l))
                 .collect();
-            let ys = match panel.y_step {
-                Some(st) => step_ticks(ax.y.0, ax.y.1, st),
-                None => crate::ui::axes::nice_ticks(ax.y.0, ax.y.1, n(data.height(), 4.5)),
-            };
-            let yl = crate::ui::axes::format_ticks(&ys);
-            let (ylo, yhi) = (ax.y.0.min(ax.y.1), ax.y.0.max(ax.y.1));
-            let yt: Vec<(f32, String)> = ys
-                .iter()
-                .zip(yl)
-                .filter(|(y, _)| (ylo..=yhi).contains(*y))
-                .map(|(y, l)| (sy(*y), l))
+            let yt: Vec<(f32, String)> = ticks(ax.y, data.height(), 4.5, panel.y_step, ax.swap)
+                .into_iter()
+                .map(|(v, l)| (sy(v), l))
                 .collect();
             let xl = panel.x_label.clone().unwrap_or_else(|| ax.x_label.clone());
             let ylab = panel.y_label.clone().unwrap_or_else(|| ax.y_label.clone());
@@ -1160,29 +1159,6 @@ fn opt_value(ui: &mut Ui, name: &str, value: &mut Option<f64>, default: f64) {
             Some(v) => {
                 let speed = (v.abs() * 0.01).max(1e-6);
                 ui.add(egui::DragValue::new(v).speed(speed));
-            }
-            None => {
-                ui.label(RichText::new("auto").weak());
-            }
-        }
-    });
-    ui.end_row();
-}
-
-/// An optional (from, to) range with an on/off box.
-fn limits_row(ui: &mut Ui, name: &str, value: &mut Option<(f64, f64)>, current: (f64, f64)) {
-    ui.label(name);
-    ui.horizontal(|ui| {
-        let mut on = value.is_some();
-        if ui.checkbox(&mut on, "").changed() {
-            *value = on.then_some(current);
-        }
-        match value {
-            Some((a, b)) => {
-                let sp = ((*b - *a).abs() * 0.005).max(1e-9);
-                ui.add(egui::DragValue::new(a).speed(sp));
-                ui.label("to");
-                ui.add(egui::DragValue::new(b).speed(sp));
             }
             None => {
                 ui.label(RichText::new("auto").weak());
@@ -1777,13 +1753,31 @@ fn series_controls(ui: &mut Ui, l: &mut crate::panes::LinePane) {
     egui::Grid::new("fig_line_limits")
         .num_columns(2)
         .show(ui, |ui| {
-            let (dx, dy) = l
-                .drawn
-                .as_ref()
-                .map(|d| (d.x, d.y))
-                .unwrap_or(((0.0, 1.0), (0.0, 1.0)));
-            limits_row(ui, "x limits", &mut l.x_range, dx);
-            limits_row(ui, "y limits", &mut l.y_range, dy);
+            // Shown x/y; the coordinate (and any dates) is on y when swapped.
+            let (dx, dy, time) = l.drawn.as_ref().map(|d| (d.x, d.y, d.time)).unwrap_or((
+                (0.0, 1.0),
+                (0.0, 1.0),
+                None,
+            ));
+            let swap = l.swap;
+            let (coord, value) = if swap { (dy, dx) } else { (dx, dy) };
+            for (name, is_coord) in [("x limits", !swap), ("y limits", swap)] {
+                let (shown, set) = if is_coord {
+                    (coord, l.x_range)
+                } else {
+                    (value, l.y_range)
+                };
+                let t = if is_coord { time.as_ref() } else { None };
+                if let Some(v) =
+                    crate::ui::controls::range_fields(ui, ("fig", is_coord), name, shown, set, t)
+                {
+                    if is_coord {
+                        l.x_range = v;
+                    } else {
+                        l.y_range = v;
+                    }
+                }
+            }
         });
 }
 

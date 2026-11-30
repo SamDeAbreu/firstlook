@@ -849,8 +849,10 @@ fn panel_code(
                     MarkerKind::Triangle => "\"^\"",
                     _ => "None",
                 };
+                // Swapped axes: the coordinate runs up the y axis.
+                let (px, py) = if l.swap { (&yn, &xn) } else { (&xn, &yn) };
                 c.line(format!(
-                    "ax.plot(data[\"{xn}\"], data[\"{yn}\"], color={}, linewidth={}, linestyle=\"{ls}\",\n        marker={marker}, markersize={}, label={})",
+                    "ax.plot(data[\"{px}\"], data[\"{py}\"], color={}, linewidth={}, linestyle=\"{ls}\",\n        marker={marker}, markersize={}, label={})",
                     hex(s.color),
                     py_f(lw as f64),
                     py_f((2.5 * 2.0 * 0.55 * style.data_line * s.style.width) as f64),
@@ -858,73 +860,86 @@ fn panel_code(
                 ));
             }
             if let Some(ax) = &l.drawn {
-                // Ticks as FirstLook drew them.
+                // Limits and ticks as FirstLook drew them; the axis with the
+                // coordinate gets dates when it is time.
                 let n = |len: f32, per: f32| (len / (style.tick_pt * per)).clamp(2.0, 9.0) as usize;
-                let xs = match (&ax.time, panel.x_step) {
-                    (Some(t), _) => {
-                        crate::ui::axes::time_ticks(t, ax.x.0, ax.x.1, n(data.width(), 7.0))
-                    }
-                    (None, Some(st)) => super::step_ticks(ax.x.0, ax.x.1, st),
-                    (None, None) => {
-                        crate::ui::axes::nice_ticks(ax.x.0, ax.x.1, n(data.width(), 7.0))
-                    }
+                let iso = |v: f64| {
+                    ax.time
+                        .as_ref()
+                        .and_then(|t| t.decode(v))
+                        .map(|d| format!("np.datetime64(\"{}\")", d.to_string().replace(' ', "T")))
+                        .unwrap_or_else(|| "np.datetime64(\"NaT\")".into())
                 };
-                let xs: Vec<f64> = xs
-                    .into_iter()
-                    .filter(|x| (ax.x.0..=ax.x.1).contains(x))
-                    .collect();
-                let step = xs
-                    .windows(2)
-                    .map(|w| w[1] - w[0])
-                    .next()
-                    .unwrap_or(ax.x.1 - ax.x.0);
-                let xlabels: Vec<String> = xs
-                    .iter()
-                    .map(|x| py_str(&crate::ui::line_view::format_x(ax.time.as_ref(), *x, step)))
-                    .collect();
-                if time {
-                    let iso = |v: f64| {
-                        ax.time
-                            .as_ref()
-                            .and_then(|t| t.decode(v))
-                            .map(|d| {
-                                format!("np.datetime64(\"{}\")", d.to_string().replace(' ', "T"))
-                            })
-                            .unwrap_or_else(|| "np.datetime64(\"NaT\")".into())
+                let axis = |c: &mut Ctx,
+                            name: &str,
+                            range: (f64, f64),
+                            len: f32,
+                            per: f32,
+                            step: Option<f64>,
+                            is_time: bool| {
+                    let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
+                    let vals = match (is_time.then_some(ax.time.as_ref()).flatten(), step) {
+                        (Some(t), _) => crate::ui::axes::time_ticks(t, lo, hi, n(len, per)),
+                        (None, Some(st)) => super::step_ticks(lo, hi, st),
+                        (None, None) => crate::ui::axes::nice_ticks(lo, hi, n(len, per)),
                     };
-                    c.line(format!("ax.set_xlim({}, {})", iso(ax.x.0), iso(ax.x.1)));
-                    let pos: Vec<String> = xs.iter().map(|x| iso(*x)).collect();
+                    let vals: Vec<f64> =
+                        vals.into_iter().filter(|v| (lo..=hi).contains(v)).collect();
+                    let labels: Vec<String> = if is_time {
+                        let st = vals
+                            .windows(2)
+                            .map(|w| w[1] - w[0])
+                            .next()
+                            .unwrap_or(hi - lo);
+                        vals.iter()
+                            .map(|v| {
+                                py_str(&crate::ui::line_view::format_x(ax.time.as_ref(), *v, st))
+                            })
+                            .collect()
+                    } else {
+                        crate::ui::axes::format_ticks(&vals)
+                            .iter()
+                            .map(|l| py_str(l))
+                            .collect()
+                    };
+                    let (a, b, pos): (String, String, Vec<String>) = if is_time {
+                        (
+                            iso(range.0),
+                            iso(range.1),
+                            vals.iter().map(|v| iso(*v)).collect(),
+                        )
+                    } else {
+                        (
+                            py_f(range.0),
+                            py_f(range.1),
+                            vals.iter().map(|v| py_f(*v)).collect(),
+                        )
+                    };
+                    c.line(format!("ax.set_{name}lim({a}, {b})"));
                     c.line(format!(
-                        "ax.set_xticks([{}], [{}])",
+                        "ax.set_{name}ticks([{}], [{}])",
                         pos.join(", "),
-                        xlabels.join(", ")
+                        labels.join(", ")
                     ));
-                } else {
-                    c.line(format!("ax.set_xlim({}, {})", py_f(ax.x.0), py_f(ax.x.1)));
-                    let pos: Vec<String> = xs.iter().map(|x| py_f(*x)).collect();
-                    c.line(format!(
-                        "ax.set_xticks([{}], [{}])",
-                        pos.join(", "),
-                        xlabels.join(", ")
-                    ));
-                }
-                c.line(format!("ax.set_ylim({}, {})", py_f(ax.y.0), py_f(ax.y.1)));
-                let ys = match panel.y_step {
-                    Some(st) => super::step_ticks(ax.y.0, ax.y.1, st),
-                    None => crate::ui::axes::nice_ticks(ax.y.0, ax.y.1, n(data.height(), 4.5)),
                 };
-                let (ylo, yhi) = (ax.y.0.min(ax.y.1), ax.y.0.max(ax.y.1));
-                let ys: Vec<f64> = ys.into_iter().filter(|y| (ylo..=yhi).contains(y)).collect();
-                let ylabels: Vec<String> = crate::ui::axes::format_ticks(&ys)
-                    .iter()
-                    .map(|l| py_str(l))
-                    .collect();
-                let pos: Vec<String> = ys.iter().map(|y| py_f(*y)).collect();
-                c.line(format!(
-                    "ax.set_yticks([{}], [{}])",
-                    pos.join(", "),
-                    ylabels.join(", ")
-                ));
+                axis(
+                    c,
+                    "x",
+                    ax.x,
+                    data.width(),
+                    7.0,
+                    panel.x_step,
+                    time && !ax.swap,
+                );
+                axis(
+                    c,
+                    "y",
+                    ax.y,
+                    data.height(),
+                    4.5,
+                    panel.y_step,
+                    time && ax.swap,
+                );
                 let xl = panel.x_label.clone().unwrap_or_else(|| ax.x_label.clone());
                 let yl = panel.y_label.clone().unwrap_or_else(|| ax.y_label.clone());
                 c.line(format!("ax.set_xlabel({})", py_str(&xl)));

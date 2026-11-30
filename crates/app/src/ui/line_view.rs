@@ -51,6 +51,89 @@ pub(crate) fn format_x(t: Option<&CfTime>, v: f64, step: f64) -> String {
     }
 }
 
+/// The plot area's geometry: the coordinate axis runs along x, or along y
+/// (upwards) when the pane's axes are swapped.
+#[derive(Clone, Copy)]
+struct Frame {
+    plot: Rect,
+    swap: bool,
+    /// Visible coordinate range (a may exceed b: a reversed axis).
+    a: f64,
+    b: f64,
+    /// Visible value range.
+    y0: f64,
+    y1: f64,
+}
+
+impl Frame {
+    /// Length of the coordinate axis in points.
+    fn clen(&self) -> f32 {
+        if self.swap {
+            self.plot.height()
+        } else {
+            self.plot.width()
+        }
+    }
+    /// Distance along the coordinate axis from its start.
+    fn c_off(&self, c: f64) -> f32 {
+        ((c - self.a) / (self.b - self.a)) as f32 * self.clen()
+    }
+    fn v_off(&self, v: f64) -> f32 {
+        let len = if self.swap {
+            self.plot.width()
+        } else {
+            self.plot.height()
+        };
+        ((v - self.y0) / (self.y1 - self.y0)) as f32 * len
+    }
+    fn at(&self, c: f64, v: f64) -> Pos2 {
+        if self.swap {
+            pos2(
+                self.plot.left() + self.v_off(v),
+                self.plot.bottom() - self.c_off(c),
+            )
+        } else {
+            pos2(
+                self.plot.left() + self.c_off(c),
+                self.plot.bottom() - self.v_off(v),
+            )
+        }
+    }
+    /// Screen position of coordinate `c` along its axis (x, or y if swapped).
+    fn c_screen(&self, c: f64) -> f32 {
+        if self.swap {
+            self.plot.bottom() - self.c_off(c)
+        } else {
+            self.plot.left() + self.c_off(c)
+        }
+    }
+    fn v_screen(&self, v: f64) -> f32 {
+        if self.swap {
+            self.plot.left() + self.v_off(v)
+        } else {
+            self.plot.bottom() - self.v_off(v)
+        }
+    }
+    /// The coordinate under a screen point.
+    fn coord_at(&self, p: Pos2) -> f64 {
+        let t = if self.swap {
+            (self.plot.bottom() - p.y) / self.plot.height()
+        } else {
+            (p.x - self.plot.left()) / self.plot.width()
+        };
+        self.a + t as f64 * (self.b - self.a)
+    }
+    /// A line across the value axis at coordinate `c`.
+    fn across(&self, c: f64) -> [Pos2; 2] {
+        let k = self.c_screen(c);
+        if self.swap {
+            [pos2(self.plot.left(), k), pos2(self.plot.right(), k)]
+        } else {
+            [pos2(k, self.plot.top()), pos2(k, self.plot.bottom())]
+        }
+    }
+}
+
 pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
     let xs_cache: Vec<std::sync::Arc<[f64]>> = p.series.iter().map(|s| s.xs.clone()).collect();
     let rect = ui.available_rect_before_wrap();
@@ -73,17 +156,20 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
         );
         return;
     }
+    let tx = axis_time(p);
+    let swap = p.swap;
     let plot = if ctx.print {
         rect
     } else {
-        Rect::from_min_max(rect.min + vec2(72.0, 30.0), rect.max - vec2(18.0, 46.0))
+        // Date labels on a vertical axis need more room on the left.
+        let left = if swap && tx.is_some() { 112.0 } else { 72.0 };
+        Rect::from_min_max(rect.min + vec2(left, 30.0), rect.max - vec2(18.0, 46.0))
     };
     if !plot.is_positive() {
         return;
     }
-    let tx = axis_time(p);
 
-    // Data extent.
+    // Data extent along the coordinate.
     let (mut x0, mut x1) = (f64::INFINITY, f64::NEG_INFINITY);
     for (s, xs) in p.series.iter().zip(&xs_cache) {
         if !s.visible {
@@ -104,42 +190,86 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
         x0 -= 0.5;
         x1 += 0.5;
     }
-    let (vx0, vx1) = p.x_range.unwrap_or((x0, x1));
+    let (mut a, mut b) = p.x_range.unwrap_or((x0, x1));
+    let mut f = Frame {
+        plot,
+        swap,
+        a,
+        b,
+        y0: 0.0,
+        y1: 1.0,
+    };
 
-    // Interaction: x zoom and pan; double-click resets.
-    let sx = |x: f64, a: f64, b: f64| plot.left() + ((x - a) / (b - a)) as f32 * plot.width();
-    let inv =
-        |px: f32, a: f64, b: f64| a + (px - plot.left()) as f64 / plot.width() as f64 * (b - a);
-    let (mut a, mut b) = (vx0, vx1);
+    // The current-time marker: where the linked panes are, and whether the
+    // pointer is on it (dragging it moves them instead of panning).
+    let marker = match (&tx, ctx.time_cursor, ctx.linked && !ctx.print) {
+        (Some(t), Some(date), true) => Some(t.encode(&date)),
+        _ => None,
+    };
+    let drag_id = ui.scope_id().with(("time_marker_drag", ctx.id));
+    let near_marker = |pos: Pos2, f: &Frame| {
+        marker.is_some_and(|m| {
+            let k = f.c_screen(m);
+            let d = if f.swap { pos.y - k } else { pos.x - k };
+            d.abs() <= 6.0 && plot.expand(4.0).contains(pos)
+        })
+    };
+    // Where the button went down: the drag starts a few points later.
+    if resp.drag_started()
+        && let Some(pos) = ui.input(|i| i.pointer.press_origin())
+        && near_marker(pos, &f)
+    {
+        ui.data_mut(|d| d.insert_temp(drag_id, true));
+    }
+    let dragging_marker = ui.data(|d| d.get_temp::<bool>(drag_id)).unwrap_or(false);
+    if resp.drag_stopped() {
+        ui.data_mut(|d| d.remove::<bool>(drag_id));
+    }
+
+    // Interaction: zoom and pan along the coordinate; double-click resets.
     if let Some(ptr) = resp.hover_pos() {
         let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
         let factor = (-(scroll as f64) * 0.0018).exp() / zoom as f64;
         if (factor - 1.0).abs() > 1e-6 {
-            let at = inv(ptr.x, a, b);
+            let at = f.coord_at(ptr);
             a = at - (at - a) * factor;
             b = at + (b - at) * factor;
             p.x_range = Some((a, b));
         }
+        if near_marker(ptr, &f) || dragging_marker {
+            ui.ctx().set_cursor_icon(if swap {
+                egui::CursorIcon::ResizeVertical
+            } else {
+                egui::CursorIcon::ResizeHorizontal
+            });
+        }
     }
-    if resp.dragged() {
-        let d = resp.drag_delta().x as f64 / plot.width() as f64 * (b - a);
-        a -= d;
-        b -= d;
+    if resp.dragged() && !dragging_marker {
+        let d = resp.drag_delta();
+        let shift = if swap {
+            -d.y as f64 / plot.height() as f64
+        } else {
+            d.x as f64 / plot.width() as f64
+        } * (b - a);
+        a -= shift;
+        b -= shift;
         p.x_range = Some((a, b));
     }
     if resp.double_clicked() {
         p.x_range = None;
         (a, b) = (x0, x1);
     }
+    (f.a, f.b) = (a, b);
+    let (lo, hi) = (a.min(b), a.max(b));
 
-    // Y extent over the visible x range.
+    // Value extent over the visible coordinate range.
     let (mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY);
     for (s, xs) in p.series.iter().zip(&xs_cache) {
         let (true, Some(v)) = (s.visible, s.values()) else {
             continue;
         };
         for (i, &x) in xs.iter().enumerate() {
-            if x >= a && x <= b && v[i].is_finite() {
+            if x >= lo && x <= hi && v[i].is_finite() {
                 y0 = y0.min(v[i] as f64);
                 y1 = y1.max(v[i] as f64);
             }
@@ -150,31 +280,47 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
     }
     let pad = ((y1 - y0) * 0.06).max(1e-9 * y1.abs().max(1.0));
     let (y0, y1) = p.y_range.unwrap_or((y0 - pad, y1 + pad));
-    let sy = |y: f64| plot.bottom() - ((y - y0) / (y1 - y0)) as f32 * plot.height();
+    (f.y0, f.y1) = (y0, y1);
+    if !ctx.print {
+        p.shown = Some(((a, b), (y0, y1)));
+    }
 
+    let first = p.series.iter().find(|s| s.visible);
+    let coord_label = first.map(|s| s.x_coord().dim.label()).unwrap_or_default();
     if ctx.print {
-        let first = p.series.iter().find(|s| s.visible);
-        p.drawn = Some(crate::panes::LineAxes {
-            x: (a, b),
-            y: (y0, y1),
-            time: tx,
-            x_label: first.map(|s| s.x_coord().dim.label()).unwrap_or_default(),
-            y_label: first
-                .map(|s| match s.var.units() {
-                    Some(u) => format!("{} [{u}]", s.var.name),
-                    None => s.var.name.clone(),
-                })
-                .unwrap_or_default(),
+        let value_label = first
+            .map(|s| match s.var.units() {
+                Some(u) => format!("{} [{u}]", s.var.name),
+                None => s.var.name.clone(),
+            })
+            .unwrap_or_default();
+        p.drawn = Some(if swap {
+            crate::panes::LineAxes {
+                x: (y0, y1),
+                y: (a, b),
+                time: tx,
+                x_label: value_label,
+                y_label: coord_label.clone(),
+                swap: true,
+            }
+        } else {
+            crate::panes::LineAxes {
+                x: (a, b),
+                y: (y0, y1),
+                time: tx,
+                x_label: coord_label.clone(),
+                y_label: value_label,
+                swap: false,
+            }
         });
     }
-    let n_xt = (plot.width() / 140.0).max(2.0) as usize;
-    let xt = match &tx {
-        Some(t) => time_ticks(t, a, b, n_xt),
-        None => nice_ticks(a, b, n_xt),
+    let n_ct = (f.clen() / if swap { 55.0 } else { 140.0 }).max(2.0) as usize;
+    let ct = match &tx {
+        Some(t) => time_ticks(t, lo, hi, n_ct),
+        None => nice_ticks(lo, hi, n_ct),
     };
-    let step = xt.windows(2).map(|w| w[1] - w[0]).next().unwrap_or(b - a);
+    let step = ct.windows(2).map(|w| w[1] - w[0]).next().unwrap_or(hi - lo);
     if !ctx.print {
-        // Axes.
         let grid = Stroke::new(
             1.0,
             if dark {
@@ -183,9 +329,27 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
                 Color32::from_black_alpha(25)
             },
         );
-        let yt = nice_ticks(y0, y1, (plot.height() / 55.0) as usize);
-        for (v, label) in yt.iter().zip(format_ticks(&yt)) {
-            let y = sy(*v);
+        let vlen = if swap { plot.width() } else { plot.height() };
+        let vt = nice_ticks(
+            y0.min(y1),
+            y0.max(y1),
+            (vlen / if swap { 110.0 } else { 55.0 }) as usize,
+        );
+        let value_ticks: Vec<(f32, String)> = vt
+            .iter()
+            .zip(format_ticks(&vt))
+            .map(|(v, l)| (f.v_screen(*v), l))
+            .collect();
+        let coord_ticks: Vec<(f32, String)> = ct
+            .iter()
+            .map(|c| (f.c_screen(*c), format_x(tx.as_ref(), *c, step)))
+            .collect();
+        let (h_ticks, v_ticks) = if swap {
+            (value_ticks, coord_ticks)
+        } else {
+            (coord_ticks, value_ticks)
+        };
+        for (y, label) in v_ticks {
             painter.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], grid);
             painter.text(
                 pos2(plot.left() - 8.0, y),
@@ -195,69 +359,90 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
                 text,
             );
         }
-        for v in &xt {
-            let x = sx(*v, a, b);
+        for (x, label) in h_ticks {
             painter.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], grid);
             painter.text(
                 pos2(x, plot.bottom() + 6.0),
                 Align2::CENTER_TOP,
-                format_x(tx.as_ref(), *v, step),
+                label,
                 FontId::proportional(11.0),
                 text,
             );
         }
         painter.rect_stroke(plot, 0.0, grid, egui::StrokeKind::Outside);
-        let xlabel = p
-            .series
-            .iter()
-            .find(|s| s.visible)
-            .map(|s| s.x_coord().dim.label())
-            .unwrap_or_default();
-        painter.text(
-            pos2(plot.center().x, plot.bottom() + 24.0),
-            Align2::CENTER_TOP,
-            xlabel,
-            FontId::proportional(12.0),
-            weak,
-        );
+        if swap {
+            painter.text(
+                pos2(rect.left() + 8.0, plot.top() - 8.0),
+                Align2::LEFT_BOTTOM,
+                coord_label,
+                FontId::proportional(12.0),
+                weak,
+            );
+        } else {
+            painter.text(
+                pos2(plot.center().x, plot.bottom() + 24.0),
+                Align2::CENTER_TOP,
+                coord_label,
+                FontId::proportional(12.0),
+                weak,
+            );
+        }
     }
 
-    // Series, drawn as a min/max envelope per pixel column when dense.
+    // Series, drawn as a min/max envelope per pixel when dense.
     let clip = painter.with_clip_rect(plot.expand(1.0));
     for (s, xs) in p.series.iter().zip(&xs_cache) {
         let (true, Some(v)) = (s.visible, s.values()) else {
             continue;
         };
-        draw_series(
-            &clip,
-            xs,
-            v,
-            s.color,
-            plot,
-            |x| sx(x, a, b),
-            &sy,
-            a,
-            b,
-            ctx.line_scale,
-            s.style,
-        );
+        draw_series(&clip, xs, v, s.color, &f, ctx.line_scale, s.style);
+    }
+
+    // The current time, with a handle on the coordinate axis.
+    if let Some(m) = marker
+        && m >= lo
+        && m <= hi
+    {
+        let col = if dark {
+            crate::theme::ACCENT_LIGHT
+        } else {
+            crate::theme::ACCENT
+        };
+        let [p0, p1] = f.across(m);
+        clip.line_segment([p0, p1], Stroke::new(1.6, col));
+        let h = 5.0;
+        let tri = if swap {
+            vec![p0, p0 + vec2(-h, -h), p0 + vec2(-h, h)]
+        } else {
+            vec![p1, p1 + vec2(-h, h), p1 + vec2(h, h)]
+        };
+        painter.add(Shape::convex_polygon(tri, col, Stroke::NONE));
+    }
+    if dragging_marker
+        && resp.dragged()
+        && let Some(ptr) = resp.interact_pointer_pos()
+    {
+        let c = f.coord_at(ptr).clamp(lo, hi);
+        ctx.actions.push(Action::JumpTo {
+            pane: ctx.id,
+            x: c,
+            time: tx,
+        });
     }
 
     if !ctx.print {
         legend(&painter, plot, p, text, weak, dark);
     }
 
-    // Hover: values of every series at the pointer's x.
+    // Hover: values of every series at the pointer's coordinate.
     if let Some(ptr) = resp.hover_pos()
         && plot.expand(6.0).contains(ptr)
-        && !resp.dragged()
+        && !(resp.dragged() && !dragging_marker)
         && !ctx.exporting
     {
-        let xv = inv(ptr.x, a, b);
-        painter.line_segment(
-            [pos2(ptr.x, plot.top()), pos2(ptr.x, plot.bottom())],
-            Stroke::new(1.0, weak),
-        );
+        let xv = f.coord_at(ptr);
+        let [h0, h1] = f.across(xv);
+        painter.line_segment([h0, h1], Stroke::new(1.0, weak));
         let mut lines: Vec<(Color32, String)> = Vec::new();
         let mut readout = HoverReadout::default();
         for (s, xs) in p.series.iter().zip(&xs_cache) {
@@ -268,7 +453,7 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
             let val = v[i] as f64;
             if val.is_finite() {
                 clip.circle(
-                    pos2(sx(xs[i], a, b), sy(val)),
+                    f.at(xs[i], val),
                     4.0,
                     s.color,
                     Stroke::new(1.5, Color32::WHITE),
@@ -324,45 +509,45 @@ fn nearest(xs: &[f64], x: f64) -> Option<usize> {
         .min_by(|&i, &j| (xs[i] - x).abs().total_cmp(&(xs[j] - x).abs()))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_series(
     painter: &egui::Painter,
     xs: &[f64],
     v: &[f32],
     color: Color32,
-    plot: Rect,
-    sx: impl Fn(f64) -> f32,
-    sy: &impl Fn(f64) -> f32,
-    a: f64,
-    b: f64,
+    f: &Frame,
     scale: f32,
     style: crate::panes::SeriesStyle,
 ) {
     use crate::panes::{Dash, MarkerKind};
     let scale = scale * style.width.max(0.1);
     let n = v.len().min(xs.len());
+    let (lo, hi) = (f.a.min(f.b), f.a.max(f.b));
+    let margin = (hi - lo) * 0.01;
     let in_view: Vec<usize> = (0..n)
-        .filter(|&i| xs[i] >= a - (b - a) * 0.01 && xs[i] <= b + (b - a) * 0.01)
+        .filter(|&i| xs[i] >= lo - margin && xs[i] <= hi + margin)
         .collect();
     let stroke = Stroke::new(1.6 * scale, color);
-    if in_view.len() > (plot.width() * 2.0) as usize {
-        // Envelope: one vertical segment per pixel column.
-        let cols = plot.width().max(1.0) as usize + 1;
-        let mut lo = vec![f64::INFINITY; cols];
-        let mut hi = vec![f64::NEG_INFINITY; cols];
+    let clen = f.clen().max(1.0);
+    if in_view.len() > (clen * 2.0) as usize {
+        // Envelope: one segment across the value axis per pixel along the
+        // coordinate axis.
+        let bins = clen as usize + 1;
+        let mut vlo = vec![f64::INFINITY; bins];
+        let mut vhi = vec![f64::NEG_INFINITY; bins];
         for &i in &in_view {
             if v[i].is_finite() {
-                let c = ((sx(xs[i]) - plot.left()).max(0.0) as usize).min(cols - 1);
-                lo[c] = lo[c].min(v[i] as f64);
-                hi[c] = hi[c].max(v[i] as f64);
+                let k = (f.c_off(xs[i]).max(0.0) as usize).min(bins - 1);
+                vlo[k] = vlo[k].min(v[i] as f64);
+                vhi[k] = vhi[k].max(v[i] as f64);
             }
         }
+        let coord = |k: usize| f.a + (k as f64 + 0.5) / clen as f64 * (f.b - f.a);
         let mut prev: Option<Pos2> = None;
-        for c in 0..cols {
-            if lo[c].is_finite() {
-                let x = plot.left() + c as f32;
-                painter.line_segment([pos2(x, sy(lo[c])), pos2(x, sy(hi[c]))], stroke);
-                let mid = pos2(x, sy((lo[c] + hi[c]) / 2.0));
+        for k in 0..bins {
+            if vlo[k].is_finite() {
+                let c = coord(k);
+                painter.line_segment([f.at(c, vlo[k]), f.at(c, vhi[k])], stroke);
+                let mid = f.at(c, (vlo[k] + vhi[k]) / 2.0);
                 if let Some(p) = prev {
                     painter.line_segment([p, mid], Stroke::new(scale, color));
                 }
@@ -395,7 +580,7 @@ fn draw_series(
     };
     for &i in &in_view {
         if v[i].is_finite() && xs[i].is_finite() {
-            run.push(pos2(sx(xs[i]), sy(v[i] as f64)));
+            run.push(f.at(xs[i], v[i] as f64));
         } else {
             flush(&mut run);
         }
@@ -412,7 +597,7 @@ fn draw_series(
             if !v[i].is_finite() {
                 continue;
             }
-            let c = pos2(sx(xs[i]), sy(v[i] as f64));
+            let c = f.at(xs[i], v[i] as f64);
             match marker {
                 MarkerKind::Square => {
                     painter.rect_filled(

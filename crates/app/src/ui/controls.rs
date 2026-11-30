@@ -1236,6 +1236,7 @@ fn view(m: &mut MapPane, s: &mut crate::Settings, ui: &mut Ui) {
         }
         ui.checkbox(&mut s.show_grid, "Grid lines")
             .on_hover_text("Faint lines at the axis ticks");
+        map_limits(m, ui);
         ui.checkbox(&mut s.show_hover_card, "Hover card")
             .on_hover_text("Show the value under the pointer");
         if icons::button(
@@ -1324,6 +1325,7 @@ fn map_info(m: &MapPane, ui: &mut Ui) {
 fn line_controls(ui: &mut Ui, id: PaneId, l: &mut LinePane, actions: &mut Vec<Action>) {
     ui.label(RichText::new("Line plot").strong().size(14.5));
     ui.add_space(4.0);
+    line_axes(ui, id, l);
     section(ui, "Series", true, |ui| {
         if l.series.is_empty() {
             ui.label(RichText::new("Click a map to add the time series at a point, use the box or polygon tool for an area mean, right-click a map point for a profile, or right-click a variable → Add as a line series.").weak());
@@ -1409,4 +1411,220 @@ fn line_controls(ui: &mut Ui, id: PaneId, l: &mut LinePane, actions: &mut Vec<Ac
     let s = &l.series[idx];
     let names: Vec<String> = s.cf.dims.iter().map(|d| d.dim.clone()).collect();
     dims(ui, id, &names, &s.coords, &s.free_dims(), &s.fixed, actions);
+}
+
+/// A typed axis range: two fields in coordinate values (dates on a time
+/// axis). Enter or leaving a field applies; a first value larger than the
+/// second flips the axis. Returns the new range when it changes
+/// (`Some(None)` = automatic again).
+pub(crate) fn range_fields(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    name: &str,
+    shown: (f64, f64),
+    set: Option<(f64, f64)>,
+    time: Option<&firstlook_core::cf::CfTime>,
+) -> Option<Option<(f64, f64)>> {
+    let fmt = |v: f64| -> String {
+        match time.and_then(|t| t.decode(v)) {
+            Some(d) => d.format(
+                d.natural_resolution()
+                    .min(firstlook_core::cf::TimeResolution::Minute),
+            ),
+            None => firstlook_core::coords::format_number(
+                v,
+                ((shown.1 - shown.0).abs() / 1000.0).max(1e-12),
+            ),
+        }
+    };
+    let parse = |text: &str| -> Option<f64> {
+        let text = text.trim();
+        match time {
+            Some(t) => {
+                // Dates only (a bare number such as 2023 is a year).
+                let epoch = firstlook_core::cf::CfTime::parse(
+                    &format!("seconds since {text}"),
+                    Some(t.calendar.name()),
+                )?;
+                Some(t.encode(&epoch.decode(0.0)?))
+            }
+            None => text.parse::<f64>().ok(),
+        }
+    };
+    let id = ui.scope_id().with(("range_fields", salt));
+    let mut buf: [String; 2] = ui
+        .data(|d| d.get_temp::<[String; 2]>(id))
+        .unwrap_or_else(|| [fmt(shown.0), fmt(shown.1)]);
+    let mut out = None;
+    ui.label(name);
+    ui.horizontal(|ui| {
+        let w = if time.is_some() { 112.0 } else { 70.0 };
+        let r0 = ui.add(egui::TextEdit::singleline(&mut buf[0]).desired_width(w));
+        ui.label("to");
+        let r1 = ui.add(egui::TextEdit::singleline(&mut buf[1]).desired_width(w));
+        let editing = r0.has_focus() || r1.has_focus();
+        let done = r0.lost_focus() || r1.lost_focus();
+        if done {
+            if let (Some(a), Some(b)) = (parse(&buf[0]), parse(&buf[1]))
+                && a != b
+                && a.is_finite()
+                && b.is_finite()
+            {
+                out = Some(Some((a, b)));
+            }
+            ui.data_mut(|d| d.remove::<[String; 2]>(id));
+        } else if editing {
+            ui.data_mut(|d| d.insert_temp(id, buf.clone()));
+        } else {
+            ui.data_mut(|d| d.remove::<[String; 2]>(id));
+        }
+        let auto = set.is_none();
+        if ui
+            .add_enabled(!auto, egui::Button::new(RichText::new("auto").small()))
+            .on_hover_text("Fit the data again")
+            .clicked()
+        {
+            out = Some(None);
+        }
+    });
+    ui.end_row();
+    out
+}
+
+/// Swap the axes and type the limits of a line plot.
+fn line_axes(ui: &mut Ui, id: PaneId, l: &mut LinePane) {
+    section(ui, "Axes", true, |ui| {
+        if ui
+            .checkbox(&mut l.swap, "Swap axes")
+            .on_hover_text("Put the coordinate (time, depth, level…) on the vertical axis and the values across, e.g. for vertical profiles")
+            .changed()
+        {
+            l.x_range = None;
+        }
+        let time = super::line_view::axis_time(l);
+        // What is on screen now (the last frame's ranges).
+        let coord = l.shown.map(|s| s.0).unwrap_or((0.0, 1.0));
+        let value = l.shown.map(|s| s.1).unwrap_or((0.0, 1.0));
+        let coord_name = l
+            .series
+            .iter()
+            .find(|s| s.visible)
+            .map(|s| s.x_coord().dim.dim.clone())
+            .unwrap_or_else(|| "coordinate".into());
+        let (x_is_coord, xn, yn) = if l.swap {
+            (false, "x (values)".to_string(), format!("y ({coord_name})"))
+        } else {
+            (true, format!("x ({coord_name})"), "y (values)".to_string())
+        };
+        egui::Grid::new(("line_limits", id))
+            .num_columns(2)
+            .spacing([6.0, 4.0])
+            .show(ui, |ui| {
+                for (name, is_coord) in [(xn, x_is_coord), (yn, !x_is_coord)] {
+                    let (shown, set) = if is_coord {
+                        (coord, l.x_range)
+                    } else {
+                        (value, l.y_range)
+                    };
+                    let t = if is_coord { time.as_ref() } else { None };
+                    if let Some(v) = range_fields(ui, (id, is_coord), &name, shown, set, t) {
+                        if is_coord {
+                            l.x_range = v;
+                        } else {
+                            l.y_range = v;
+                        }
+                    }
+                }
+            });
+        ui.label(
+            RichText::new("Type a number (or a date on a time axis) and press Enter. A first value above the second flips the axis.")
+                .weak()
+                .small(),
+        );
+    });
+}
+
+/// Type the visible x and y ranges of a (flat) map in coordinate values.
+fn map_limits(m: &mut MapPane, ui: &mut Ui) {
+    if m.projection.is_some() || !m.coords_loaded {
+        return;
+    }
+    let (Some(view), Some(rect)) = (m.view, m.last_rect) else {
+        return;
+    };
+    let (w, h) = (rect.width().max(1.0) as f64, rect.height().max(1.0) as f64);
+    let half = [view.scale[0] * w / 2.0, view.scale[1] * h / 2.0];
+    let (cx, cy) = (m.coords[m.x_dim].clone(), m.coords[m.y_dim].clone());
+    // Index positions are cell edges: coordinate values sit at i + 0.5.
+    let at = |c: &Coord, pos: f64| c.value_at(pos - 0.5);
+    let shown = [
+        (
+            at(&cx, view.center[0] - half[0]),
+            at(&cx, view.center[0] + half[0]),
+        ),
+        (
+            at(&cy, view.center[1] - half[1]),
+            at(&cy, view.center[1] + half[1]),
+        ),
+    ];
+    let order = |r: (f64, f64)| (r.0.min(r.1), r.0.max(r.1));
+    let mut new = None;
+    egui::Grid::new("map_limits")
+        .num_columns(2)
+        .spacing([6.0, 4.0])
+        .show(ui, |ui| {
+            for (k, c) in [&cx, &cy].into_iter().enumerate() {
+                let name = format!("{} ({})", ["x", "y"][k], c.dim.dim);
+                let set = (!m.auto_fit).then_some(order(shown[k]));
+                if let Some(v) = range_fields(
+                    ui,
+                    ("map", k),
+                    &name,
+                    order(shown[k]),
+                    set,
+                    c.dim.time.as_ref(),
+                ) {
+                    new = Some((k, v));
+                }
+            }
+        });
+    let Some((k, v)) = new else { return };
+    let Some((a, b)) = v else {
+        m.needs_fit = true;
+        return;
+    };
+    let c = if k == 0 { &cx } else { &cy };
+    let (Some(pa), Some(pb)) = (c.index_of(a), c.index_of(b)) else {
+        return;
+    };
+    // Keep the other axis as it is; the typed one spans its new range.
+    let mut ranges = [
+        (view.center[0] - half[0], view.center[0] + half[0]),
+        (view.center[1] - half[1], view.center[1] + half[1]),
+    ];
+    ranges[k] = (pa + 0.5, pb + 0.5);
+    let span = |r: (f64, f64)| (r.1 - r.0).abs().max(1e-9);
+    let scale = if m.lock_aspect {
+        // The typed axis is exact; the other follows to keep the aspect.
+        let ux = cx.step().abs().max(1e-12);
+        let uy = cy.step().abs().max(1e-12);
+        let kk = if k == 0 {
+            span(ranges[0]) * ux / w
+        } else {
+            span(ranges[1]) * uy / h
+        };
+        [kk / ux, kk / uy]
+    } else {
+        [span(ranges[0]) / w, span(ranges[1]) / h]
+    };
+    let v = crate::state::View {
+        center: [
+            (ranges[0].0 + ranges[0].1) / 2.0,
+            (ranges[1].0 + ranges[1].1) / 2.0,
+        ],
+        scale,
+    };
+    m.view = Some(v);
+    m.target_view = Some(v);
+    m.auto_fit = false;
 }
