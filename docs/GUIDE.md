@@ -108,7 +108,7 @@ Everything FirstLook does, and how. For installing it see [INSTALL.md](INSTALL.m
 - **Non-blocking**: all I/O runs on background threads. Requests nobody needs any more (after a pan, zoom or step) are cancelled, and long series reads show progress and can be cancelled.
 - **Export** (**File → Export view…**, Ctrl+E): the focused pane or the whole view, every pane as laid out.
   - **Images**: PNG, JPEG, WebP, and vector SVG and PDF. In SVG and PDF, axes, text, lines, coastlines, colorbars and annotations are vectors, and the data itself is embedded as an image. Exports are at screen resolution, so maximize the pane (Ctrl+M) or enlarge the window for more pixels.
-  - **Animations**: MP4 (H.264) or looping GIF, stepping the focused pane's time (or other) dimension over a range you choose, every n steps, at a frame rate you choose. Each frame waits until every pane has drawn that step fully, and color limits are frozen so colors mean the same in every frame.
+  - **Animations**: MP4 (H.264) or looping GIF, stepping the focused pane's time (or other) dimension over a range you choose, every n steps, at a frame rate you choose. Each frame waits until every pane has drawn that step fully, and color limits are frozen so colors mean the same in every frame. For a 3-D pane, **Orbit the camera** instead records one full turn around the turn-around point, in as many frames as you choose; it loops seamlessly.
   - **Data**: CSV or NetCDF. A map writes the plane it shows at full resolution with its coordinates and attributes, a line plot writes every series, and a mesh pane writes its cells with their centres. For cluster data, this is the only time data is copied to your computer.
 
   ![The Export dialog over a map](screenshots/m8-export.png)

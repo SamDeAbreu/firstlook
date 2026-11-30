@@ -114,6 +114,9 @@ pub struct AnimCapture {
     /// Color settings before the export: limits are frozen meanwhile so
     /// colors mean the same in every frame.
     pub colors: Vec<(PaneId, crate::state::ColorSettings)>,
+    /// An orbit of a 3-D pane: the camera yaw before (restored at the end)
+    /// and the frame whose angle is set.
+    pub orbit: Option<(f32, Option<usize>)>,
     pub cancel: bool,
 }
 
@@ -211,6 +214,10 @@ pub struct ExportDialog {
     pub from: usize,
     pub to: usize,
     pub every: usize,
+    /// For a 3-D pane: orbit the camera instead of stepping through time.
+    pub orbit: bool,
+    /// Frames in one turn of an orbit.
+    pub orbit_frames: usize,
     pub data: DataFormat,
 }
 
@@ -225,6 +232,8 @@ impl Default for ExportDialog {
             from: 0,
             to: usize::MAX,
             every: 1,
+            orbit: false,
+            orbit_frames: 72,
             data: DataFormat::Csv,
         }
     }

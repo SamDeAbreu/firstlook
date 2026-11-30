@@ -107,6 +107,8 @@ pub(crate) enum SaveKind {
         pane: PaneId,
         dim: usize,
         steps: Vec<usize>,
+        /// Turn a 3-D pane's camera once around instead of stepping `dim`.
+        orbit: bool,
         format: export::anim::AnimFormat,
         fps: f32,
     },
@@ -2591,6 +2593,7 @@ impl FirstLookApp {
                 pane,
                 dim,
                 steps,
+                orbit,
                 format,
                 fps,
             } => {
@@ -2602,6 +2605,10 @@ impl FirstLookApp {
                     .pane_dims(pane)
                     .and(self.pane_index(pane, dim))
                     .unwrap_or(0);
+                let yaw = match self.panes.get(&pane).map(|e| &e.pane) {
+                    Some(Pane::Scene(s)) if orbit => Some(s.camera.yaw),
+                    _ => None,
+                };
                 self.playback = None;
                 // Freeze color limits at what is shown now.
                 let mut colors = Vec::new();
@@ -2630,6 +2637,7 @@ impl FirstLookApp {
                     path,
                     restore,
                     colors,
+                    orbit: yaw.map(|y| (y, None)),
                     cancel: false,
                 });
                 self.egui_ctx.request_repaint();
@@ -2798,6 +2806,14 @@ impl FirstLookApp {
         })
     }
 
+    /// Point a 3-D pane's camera at `yaw` (radians).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_yaw(&mut self, pane: PaneId, yaw: f32) {
+        if let Some(Pane::Scene(s)) = self.panes.get_mut(&pane).map(|e| &mut e.pane) {
+            s.camera.yaw = yaw;
+        }
+    }
+
     /// Drive an animation capture: step, wait until drawn, screenshot,
     /// feed the encoder; finish on a job.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2808,7 +2824,10 @@ impl FirstLookApp {
         let (pane, dim) = (a.pane, a.dim);
         if a.cancel || a.k >= a.steps.len() {
             let a = self.anim_capture.take().unwrap();
-            self.set_index(pane, dim, a.restore);
+            match a.orbit {
+                Some((yaw, _)) => self.set_yaw(pane, yaw),
+                None => self.set_index(pane, dim, a.restore),
+            }
             for (id, c) in &a.colors {
                 match self.panes.get_mut(id).map(|e| &mut e.pane) {
                     Some(Pane::Map(m)) => m.color = c.clone(),
@@ -2837,7 +2856,20 @@ impl FirstLookApp {
         let want = a.steps[a.k];
         let target = a.target;
         if !a.requested {
-            if self.pane_index(pane, dim) != Some(want) {
+            if let Some((yaw0, applied)) = a.orbit
+                && applied != Some(want)
+            {
+                // Evenly around once; the last frame stops one short of
+                // the first so the loop does not repeat a frame.
+                let n = a.steps.len().max(1) as f32;
+                a.orbit = Some((yaw0, Some(want)));
+                a.settle = 0;
+                self.set_yaw(pane, yaw0 + std::f32::consts::TAU * want as f32 / n);
+                ctx.request_repaint();
+                return;
+            }
+            let a = self.anim_capture.as_ref().unwrap();
+            if a.orbit.is_none() && self.pane_index(pane, dim) != Some(want) {
                 self.set_index(pane, dim, want);
                 if let Some(a) = &mut self.anim_capture {
                     a.settle = 0;
@@ -2848,7 +2880,10 @@ impl FirstLookApp {
             let a = self.anim_capture.as_mut().unwrap();
             a.settle += 1;
             a.waited += 1;
-            let ready = a.settle >= 3 && self.export_ready(target);
+            // A new step may bring tiles in over a few frames; an orbit
+            // only moves the camera, drawn in full on the next frame.
+            let settle = if a.orbit.is_some() { 1 } else { 3 };
+            let ready = a.settle >= settle && self.export_ready(target);
             let a = self.anim_capture.as_mut().unwrap();
             if !ready && a.waited < 3600 {
                 ctx.request_repaint();

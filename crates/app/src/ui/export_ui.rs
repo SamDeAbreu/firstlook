@@ -25,6 +25,12 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
         let dim = crate::panes::animation_dim(&cf, &free)?;
         Some((p, dim, coords[dim].clone()))
     });
+    let scene =
+        focused.filter(|p| matches!(app.panes.get(p).map(|e| &e.pane), Some(Pane::Scene(_))));
+    if scene.is_none() || anim.is_none() {
+        // Only a 3-D pane orbits; one with nothing to step through must.
+        d.orbit = scene.is_some();
+    }
     let data_ok = matches!(
         focused.and_then(|p| app.panes.get(&p)).map(|e| &e.pane),
         Some(Pane::Map(_) | Pane::Line(_) | Pane::Mesh(_))
@@ -38,7 +44,7 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut d.kind, ExportKind::Image, "Image");
-                ui.add_enabled_ui(anim.is_some(), |ui| {
+                ui.add_enabled_ui(anim.is_some() || scene.is_some(), |ui| {
                     ui.selectable_value(&mut d.kind, ExportKind::Animation, "Animation")
                         .on_disabled_hover_text("The focused pane has no dimension to step through");
                 });
@@ -72,7 +78,36 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                     );
                 }
                 ExportKind::Animation => {
-                    let Some((_, dim, coord)) = &anim else { return };
+                    ui.horizontal(|ui| {
+                        for f in AnimFormat::ALL {
+                            ui.radio_value(&mut d.anim, f, f.label());
+                        }
+                    });
+                    if scene.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.add_enabled_ui(anim.is_some(), |ui| {
+                                ui.radio_value(&mut d.orbit, false, "Step through time");
+                            });
+                            ui.radio_value(&mut d.orbit, true, "Orbit the camera")
+                                .on_hover_text("One full turn around the turn-around point, at the current step and tilt");
+                        });
+                    }
+                    if d.orbit {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut d.orbit_frames).range(8..=720).suffix(" frames"));
+                            ui.label("at");
+                            ui.add(egui::DragValue::new(&mut d.fps).range(1.0..=60.0).speed(0.2).suffix(" frames/s"));
+                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "{:.1}° per frame, {:.1} s for one turn; it loops seamlessly.",
+                                360.0 / d.orbit_frames.max(1) as f32,
+                                d.orbit_frames as f32 / d.fps.max(0.1)
+                            ))
+                            .weak()
+                            .small(),
+                        );
+                    } else if let Some((_, dim, coord)) = &anim {
                     let n = coord.len().max(1);
                     if d.to == usize::MAX {
                         // First use: the first 24 steps.
@@ -80,11 +115,6 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                     }
                     d.to = d.to.min(n - 1);
                     d.from = d.from.min(d.to);
-                    ui.horizontal(|ui| {
-                        for f in AnimFormat::ALL {
-                            ui.radio_value(&mut d.anim, f, f.label());
-                        }
-                    });
                     let label = |i: usize| format!("{} (#{i})", coord.format_index(i, true));
                     ui.label(format!("Steps of {} (dimension {dim})", coord.dim.dim));
                     egui::Grid::new("export-steps").num_columns(3).show(ui, |ui| {
@@ -112,6 +142,7 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                         .weak()
                         .small(),
                     );
+                    }
                 }
                 ExportKind::Data => {
                     ui.horizontal(|ui| {
@@ -148,14 +179,28 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                 &[(d.format.label(), &[d.format.ext()])],
             ),
             ExportKind::Animation => {
-                if let Some((pane, dim, _)) = anim {
-                    let steps: Vec<usize> = (d.from..=d.to).step_by(d.every.max(1)).collect();
+                let job = match (scene, &anim) {
+                    (Some(p), _) if d.orbit => {
+                        Some((p, 0, (0..d.orbit_frames.max(1)).collect(), true))
+                    }
+                    (_, Some((p, dim, _))) => Some((
+                        *p,
+                        *dim,
+                        (d.from..=d.to)
+                            .step_by(d.every.max(1))
+                            .collect::<Vec<usize>>(),
+                        false,
+                    )),
+                    _ => None,
+                };
+                if let Some((pane, dim, steps, orbit)) = job {
                     app.save_dialog(
                         crate::SaveKind::Animation {
                             target,
                             pane,
                             dim,
                             steps,
+                            orbit,
                             format: d.anim,
                             fps: d.fps,
                         },
