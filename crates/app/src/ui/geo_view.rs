@@ -533,7 +533,9 @@ pub fn show(
         .interact_pointer_pos()
         .and_then(|p| index_at(&view, rect, &params, &lut, p));
     super::map_view::cell_menu(ctx, m, resp, at, nx, ny);
+    // In a figure (print) a click selects the panel and nothing else.
     if resp.clicked()
+        && !ctx.print
         && !shift
         && m.tool == super::tools::Tool::Pan
         && ctx.focused

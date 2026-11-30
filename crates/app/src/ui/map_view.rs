@@ -478,7 +478,9 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
     };
     let at = resp.interact_pointer_pos().map(|p| mp.to_index(p));
     cell_menu(ctx, m, &resp, at, nx, ny);
+    // In a figure (print) a click selects the panel and nothing else.
     if resp.clicked()
+        && !ctx.print
         && !shift
         && m.tool == super::tools::Tool::Pan
         && ctx.focused
@@ -881,6 +883,9 @@ pub(crate) fn cell_menu(
     nx: usize,
     ny: usize,
 ) {
+    if ctx.print {
+        return;
+    }
     if resp.secondary_clicked()
         && let Some(i) = at
         && i[0] >= 0.0

@@ -161,7 +161,7 @@ fn timeline(app: &mut FirstLookApp, ui: &mut Ui) {
 
 fn status(app: &mut FirstLookApp, ui: &mut Ui) {
     #[cfg(not(target_arch = "wasm32"))]
-    if !app.remotes.is_empty() {
+    {
         super::remote_ui::status(app, ui);
         ui.separator();
     }

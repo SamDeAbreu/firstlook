@@ -20,7 +20,7 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
 
 ## What works now
 
-- **Files**: NetCDF-3 (classic, 64-bit offset, CDF5), NetCDF-4, and plain HDF5. Open them from the command line, with **Open** (Ctrl+O), by dragging them onto the window, by pasting a path into the top bar, or from **Recent**. You can have several files open at once.
+- **Files**: NetCDF-3 (classic, 64-bit offset, CDF5), NetCDF-4, and plain HDF5. Open them from the command line, with **File → Open local…** (Ctrl+O), by dragging them onto the window, by pasting a path into the top bar, or from **File → Recent**. You can have several files open at once.
 - **Data tree** (left panel): groups, data variables and coordinates, with a search box that also matches attributes. The details pane lists dimensions, shape, dtype, chunk shape, compression filters, uncompressed size, and every variable and global attribute.
 - **CF conventions**: `scale_factor`/`add_offset`, `_FillValue`, `missing_value`, `valid_min`/`valid_max`/`valid_range`, `_Unsigned`, and netCDF's default fill. Time decoding supports every CF calendar (`standard`/`gregorian` with the 1582 switch, `proleptic_gregorian`, `julian`, `noleap`/`365_day`, `all_leap`/`366_day`, `360_day`, `none`), plus time zones and calendar months. Coordinates are found through dimension scoping in groups. Axes are detected from `axis`, `units`, `standard_name` and `positive`, with name heuristics as a fallback. FirstLook also follows `coordinates`, `bounds`, `grid_mapping` and UGRID `mesh` attributes.
 - **Heatmap**: values are uploaded once as a float texture. Normalization and colormap lookup run on the GPU, so changing limits, colormaps or scales costs nothing. Linear, log and symmetric-log scales; discrete levels; bilinear smoothing that never blends missing cells; opacity; min–max, 2–98 % robust, or manual limits; centering on zero.
@@ -99,10 +99,10 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
   - Pick a host from `~/.ssh/config` (with `ProxyJump`, `IdentityFile`, `User`, `Port`) or type `user@host`. One SSH connection carries everything. It authenticates with your SSH agent (OpenSSH agent or Pageant on Windows), key files (OpenSSH or PuTTY `.ppk`, passphrases asked in the app), then keyboard-interactive (Duo, with a **Send Duo Push** button) or a password. Host keys are checked against `~/.ssh/known_hosts`, and new hosts are confirmed in the app.
   - The agent runs on a compute node: FirstLook starts a Slurm job (`srun`, partition, time, memory, CPUs, account), attaches to a job you already have (`srun --jobid=N --overlap`), or, for quick looks, runs on the login node. Queue position and the reason a job is waiting are shown while it starts.
   - If the cluster has no FirstLook, or an older version, the app offers to upload its Linux build to `~/.local/bin` (no root needed). Client and agent check each other's protocol version.
-  - A remote file browser opens on your home directory. Remote files carry a host badge in the Data panel. Open `ssh://host/path/file.nc` from the path bar, or reopen from **Recent**.
+  - A remote file browser opens on your home directory. Remote files carry a host badge in the Data panel. Open `ssh://host/path/file.nc` from the path bar, or reopen from **File → Recent**.
   - Only tiles and series cross the network, compressed (LZ4 with float byte-shuffling, typically half the raw size). The agent builds tiles with its own block cache next to the data, and the data is never copied to your machine.
   - The bottom bar shows the host and round-trip time; the **Remote** menu shows the compute node and Slurm job. The app pings every 5 s and reconnects automatically (with backoff) after a dropped connection or a restarted job. Open files re-attach, and a job that hit its time limit or was preempted is reported as such.
-- **Derived variables** (right-click a variable → **Derive…**, or **Derive** in the top bar):
+- **Derived variables** (right-click a variable → **Derive from …**, or **+ Derive** at the top of the Data panel):
 
   ![The Derive dialog](docs/screenshots/m4-derive-dialog.png)
 
@@ -121,7 +121,7 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
   - **Behaves like a stored variable.** A derived variable appears in the Data panel with a ∂ mark and can be mapped, picked, averaged, linked and derived again. It is computed block by block as you look, so it works on multi-GB files. For remote files it is computed on the cluster.
   - **Plots.** Signed results open in a new pane with a diverging colormap centred on zero.
 - **Non-blocking**: all I/O runs on background threads. Requests nobody needs any more (after a pan, zoom or step) are cancelled, and long series reads show progress and can be cancelled.
-- **Export** (**Export** in the top bar, Ctrl+E): the focused pane or the whole view, every pane as laid out.
+- **Export** (**File → Export view…**, Ctrl+E): the focused pane or the whole view, every pane as laid out.
   - **Images**: PNG, JPEG, WebP, and vector SVG and PDF. In SVG and PDF, axes, text, lines, coastlines, colorbars and annotations are vectors, and the data itself is embedded as an image. Exports are at screen resolution, so maximize the pane (Ctrl+M) or enlarge the window for more pixels.
   - **Animations**: MP4 (H.264) or looping GIF, stepping the focused pane's time (or other) dimension over a range you choose, every n steps, at a frame rate you choose. Each frame waits until every pane has drawn that step fully, and color limits are frozen so colors mean the same in every frame.
   - **Data**: CSV or NetCDF. A map writes the plane it shows at full resolution with its coordinates and attributes, a line plot writes every series, and a mesh pane writes its cells with their centres. For cluster data, this is the only time data is copied to your computer.
@@ -134,12 +134,12 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
   - **Filling it**: the page button in any pane's tab bar (View mode) sends a copy of that pane to the next free cell, with its colormap, limits, projection and zoom. Or click an empty cell and pick a variable in the Data panel. Each panel keeps its own controls (colormap, limits, projection, steps), and its zoom is kept exactly in the export.
   - **Formatting**: each panel's title, x and y labels, colorbar label (automatic from the data until you type one), tick spacing, gridlines, colorbar (right or below, or one **shared** by several panels, which then use the same colors and limits) and legend position. Each line-plot series has its own color, legend label, width, dashes and markers, and the axes can have fixed limits. **Panel letters** are added in reading order: (a), a), a, A or (A), bold or not, outside or inside the frame. **Text and arrows** can go anywhere on the page. **Math** works in axis labels, titles, colorbar labels, legend entries and free text, between dollar signs as in matplotlib: `SST anomaly [$^\circ$C]`, `$\partial T/\partial x$ [K m$^{-1}$]`, `$\frac{\Delta T}{\Delta t}$`. Supported are sub- and superscripts, Greek letters, `\frac`, `\sqrt`, accents (`\bar`, `\hat`, `\vec`, `\dot`, `\tilde`), `\mathrm`/`\mathbf`/`\mathit`/`\text`, spacing and the common symbols (`\partial`, `\nabla`, `\cdot`, `\times`, `\pm`, `\leq`, `\approx`, `\infty`, arrows, …). FirstLook sets it itself, so no TeX installation is needed, and it stays vector in PDF and SVG.
   - **Figure style**: Sans (Liberation Sans, with Arial's metrics) or Serif (Liberation Serif, with Times New Roman's), the sizes of tick labels, axis labels, titles and letters in points, axis and data line widths, tick length and direction (in or out), and colorbar width. Built-in presets (paper sans or serif, compact, slides, poster) apply with one click, and your own can be saved under a name.
-  - **Export** (**Export figure…**) draws the page again at the chosen resolution, without screenshots. PDF and SVG keep text, axes, ticks, coastlines, line plots, legends, letters, text and arrows as vectors, with the fonts embedded. The gridded data, globes and 3-D views are embedded as images at the chosen dpi (600 by default). PNG and TIFF are written at that dpi and record it, so programs know their printed size. The page size is exact (17.8 cm is 17.8 cm).
+  - **Export** (**File → Export figure…**) draws the page again at the chosen resolution, without screenshots. PDF and SVG keep text, axes, ticks, coastlines, line plots, legends, letters, text and arrows as vectors, with the fonts embedded. The gridded data, globes and 3-D views are embedded as images at the chosen dpi (600 by default). PNG and TIFF are written at that dpi and record it, so programs know their printed size. The page size is exact (17.8 cm is 17.8 cm).
 
     ![An exported PDF, rendered back](docs/screenshots/m10-figure-pdf.png)
-  - **Python export** (**Export figure…** → **Python (matplotlib)**) writes `NAME.py`, a commented matplotlib script that rebuilds the figure, and `NAME_data.nc` with exactly what each panel shows. That is map planes at full resolution over the visible extent (thinned to 2000 cells per side at most), line-plot series with their times, each panel's colormap as a 256-color table, and the coastlines. Every axes and colorbar sits where FirstLook put it, with the same fonts, sizes, ticks, limits, labels (math included), legends, letters, text and arrows. Projected maps and globes use cartopy, with the coastlines from the data file, so nothing is downloaded. 3-D views and meshes are embedded as images rendered at the chosen dpi. Run it with `python NAME.py` (it needs numpy, matplotlib, xarray and netCDF4, plus cartopy and shapely for maps). It writes `NAME.pdf` and `NAME.png`, and runs anywhere, without the original files or the cluster. Zoom on projected maps is not carried over (they are shown whole).
+  - **Python export** (**File → Export figure…** → **Python (matplotlib)**) writes `NAME.py`, a commented matplotlib script that rebuilds the figure, and `NAME_data.nc` with exactly what each panel shows. That is map planes at full resolution over the visible extent (thinned to 2000 cells per side at most), line-plot series with their times, each panel's colormap as a 256-color table, and the coastlines. Every axes and colorbar sits where FirstLook put it, with the same fonts, sizes, ticks, limits, labels (math included), legends, letters, text and arrows. Projected maps and globes use cartopy, with the coastlines from the data file, so nothing is downloaded. 3-D views and meshes are embedded as images rendered at the chosen dpi. Run it with `python NAME.py` (it needs numpy, matplotlib, xarray and netCDF4, plus cartopy and shapely for maps). It writes `NAME.pdf` and `NAME.png`, and runs anywhere, without the original files or the cluster. Zoom on projected maps is not carried over (they are shown whole).
   - **Figure files** (**Save…** / **Open…**): a `.firstlook-figure` file keeps the layout, every setting and the data by location, local paths or `ssh://` files on the cluster. Opening one opens the files again and rebuilds the figure, ready to change or to redo with new data. Like views, it never holds data.
-- **Views and links** (**View** in the top bar): save the whole session (open files, derived variables, panes and their layout, steps, colormaps, projections, annotations) as a `.firstlook` file (Ctrl+S), or copy it as a `firstlook://view/…` link to paste into a chat or a notebook. Opening either (double-click, the path bar, or `firstlook LINK`) reopens the same files, recomputes the derived variables and rebuilds the panes. Views hold file locations (local paths or `ssh://host/path`), never data, so whoever opens one needs access to the same files.
+- **Sessions and links** (**File → Share session**): save the whole session (open files, derived variables, panes and their layout, steps, colormaps, projections, annotations) as a `.firstlook` file (Ctrl+S), or copy it as a `firstlook://view/…` link to paste into a chat or a notebook. Opening either (double-click, the path bar, or `firstlook LINK`) reopens the same files, recomputes the derived variables and rebuilds the panes. Views hold file locations (local paths or `ssh://host/path`), never data, so whoever opens one needs access to the same files.
 - **In a web browser** (`firstlook serve PATHS`): the same app, compiled to WebAssembly, served by FirstLook itself next to the data. Maps, globes, line plots, 3-D views and derived variables all work, computed where the files are. Only the files and directories given on the command line can be opened, the server listens on 127.0.0.1 unless told otherwise, and every request must carry the random access token in the address it prints. It needs WebGPU or WebGL 2 (any recent Chrome, Edge, Firefox or Safari). Export, views saved to files and local files are desktop-only.
 
   ![FirstLook in a browser, with a derived variable computed on the server](docs/screenshots/m9-browser.png)
@@ -150,7 +150,7 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
 Prebuilt binaries are attached to GitHub releases (tags `v*`):
 
 - **Windows**: `FirstLook-Setup-VERSION-x86_64.exe`, an installer that needs no administrator rights. It installs for your user only (under `%LOCALAPPDATA%\Programs\FirstLook`), adds a Start menu entry, optionally a desktop icon and **Open with** entries for `.nc`, `.nc4`, `.cdf`, `.h5`, `.hdf5` and `.he5`, and registers `.firstlook` views and `firstlook://` links so they open in FirstLook. Uninstall from Windows Settings → Apps. `firstlook-windows-x86_64.zip` holds the same files for running without installing. Both include the Linux build that FirstLook installs on clusters.
-- **macOS** (Apple Silicon, macOS 11 or later): `firstlook-macos-arm64.zip`, holding `FirstLook.app`. Unzip it and drag it to Applications. It includes the Linux build that FirstLook installs on clusters. File associations and `firstlook://` links are not registered on macOS yet: open files with **Open** or drag them onto the window. On Intel Macs, [build from source](#build-from-source).
+- **macOS** (Apple Silicon, macOS 11 or later): `firstlook-macos-arm64.zip`, holding `FirstLook.app`. Unzip it and drag it to Applications. It includes the Linux build that FirstLook installs on clusters. File associations and `firstlook://` links are not registered on macOS yet: open files with **File → Open local…** or drag them onto the window. On Intel Macs, [build from source](#build-from-source).
 - **Linux**: `firstlook-linux-x86_64.tar.gz`. It is built against glibc 2.28, so it runs on RHEL/Rocky 8 and later without root. [`scripts/bouchet/install.sh`](scripts/bouchet/install.sh) installs it in your home directory (see [the desktop app on Bouchet](#the-desktop-app-on-bouchet)).
 
 Between releases, every CI run on this branch attaches the same files as the artifacts `firstlook-windows-installer`, `firstlook-windows-x86_64`, `firstlook-macos-arm64` and `firstlook-linux-x86_64` (signed in to GitHub: open the run, then **Artifacts**; GitHub wraps each in a zip).
@@ -202,7 +202,7 @@ firstlook serve ~/data/run1 ~/data/obs.nc # show these in a web browser (prints 
 
 | Action | How |
 |---|---|
-| Open files | Ctrl+O, **Open**, drag and drop, or paste a path into the top bar and press Enter |
+| Open files | Ctrl+O, **File → Open local…**, drag and drop, or paste a path into the top bar and press Enter |
 | Plot a variable | Click it in the Data panel |
 | Zoom / pan | Scroll or pinch at the pointer / drag |
 | Reset view | R or double-click (animated) |
@@ -222,21 +222,21 @@ firstlook serve ~/data/run1 ~/data/obs.nc # show these in a web browser (prints 
 | Volume / surface / points | **Plot type** buttons in the controls; drag to orbit, scroll to zoom |
 | Overlay another variable | Right-click it → **Add as an overlay on the focused map**, or **Overlays** in the controls |
 | Play / pause an animation | Space, or the play button in the bottom bar |
-| Derive a variable | Right-click it → **Derive…**, or **Derive** in the top bar |
+| Derive a variable | Right-click it → **Derive from …**, or **+ Derive** in the Data panel |
 | Remove a derived variable | Right-click it → **Remove this derived variable** |
-| Export an image, animation or data | **Export** in the top bar (Ctrl+E) |
-| Save a view / copy a view link | **View → Save view…** (Ctrl+S) / **View → Copy view link** |
+| Export an image, animation or data | **File → Export view…** (Ctrl+E) |
+| Save a session / copy a session link | **File → Share session → Save session…** (Ctrl+S) / **Copy session link** |
 | Open a view | Double-click the `.firstlook` file, open it with Ctrl+O, or paste the link into the path bar |
 | Make a figure for a paper | **Figure** in the top bar; send panes to it with the page button in their tab bars |
-| Export a figure | **Figure** mode → **Export figure…** (PDF, SVG, PNG, TIFF at a chosen dpi) |
+| Export a figure | **File → Export figure…** (PDF, SVG, PNG, TIFF at a chosen dpi, or a Python script) |
 | Connect to a cluster | **Remote** in the top bar → **Connect to remote…** |
-| Browse remote files | **Remote → Browse files** (opens by itself after connecting) |
+| Browse remote files | **File → Open remote…**, or click the connection in the status bar → **Browse files** (opens by itself after connecting) |
 
 ## Use FirstLook on Bouchet from Windows
 
 The steps are the same from a Mac, with two differences: your SSH key and config live in `~/.ssh/` (make the key with the same `ssh-keygen` command in Terminal, and run `ssh-add --apple-use-keychain ~/.ssh/id_ed25519` to keep its passphrase in the keychain), and you install `FirstLook.app` instead of the Windows installer (see [Install](#install)).
 
-FirstLook runs on your laptop and the data stays on Bouchet. The app opens one SSH connection to the login node and starts `firstlook agent` on a compute node through Slurm. The agent reads the files next to the data and sends back only the tiles and series you look at. Nothing is copied to your laptop unless you export it (**Export → Data**).
+FirstLook runs on your laptop and the data stays on Bouchet. The app opens one SSH connection to the login node and starts `firstlook agent` on a compute node through Slurm. The agent reads the files next to the data and sends back only the tiles and series you look at. Nothing is copied to your laptop unless you export it (**File → Export view… → Data**).
 
 Bouchet facts below come from YCRC's documentation ([Bouchet](https://docs.ycrc.yale.edu/clusters/bouchet/), [SSH](https://docs.ycrc.yale.edu/clusters-at-yale/access/ssh/), [MFA](https://docs.ycrc.yale.edu/clusters-at-yale/access/mfa/), [VPN](https://docs.ycrc.yale.edu/clusters-at-yale/access/vpn/)). Check those pages if something has changed. Values in `CAPITALS` are yours to fill in.
 
@@ -267,7 +267,7 @@ Bouchet facts below come from YCRC's documentation ([Bouchet](https://docs.ycrc.
 ### Each session
 
 1. **Off campus, connect to the Yale VPN** first (Cisco AnyConnect/Secure Client to `access.yale.edu`). Without it the connection times out, and FirstLook says so.
-2. **Start FirstLook** and click **Remote → Connect to remote…**.
+2. **Start FirstLook** and click **File → Open remote…**. The connection's state shows in the bottom-right corner of the status bar; click it to browse, reconnect or disconnect.
 3. **Host**: choose `bouchet` from the list.
 4. **Where should the agent run?** Keep *On a compute node: start a Slurm job now*. YCRC allows interactive jobs only in the `devel` partition, which is FirstLook's default. Its limits are 6 hours, 4 CPUs, 60 GB of memory and 2 jobs per user. The defaults (4 hours, 4 CPUs, 16G) fit these. Fill in **Account** only if your group asks you to.
 5. Click **Connect** and answer the prompts in the app:

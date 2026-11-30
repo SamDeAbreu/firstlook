@@ -1,5 +1,5 @@
-//! Top bar: brand, Open / Recent / path field on the left; theme and About
-//! on the right.
+//! Top bar: brand, the File menu and the View / Figure switch on the left;
+//! the path field, theme, cache and About on the right.
 
 use crate::FirstLookApp;
 use crate::icons::{self, Icon};
@@ -28,39 +28,10 @@ pub fn show(app: &mut FirstLookApp, root: &mut Ui) {
                 );
                 ui.add_space(10.0);
                 ui.separator();
+                file_menu(app, ui);
+                ui.separator();
                 mode_switch(app, ui);
                 ui.separator();
-                #[cfg(not(target_arch = "wasm32"))]
-                if icons::button(
-                    ui,
-                    Icon::Open,
-                    Some("Open"),
-                    false,
-                    "Open NetCDF/HDF5 files (Ctrl+O). You can also drop files on the window.",
-                )
-                .clicked()
-                {
-                    app.open_dialog(ui.ctx());
-                }
-                recent_menu(app, ui);
-                #[cfg(not(target_arch = "wasm32"))]
-                super::remote_ui::remote_menu(app, ui);
-                derive_button(app, ui);
-                view_menu(app, ui);
-                #[cfg(not(target_arch = "wasm32"))]
-                if icons::button(
-                    ui,
-                    Icon::Export,
-                    Some("Export"),
-                    app.export_dialog.is_some(),
-                    "Export an image (PNG, JPEG, WebP, SVG, PDF) of a pane or the whole view (Ctrl+E)",
-                )
-                .clicked()
-                {
-                    super::export_ui::open(app);
-                }
-                ui.add_space(6.0);
-                path_field(app, ui);
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icons::button(
@@ -120,47 +91,135 @@ pub fn show(app: &mut FirstLookApp, root: &mut Ui) {
                             egui::Theme::Light
                         });
                     }
+                    ui.add_space(6.0);
+                    // Last, so it takes only the room the buttons leave.
+                    path_field(app, ui);
                 });
             });
         });
 }
 
-fn recent_menu(app: &mut FirstLookApp, ui: &mut Ui) {
+/// File: open local or remote data, recent files, share the session, export.
+fn file_menu(app: &mut FirstLookApp, ui: &mut Ui) {
     let resp = icons::button(
         ui,
-        Icon::Recent,
-        Some("Recent"),
+        Icon::Open,
+        Some("File"),
         false,
-        "Recently opened files",
+        "Open data, share this session, export",
     );
     egui::Popup::menu(&resp).show(|ui| {
-        ui.set_min_width(320.0);
-        if app.settings.recent.is_empty() {
-            ui.label(RichText::new("No recent files yet").weak());
-            return;
-        }
-        let mut open = None;
-        for p in &app.settings.recent {
-            let name = std::path::Path::new(p)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| p.clone());
-            if ui.button(name).on_hover_text(p).clicked() {
-                open = Some(p.clone());
+        ui.set_min_width(240.0);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if ui
+                .add(egui::Button::new("Open local…").shortcut_text("Ctrl+O"))
+                .on_hover_text("Open NetCDF/HDF5 files, saved sessions or figures. You can also drop files on the window.")
+                .clicked()
+            {
+                app.open_dialog(ui.ctx());
+                ui.close();
+            }
+            if ui
+                .button("Open remote…")
+                .on_hover_text("Browse and open files on a remote machine (e.g. Bouchet)")
+                .clicked()
+            {
+                super::remote_ui::open_remote(app);
+                ui.close();
             }
         }
+        ui.menu_button("Recent", |ui| recent_items(app, ui));
         ui.separator();
-        if ui.button("Clear recent files").clicked() {
-            app.settings.recent.clear();
-        }
-        if let Some(p) = open {
-            app.open_path(PathBuf::from(p));
+        ui.menu_button("Share session", |ui| share_items(app, ui));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            ui.separator();
+            if ui
+                .add(egui::Button::new("Export view…").shortcut_text("Ctrl+E"))
+                .on_hover_text("An image (PNG, JPEG, WebP, SVG, PDF) or animation of a pane or the whole view, or its data")
+                .clicked()
+            {
+                super::export_ui::open(app);
+                ui.close();
+            }
+            if ui
+                .button("Export figure…")
+                .on_hover_text("The figure as PDF, SVG, PNG or TIFF at print size, or as a Python (matplotlib) script")
+                .clicked()
+            {
+                app.mode = crate::Mode::Figure;
+                crate::figure::render::open_dialog(app);
+                ui.close();
+            }
         }
     });
 }
 
+fn recent_items(app: &mut FirstLookApp, ui: &mut Ui) {
+    ui.set_min_width(320.0);
+    if app.settings.recent.is_empty() {
+        ui.label(RichText::new("No recent files yet").weak());
+        return;
+    }
+    let mut open = None;
+    for p in &app.settings.recent {
+        let name = std::path::Path::new(p)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| p.clone());
+        if ui.button(name).on_hover_text(p).clicked() {
+            open = Some(p.clone());
+        }
+    }
+    ui.separator();
+    if ui.button("Clear recent files").clicked() {
+        app.settings.recent.clear();
+    }
+    if let Some(p) = open {
+        app.open_path(PathBuf::from(p));
+        ui.close();
+    }
+}
+
+/// Save, open and share the session (files, panes, layout, settings).
+fn share_items(app: &mut FirstLookApp, ui: &mut Ui) {
+    ui.set_min_width(260.0);
+    if ui
+        .button("Copy session link")
+        .on_hover_text("A firstlook://view/… link that reopens these files, panes and settings, for anyone who can open the same files (for cluster data: the same cluster)")
+        .clicked()
+    {
+        app.copy_view_link();
+        ui.close();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if ui
+        .add(egui::Button::new("Save session…").shortcut_text("Ctrl+S"))
+        .clicked()
+    {
+        app.save_dialog(
+            crate::SaveKind::View,
+            "Save this session",
+            "session.firstlook",
+            &[("FirstLook session", &["firstlook"])],
+        );
+        ui.close();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if ui.button("Open session…").clicked() {
+        app.open_dialog(ui.ctx());
+        ui.close();
+    }
+    ui.label(
+        RichText::new("Or paste a session link into the path bar. Sessions name files by location; they never hold data.")
+            .weak()
+            .small(),
+    );
+}
+
 fn path_field(app: &mut FirstLookApp, ui: &mut Ui) {
-    let w = (ui.available_width() - 220.0).clamp(160.0, 520.0);
+    let w = (ui.available_width() - 4.0).clamp(60.0, 520.0);
     let resp = ui.add(
         egui::TextEdit::singleline(&mut app.path_input)
             .hint_text("Path or ssh://host/path, then Enter")
@@ -210,85 +269,6 @@ fn cache_menu(app: &mut FirstLookApp, ui: &mut Ui) {
         if ui.button("Clear caches").on_hover_text("Free all cached data; visible tiles are read again").clicked() {
             app.store.clear();
         }
-    });
-}
-
-/// "Derive" for the selected variable, or the one in the focused map pane.
-fn derive_button(app: &mut FirstLookApp, ui: &mut Ui) {
-    let target = app
-        .selected
-        .clone()
-        .filter(|(_, p)| !p.is_empty())
-        .or_else(|| match app.focused_pane().map(|e| &e.pane) {
-            Some(crate::panes::Pane::Map(m)) => Some((m.dataset, m.var.path.clone())),
-            _ => None,
-        })
-        .filter(|(d, p)| {
-            app.dataset(*d)
-                .and_then(|ds| {
-                    ds.meta
-                        .variable(p)
-                        .map(|v| v.dtype.is_numeric() && v.ndim() > 0)
-                })
-                .unwrap_or(false)
-        });
-    let tip = match &target {
-        Some((_, p)) => format!(
-            "Derive a variable from {}: derivatives, gradient, divergence, vorticity, curl, mean, anomaly, difference, unit conversion",
-            p.trim_start_matches('/')
-        ),
-        None => "Select a variable to derive from".to_string(),
-    };
-    let resp = ui.add_enabled_ui(target.is_some(), |ui| {
-        icons::button(ui, Icon::Derive, Some("Derive"), app.derive.is_some(), &tip)
-    });
-    if resp.inner.clicked()
-        && let Some((d, p)) = target
-    {
-        app.open_derive(d, &p);
-    }
-    resp.response.on_disabled_hover_text(tip);
-}
-
-/// Save, open and share views (files, panes, layout, settings).
-fn view_menu(app: &mut FirstLookApp, ui: &mut Ui) {
-    let resp = icons::button(
-        ui,
-        Icon::Link,
-        Some("View"),
-        false,
-        "Save this view, or share it as a link that reopens the same files, panes and settings",
-    );
-    egui::Popup::menu(&resp).show(|ui| {
-        ui.set_min_width(260.0);
-        if ui
-            .button("Copy view link")
-            .on_hover_text("A firstlook://view/… link to this view, for anyone who can open the same files (for cluster data: the same cluster)")
-            .clicked()
-        {
-            app.copy_view_link();
-            ui.close();
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if ui.button("Save view…  (Ctrl+S)").clicked() {
-            app.save_dialog(
-                crate::SaveKind::View,
-                "Save this view",
-                "view.firstlook",
-                &[("FirstLook view", &["firstlook"])],
-            );
-            ui.close();
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if ui.button("Open view…").clicked() {
-            app.open_dialog(ui.ctx());
-            ui.close();
-        }
-        ui.label(
-            RichText::new("Or paste a view link into the path bar. Views name files by location; they never hold data.")
-                .weak()
-                .small(),
-        );
     });
 }
 

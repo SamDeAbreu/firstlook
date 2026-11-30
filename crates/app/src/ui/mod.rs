@@ -51,10 +51,17 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
             .frame(widgets::side_frame(ui))
             .show(ui, |ui| {
                 if figure_mode {
+                    band(ui, "On the page", "placement, labels, axes, style");
                     egui::ScrollArea::vertical()
                         .id_salt("fig_panel_controls")
-                        .max_height(ui.available_height() * 0.62)
+                        .max_height(ui.available_height() * 0.6)
                         .show(ui, |ui| crate::figure::ui::panel_controls(app, ui));
+                    ui.add_space(10.0);
+                    band(
+                        ui,
+                        "Data in the panel",
+                        "variable, colormap, slices, series",
+                    );
                 }
                 controls::show(app, ui)
             });
@@ -123,4 +130,32 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
         remote_ui::prompts(app, &ctx);
     }
     widgets::drop_overlay(&ctx);
+}
+
+/// A tinted heading strip that separates the two halves of the right panel
+/// in Figure mode (how a panel sits on the page; what data it shows).
+fn band(ui: &mut egui::Ui, title: &str, what: &str) {
+    let dark = ui.visuals().dark_mode;
+    let accent = if dark {
+        crate::theme::ACCENT_LIGHT
+    } else {
+        crate::theme::ACCENT
+    };
+    egui::Frame::new()
+        .fill(accent.gamma_multiply(if dark { 0.22 } else { 0.12 }))
+        .stroke(egui::Stroke::new(1.0, accent.gamma_multiply(0.6)))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(title)
+                        .strong()
+                        .color(ui.visuals().strong_text_color()),
+                );
+                ui.label(egui::RichText::new(what).small().weak());
+            });
+        });
+    ui.add_space(4.0);
 }

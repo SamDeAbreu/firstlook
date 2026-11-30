@@ -1124,16 +1124,6 @@ fn toolbar(app: &mut FirstLookApp, ui: &mut Ui) {
             app.figure.selected = None;
             app.figure.item = None;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            ui.separator();
-            if ui
-                .button(RichText::new("Export figure…").strong())
-                .clicked()
-            {
-                super::render::open_dialog(app);
-            }
-        }
     });
     ui.add_space(2.0);
 }

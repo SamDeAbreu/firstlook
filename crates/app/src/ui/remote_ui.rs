@@ -86,70 +86,108 @@ fn dot(ui: &mut Ui, color: Color32) {
     ui.painter().circle_filled(r.center(), 4.0, color);
 }
 
-/// Top-bar "Remote" button and its menu.
-pub fn remote_menu(app: &mut FirstLookApp, ui: &mut Ui) {
-    let any = !app.remotes.is_empty();
-    let resp = icons::button(
-        ui,
-        Icon::Remote,
-        Some("Remote"),
-        any,
-        "Connect to a remote machine (e.g. Bouchet) and browse its files",
-    );
-    if !any && resp.clicked() {
-        app.show_connect = true;
+/// File → Open remote…: the file browser of a connected machine, or the
+/// connect dialog when there is none.
+pub fn open_remote(app: &mut FirstLookApp) {
+    match app
+        .remotes
+        .iter()
+        .find(|c| matches!(c.state(), ConnState::Connected))
+        .map(|c| c.id)
+    {
+        Some(id) => app.open_browser(id),
+        None => app.show_connect = true,
+    }
+}
+
+/// The connection indicator in the bottom bar; clicking it opens the
+/// connections menu (browse, reconnect, disconnect, connect another).
+pub fn status(app: &mut FirstLookApp, ui: &mut Ui) {
+    let (col, short, long) = match app.remotes.first() {
+        None => (
+            ui.visuals().weak_text_color(),
+            "No remote".to_string(),
+            "Not connected to a remote machine. Click to connect.".to_string(),
+        ),
+        Some(c) => {
+            let (col, text) = state_text(c);
+            let mut short = match c.state() {
+                ConnState::Connected => c
+                    .session()
+                    .map(|s| {
+                        let mut t = c.label();
+                        if let Some(j) = &s.info.slurm_job {
+                            t.push_str(&format!(" · job {j}"));
+                        }
+                        if let Some(d) = s.rtt() {
+                            t.push_str(&format!(" · {:.0} ms", d.as_secs_f64() * 1000.0));
+                        }
+                        t
+                    })
+                    .unwrap_or_else(|| c.label()),
+                _ => format!("{} …", c.label()),
+            };
+            if app.remotes.len() > 1 {
+                short.push_str(&format!(" +{}", app.remotes.len() - 1));
+            }
+            (col, short, text)
+        }
+    };
+    // Right-to-left layout: the dot ends up left of the text.
+    let resp = ui
+        .add(egui::Button::new(RichText::new(short).small()).frame(false))
+        .on_hover_text(format!("{long}\nClick for connection options"));
+    dot(ui, col);
+    if app.remotes.is_empty() {
+        if resp.clicked() {
+            app.show_connect = true;
+        }
         return;
     }
     let mut action: Option<(u64, &'static str)> = None;
-    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-        ui.set_min_width(340.0);
-        for c in &app.remotes {
-            let (col, text) = state_text(c);
-            ui.horizontal(|ui| {
-                dot(ui, col);
-                ui.label(RichText::new(c.label()).strong());
-            });
-            ui.label(RichText::new(text).small());
-            ui.horizontal(|ui| {
-                if matches!(c.state(), ConnState::Connected) && ui.button("Browse files").clicked() {
-                    action = Some((c.id, "browse"));
-                }
-                if matches!(c.state(), ConnState::Failed(_) | ConnState::Closed) && ui.button("Reconnect").on_hover_text("Connect again with the same settings (a new Slurm job when using srun)").clicked() {
-                    action = Some((c.id, "reconnect"));
-                }
-                if ui.button("Disconnect").on_hover_text("Stop the agent (ends its Slurm step) and close SSH").clicked() {
-                    action = Some((c.id, "close"));
-                }
-            });
-            ui.separator();
-        }
-        if ui.button("Connect to remote…").clicked() {
-            action = Some((0, "new"));
-        }
-    });
+    egui::Popup::menu(&resp)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_min_width(340.0);
+            for c in &app.remotes {
+                let (col, text) = state_text(c);
+                ui.horizontal(|ui| {
+                    dot(ui, col);
+                    ui.label(RichText::new(c.label()).strong());
+                });
+                ui.label(RichText::new(text).small());
+                ui.horizontal(|ui| {
+                    if matches!(c.state(), ConnState::Connected) && ui.button("Browse files").clicked() {
+                        action = Some((c.id, "browse"));
+                    }
+                    if matches!(c.state(), ConnState::Failed(_) | ConnState::Closed)
+                        && ui
+                            .button("Reconnect")
+                            .on_hover_text("Connect again with the same settings (a new Slurm job when using srun)")
+                            .clicked()
+                    {
+                        action = Some((c.id, "reconnect"));
+                    }
+                    if ui
+                        .button("Disconnect")
+                        .on_hover_text("Stop the agent (ends its Slurm step) and close SSH")
+                        .clicked()
+                    {
+                        action = Some((c.id, "close"));
+                    }
+                });
+                ui.separator();
+            }
+            if ui.button("Connect to another machine…").clicked() {
+                action = Some((0, "new"));
+            }
+        });
     match action {
         Some((_, "new")) => app.show_connect = true,
         Some((id, "browse")) => app.open_browser(id),
         Some((id, "reconnect")) => app.reconnect(id),
         Some((id, "close")) => app.disconnect(id),
         _ => {}
-    }
-}
-
-/// Compact status for the bottom bar.
-pub fn status(app: &mut FirstLookApp, ui: &mut Ui) {
-    for c in &app.remotes {
-        let (col, text) = state_text(c);
-        let short = match c.state() {
-            ConnState::Connected => c
-                .session()
-                .and_then(|s| s.rtt())
-                .map(|d| format!("{} {:.0} ms", c.label(), d.as_secs_f64() * 1000.0))
-                .unwrap_or_else(|| c.label()),
-            _ => format!("{} …", c.label()),
-        };
-        ui.label(RichText::new(short).small()).on_hover_text(text);
-        dot(ui, col);
     }
 }
 
