@@ -3,15 +3,31 @@
  "app_version": "",
  "datasets": [
   {
-   "location": "@DATA@/era_winds.nc",
-   "derived": []
+   "location": "@DATA@/eraint_uvz.nc",
+   "derived": [
+    {
+     "name": "vorticity",
+     "op": {
+      "Vorticity": {
+       "u": "/u",
+       "v": "/v",
+       "axes": {
+        "x": "longitude",
+        "y": "latitude",
+        "z": null
+       },
+       "accuracy": 4
+      }
+     }
+    }
+   ]
   }
  ],
  "panes": [
   {
    "Map": {
     "dataset": 0,
-    "var": "/wind_speed",
+    "var": "/u",
     "x_dim": 3,
     "y_dim": 2,
     "indices": [
@@ -44,30 +60,30 @@
     "graticule": false,
     "lock_aspect": true,
     "overlays": [],
-    "linked": false
+    "linked": true
    }
   },
   {
    "Map": {
     "dataset": 0,
-    "var": "/wind_speed",
+    "var": "/vorticity",
     "x_dim": 3,
     "y_dim": 2,
     "indices": [
-     1,
+     0,
      0,
      0,
      0
     ],
     "color": {
-     "cmap": "amber",
+     "cmap": "curl",
      "reversed": false,
      "norm": "Linear",
      "linthresh": 1.0,
      "limits": "Manual",
      "manual": [
-      0,
-      75
+      -4e-05,
+      4e-05
      ],
      "symmetric": false,
      "levels": 0,
@@ -83,7 +99,7 @@
     "graticule": false,
     "lock_aspect": true,
     "overlays": [],
-    "linked": false
+    "linked": true
    }
   }
  ],

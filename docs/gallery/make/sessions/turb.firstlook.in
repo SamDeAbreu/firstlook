@@ -4,7 +4,22 @@
  "datasets": [
   {
    "location": "@DATA@/turbulence.nc",
-   "derived": []
+   "derived": [
+    {
+     "name": "vorticity_gradient",
+     "op": {
+      "GradientMagnitude": {
+       "var": "/vorticity",
+       "axes": {
+        "x": "x",
+        "y": "y",
+        "z": null
+       },
+       "accuracy": 4
+      }
+     }
+    }
+   ]
   }
  ],
  "panes": [
@@ -41,10 +56,60 @@
     "overlays": [],
     "linked": true
    }
+  },
+  {
+   "Map": {
+    "dataset": 0,
+    "var": "/vorticity_gradient",
+    "x_dim": 2,
+    "y_dim": 1,
+    "indices": [
+     0,
+     0,
+     0
+    ],
+    "color": {
+     "cmap": "inferno",
+     "reversed": false,
+     "norm": "Linear",
+     "linthresh": 1.0,
+     "limits": "Manual",
+     "manual": [
+      0,
+      140
+     ],
+     "symmetric": false,
+     "levels": 0,
+     "smooth": true,
+     "opacity": 1.0
+    },
+    "projection": null,
+    "coastlines": false,
+    "graticule": false,
+    "lock_aspect": true,
+    "overlays": [],
+    "linked": true
+   }
   }
  ],
  "layout": {
-  "Pane": 0
+  "Linear": {
+   "horizontal": true,
+   "children": [
+    [
+     {
+      "Pane": 0
+     },
+     0.5
+    ],
+    [
+     {
+      "Pane": 1
+     },
+     0.5
+    ]
+   ]
+  }
  },
  "focused": 0,
  "annotations": []

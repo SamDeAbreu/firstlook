@@ -4,9 +4,12 @@
 Usage: prepare_data.py WORKDIR
 
 Real data, from https://github.com/pydata/xarray-data:
-  ersst.nc      NOAA ERSSTv5 monthly SST, its 1981-2010 anomaly, and the
-                anomaly averaged over 2°S-2°N (for the equatorial Hovmöller).
-  era_winds.nc  ERA-Interim monthly u, v, z, plus wind speed.
+  ersst.nc        NOAA ERSSTv5 monthly SST and its anomaly from the 1981-2010
+                  monthly climatology (the one step done outside FirstLook).
+  eraint_uvz.nc   ERA-Interim monthly u, v, z, used as downloaded.
+Everything else the gallery shows (the Niño 3.4 index, the equatorial
+section, vorticity, the vorticity gradient) is derived in FirstLook, from
+the definitions in the session files.
 Synthetic data, made by the scripts beside this one:
   hurricane.nc   an idealized hurricane, radar reflectivity in 3-D (fast).
   turbulence.nc  decaying 2-D turbulence, 384² (about 10 minutes).
@@ -18,7 +21,6 @@ import subprocess
 import sys
 import urllib.request
 
-import numpy as np
 import xarray as xr
 
 BASE = "https://raw.githubusercontent.com/pydata/xarray-data/master/"
@@ -47,30 +49,8 @@ def ersst(work):
         "units": "degC",
         "long_name": "sea surface temperature anomaly (from 1981-2010)",
     }
-    band = o.sst_anomaly.sel(lat=slice(2, -2), lon=slice(120, 280)).mean("lat")
-    band = band.rename({"lon": "lon_pacific"})
-    band.lon_pacific.attrs = {"units": "degrees_east", "long_name": "longitude"}
-    band.attrs = {
-        "units": "degC",
-        "long_name": "equatorial Pacific SST anomaly (2°S–2°N)",
-    }
-    o["equatorial_pacific"] = band.astype("f4")
     o.attrs["title"] = "NOAA ERSSTv5 monthly sea surface temperature and anomaly"
     o.to_netcdf(out, encoding={k: {"zlib": True} for k in o.data_vars})
-    print("wrote", out)
-
-
-def era_winds(work):
-    out = os.path.join(work, "era_winds.nc")
-    if os.path.exists(out):
-        return
-    e = xr.open_dataset(fetch("eraint_uvz.nc", work))
-    ws = np.hypot(e.u, e.v).astype("f4")
-    ws.attrs = {"units": "m s-1", "long_name": "wind speed"}
-    e["wind_speed"] = ws
-    for v in ["u", "v", "z"]:
-        e[v].encoding.pop("_FillValue", None)
-    e.to_netcdf(out)
     print("wrote", out)
 
 
@@ -87,7 +67,7 @@ def main():
     work = os.path.abspath(sys.argv[1])
     os.makedirs(work, exist_ok=True)
     ersst(work)
-    era_winds(work)
+    fetch("eraint_uvz.nc", work)
     synthetic(work, "hurricane.py", "hurricane.nc")
     synthetic(work, "turbulence.py", "turbulence.nc")
     # Session and figure files with this data folder filled in.

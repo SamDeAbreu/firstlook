@@ -7,7 +7,27 @@
   "datasets": [
    {
     "location": "@DATA@/ersst.nc",
-    "derived": []
+    "derived": [
+     {
+      "name": "equator",
+      "op": {
+       "Section": {
+        "var": "/sst_anomaly",
+        "x_dim": "lon",
+        "y_dim": "lat",
+        "a": [
+         60.5,
+         44.5
+        ],
+        "b": [
+         140.5,
+         44.5
+        ],
+        "n": 161
+       }
+      }
+     }
+    ]
    }
   ],
   "panes": [
@@ -103,7 +123,7 @@
    {
     "Map": {
      "dataset": 0,
-     "var": "/equatorial_pacific",
+     "var": "/equator",
      "x_dim": 1,
      "y_dim": 0,
      "indices": [
@@ -216,7 +236,7 @@
     "colorbar": false,
     "colorbar_below": false,
     "title": "Equator",
-    "x_label": "Longitude [$^\\circ$E]",
+    "x_label": "Distance from 120$^\\circ$E [km]",
     "y_label": "",
     "colorbar_label": null,
     "x_step": null,

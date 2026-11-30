@@ -4,7 +4,27 @@
  "datasets": [
   {
    "location": "@DATA@/ersst.nc",
-   "derived": []
+   "derived": [
+    {
+     "name": "equator",
+     "op": {
+      "Section": {
+       "var": "/sst_anomaly",
+       "x_dim": "lon",
+       "y_dim": "lat",
+       "a": [
+        60.5,
+        44.5
+       ],
+       "b": [
+        140.5,
+        44.5
+       ],
+       "n": 161
+      }
+     }
+    }
+   ]
   }
  ],
  "panes": [
@@ -100,7 +120,7 @@
   {
    "Map": {
     "dataset": 0,
-    "var": "/equatorial_pacific",
+    "var": "/equator",
     "x_dim": 1,
     "y_dim": 0,
     "indices": [

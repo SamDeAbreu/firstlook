@@ -6,7 +6,7 @@ after the UI changes. The pictures in `docs/gallery/` come from the app itself.
 | Gallery file | Data | Session | Made by |
 |---|---|---|---|
 | `el-nino.webp` | `ersst.nc` (real) | `enso.firstlook` | `capture.sh WORK el-nino` |
-| `jet-stream-globe.webp` | `era_winds.nc` (real) | `jets.firstlook` | `capture.sh WORK globe` |
+| `jet-stream-globe.webp` | `eraint_uvz.nc` (real) | `jets.firstlook` | `capture.sh WORK globe` |
 | `hurricane-volume.webp` | `hurricane.nc` (synthetic) | `hurricane-orbit.firstlook` | `capture.sh WORK hurricane` (the app's orbit export) |
 | `turbulence.webp` | `turbulence.nc` (synthetic) | `turb.firstlook` | `capture.sh WORK turbulence` |
 | `el-nino-panes.webp`, `hurricane-panes.webp` | as above | `enso.firstlook`, `hurricane.firstlook` | `capture.sh WORK stills` |
@@ -22,8 +22,12 @@ from milestone 7.
   and figure files there with `WORK` filled in.
   - Real data: NOAA ERSSTv5 and ERA-Interim samples from
     [pydata/xarray-data](https://github.com/pydata/xarray-data).
-  - Derived from them: the SST anomaly from 1981–2010, the equatorial
-    Pacific band and wind speed.
+  - The one step done outside FirstLook: the SST anomaly from the 1981–2010
+    monthly climatology. FirstLook can subtract a mean, but not a
+    month-by-month climatology.
+  - Everything else is derived in FirstLook from definitions in the session
+    files: the Niño 3.4 index, the equatorial section, vorticity and the
+    vorticity gradient.
 - `hurricane.py`, `turbulence.py`: the synthetic data. The turbulence run
   takes about 10 minutes.
 - `sessions/*.in`: the exact views. They are FirstLook session and figure
