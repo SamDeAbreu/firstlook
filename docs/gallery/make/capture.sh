@@ -153,8 +153,12 @@ turbulence() {
 figure() {
   rm -f "$OUT"/*.png
   start "$WORK/enso-figure.firstlook-figure"
-  echo "In the app: File → Export figure…, PNG, Save (written to $OUT)."
-  echo "Waiting for a PNG in $OUT…"
+  sleep 3
+  xdotool mousemove 163 18 click 1; sleep 2         # UI position: File
+  xdotool mousemove 190 214; sleep 1; xdotool click 1; sleep 3   # UI position: Export figure…
+  xdotool mousemove 950 112 click 1; sleep 1        # UI position: PNG
+  xdotool mousemove 775 198 click 1                 # UI position: Save…
+  echo "Waiting for the PNG in $OUT (or click File → Export figure… → PNG → Save yourself)…"
   until ls "$OUT"/*.png >/dev/null 2>&1; do sleep 2; done
   sleep 2
   python3 -c "

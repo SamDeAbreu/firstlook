@@ -21,6 +21,7 @@
 </p>
 
 **The 1997–98 El Niño, month by month.** One NetCDF file of monthly sea surface temperature anomalies (NOAA ERSSTv5, 1970–2021) open in FirstLook. Three linked panes step through time together:
+
 - The anomaly on an Equal Earth map.
 - The **Niño 3.4 index**, which FirstLook computes as the area mean over 5°S–5°N, 170°–120°W in every month. The vertical marker shows the month on screen.
 - A **section along the equator**, 120°E–80°W, which FirstLook samples from the map at every month. The warm water sweeping east is El Niño.

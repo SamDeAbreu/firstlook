@@ -9,7 +9,7 @@ after the UI changes. The pictures in `docs/gallery/` come from the app itself.
 | `jet-stream-globe.webp` | `eraint_uvz.nc` (real) | `jets.firstlook` | `capture.sh WORK globe` |
 | `hurricane-volume.webp` | `hurricane.nc` (synthetic) | `hurricane.firstlook` | `capture.sh WORK hurricane` (the app's orbit export) |
 | `turbulence.webp` | `turbulence.nc` (synthetic) | `turb.firstlook` | `capture.sh WORK turbulence` |
-| `figure-el-nino.png` | `ersst.nc` | `enso-figure.firstlook-figure` | `capture.sh WORK figure` (you click Export) |
+| `figure-el-nino.png` | `ersst.nc` | `enso-figure.firstlook-figure` | `capture.sh WORK figure` |
 
 The MPAS screenshot in the gallery is `docs/screenshots/m7-mpas-vorticity.png`
 from milestone 7.
@@ -80,7 +80,7 @@ from milestone 7.
 - A few steps click at fixed positions, marked `UI position` in
   `capture.sh`:
   - the path bar, in the globe step;
-  - the File menu and the Export dialog, in the hurricane step.
+  - the File menu and the Export dialogs, in the hurricane and figure steps.
 
   If those controls move, take a screenshot and update the coordinates:
 

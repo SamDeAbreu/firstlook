@@ -236,7 +236,7 @@
     "colorbar": false,
     "colorbar_below": false,
     "title": "Equator",
-    "x_label": "Distance from 120$^\\circ$E [km]",
+    "x_label": "km from 120$^\\circ$E",
     "y_label": "",
     "colorbar_label": null,
     "x_step": null,
