@@ -701,7 +701,7 @@ pub fn margins(style: &FigStyle, frame: Frame, bar: BarSpace, title: f32) -> [f3
         ),
         _ => (2.0, 2.0, 2.0, 2.0),
     };
-    let bar_ticks = style.tick_len_pt + 2.0;
+    let bar_ticks = style.tick_len_pt + style.tick_pad_pt;
     match bar {
         BarSpace::Right => r += 4.0 + style.colorbar_pt + bar_ticks + style.tick_pt * 2.9 + label,
         BarSpace::Below => b += 6.0 + style.colorbar_pt + bar_ticks + style.tick_pt * 1.25 + label,
@@ -894,19 +894,23 @@ pub struct BarSpec<'a> {
     pub step: Option<f64>,
 }
 
-/// Where a colorbar goes beside `along` (right of it, or below it).
-pub fn bar_rect(along: Rect, below: bool, style: &FigStyle, z: f32) -> Rect {
+/// Where a colorbar goes beside `along` (right of it, or below it). Below
+/// a panel with axes it clears the x tick labels and axis label; below a
+/// bare one (projected map, globe, 3-D view) it sits just under the data.
+pub fn bar_rect(along: Rect, below: bool, axes: bool, style: &FigStyle, z: f32) -> Rect {
     let w = style.colorbar_pt * z;
     if below {
-        let top = along.bottom()
-            + if style.ticks_inward {
+        let labels = if axes {
+            let ticks = if style.ticks_inward {
                 style.tick_pad_pt
             } else {
                 style.tick_len_pt + style.tick_pad_pt
-            } * z
-            + style.tick_pt * 1.25 * z
-            + (style.label_pt * 1.2 + style.label_pad_pt) * z
-            + 6.0 * z;
+            };
+            ticks + style.tick_pt * 1.25 + style.label_pt * 1.2 + style.label_pad_pt
+        } else {
+            0.0
+        };
+        let top = along.bottom() + (labels + 6.0) * z;
         Rect::from_min_size(pos2(along.left(), top), vec2(along.width(), w))
     } else {
         Rect::from_min_size(
@@ -916,16 +920,18 @@ pub fn bar_rect(along: Rect, below: bool, style: &FigStyle, z: f32) -> Rect {
     }
 }
 
-/// A colorbar beside `along` (right of it, or below it when `below`).
+/// A colorbar beside `along` (right of it, or below it when `below`);
+/// `axes` when `along` has axes drawn around it.
 pub fn draw_colorbar(
     painter: &egui::Painter,
     along: Rect,
     below: bool,
+    axes: bool,
     style: &FigStyle,
     z: f32,
     spec: &BarSpec,
 ) {
-    let bar = bar_rect(along, below, style, z);
+    let bar = bar_rect(along, below, axes, style, z);
     // The gradient: one quad per step.
     let steps = 128;
     let mut mesh = egui::Mesh::default();

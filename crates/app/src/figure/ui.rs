@@ -349,6 +349,7 @@ pub fn draw_page(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, editing: boo
                 &deco,
                 framed,
                 spaces[i] == BarSpace::Below,
+                frame_of(&entry.pane) == Frame::Axes,
                 style,
                 z,
                 &BarSpec {
@@ -382,10 +383,17 @@ pub fn draw_page(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, editing: boo
             continue;
         };
         let label = b.label.clone().unwrap_or_else(|| bar_label(&entry.pane));
+        let axes = b.panels.iter().any(|&i| {
+            fig.panels
+                .get(i)
+                .and_then(|p| app.panes.get(&p.pane))
+                .is_some_and(|e| frame_of(&e.pane) == Frame::Axes)
+        });
         draw_colorbar(
             &painter,
             union,
             b.below,
+            axes,
             style,
             z,
             &BarSpec {

@@ -230,8 +230,8 @@ impl Ctx<'_> {
         }
     }
 
-    fn colorbar(&mut self, mappable: &str, along: Rect, below: bool, label: &str) {
-        let r = bar_rect(along, below, &self.fig.style, 1.0);
+    fn colorbar(&mut self, mappable: &str, along: Rect, below: bool, axes: bool, label: &str) {
+        let r = bar_rect(along, below, axes, &self.fig.style, 1.0);
         let fr = frac(r, self.page);
         self.line(format!("cax = fig.add_axes({fr})"));
         self.line(format!(
@@ -333,7 +333,8 @@ pub fn plan(
                 .colorbar_label
                 .clone()
                 .unwrap_or_else(|| super::ui::bar_label(&entry.pane));
-            body.colorbar(m, frame, spaces[i] == BarSpace::Below, &label);
+            let axes = super::frame_of(&entry.pane) == super::Frame::Axes;
+            body.colorbar(m, frame, spaces[i] == BarSpace::Below, axes, &label);
         }
     }
     // Shared colorbars.
@@ -358,7 +359,13 @@ pub fn plan(
         });
         body.line("");
         body.line("# ---- Shared colorbar ----");
-        body.colorbar(&m, union, b.below, &label);
+        let axes = b.panels.iter().any(|&i| {
+            fig.panels
+                .get(i)
+                .and_then(|p| app.panes.get(&p.pane))
+                .is_some_and(|e| super::frame_of(&e.pane) == super::Frame::Axes)
+        });
+        body.colorbar(&m, union, b.below, axes, &label);
     }
     // Letters, text and arrows.
     let pt = |v: f32| format!("{v:.2}");

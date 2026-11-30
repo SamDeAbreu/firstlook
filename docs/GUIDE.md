@@ -1,0 +1,176 @@
+# FirstLook user guide
+
+Everything FirstLook does, and how. For installing it see [INSTALL.md](INSTALL.md); for working on Yale's Bouchet cluster see [BOUCHET.md](BOUCHET.md).
+
+## Features
+
+- **Files**: NetCDF-3 (classic, 64-bit offset, CDF5), NetCDF-4, and plain HDF5. Open them from the command line, with **File → Open local…** (Ctrl+O), by dragging them onto the window, by pasting a path into the top bar, or from **File → Recent**. You can have several files open at once.
+- **Data tree** (left panel): groups, data variables and coordinates, with a search box that also matches attributes. The details pane lists dimensions, shape, dtype, chunk shape, compression filters, uncompressed size, and every variable and global attribute.
+- **CF conventions**: `scale_factor`/`add_offset`, `_FillValue`, `missing_value`, `valid_min`/`valid_max`/`valid_range`, `_Unsigned`, and netCDF's default fill. Time decoding supports every CF calendar (`standard`/`gregorian` with the 1582 switch, `proleptic_gregorian`, `julian`, `noleap`/`365_day`, `all_leap`/`366_day`, `360_day`, `none`), plus time zones and calendar months. Coordinates are found through dimension scoping in groups. Axes are detected from `axis`, `units`, `standard_name` and `positive`, with name heuristics as a fallback. FirstLook also follows `coordinates`, `bounds`, `grid_mapping` and UGRID `mesh` attributes.
+- **Heatmap**: values are uploaded once as a float texture. Normalization and colormap lookup run on the GPU, so changing limits, colormaps or scales costs nothing. Linear, log and symmetric-log scales; discrete levels; bilinear smoothing that never blends missing cells; opacity; min–max, 2–98 % robust, or manual limits; centering on zero.
+- **Sensible defaults**: the most interesting variable is plotted on open. Longitude/latitude become X/Y, geographic grids keep their aspect ratio, latitude points north whatever its storage order, and time is the dimension you step through.
+- **Navigation**: scroll or pinch to zoom at the pointer, drag to pan, double-click or **R** for an animated reset. **Left/Right** step time and **Up/Down** step the next dimension (such as level).
+- **Hover card**: the value with units and a color swatch, plus every coordinate (decoded dates, °N/°S, °E/°W, pressure levels with units).
+- **Colorbar**: a floating colorbar with editable limits. Click the bar for the colormap picker.
+- **270 colormaps** sampled from their original packages: matplotlib (with ColorBrewer, viridis and turbo), cmocean, Crameri's Scientific Colour Maps, CMasher and colorcet (CET). The picker has search, a source filter and sequential/diverging/cyclic/qualitative tabs. Any map can be reversed. Sources and licenses are in [crates/render/assets/COLORMAPS.md](../crates/render/assets/COLORMAPS.md) and the About dialog.
+- **Map projections and globe** for longitude/latitude grids (**Map** section, or **Globe** under Plot type):
+
+  ![Equal Earth projection](screenshots/m5-equal-earth.png)
+
+  - **Projections:** Plate Carrée, Mercator, Equal Earth, Mollweide, Lambert azimuthal equal-area, north and south polar stereographic, and an orthographic globe.
+  - **Drawing:** the GPU inverse-projects every pixel and looks up the data cell through the grid's own coordinates, so uneven grids (Gaussian latitudes) and any longitude convention (0–360 or −180–180) line up exactly.
+  - **Overlays:** Natural Earth coastlines (public domain, 1:110m and 1:50m when zoomed in) and a graticule. Coastlines also show on unprojected lon/lat maps.
+  - **Navigation:** drag to pan, or to turn the globe and azimuthal views; scroll to zoom; double-click to reset. You can also set the centre longitude and latitude directly.
+  - **Interaction:** hover values, point picks, area means and markers all work through the projection.
+- **Any grid on a globe** (**Globe** under Plot type, from a flat map that is not on longitude/latitude). A grid with a CF `grid_mapping` is placed by it: polar stereographic, Lambert conformal conic, Mercator, transverse Mercator, Lambert azimuthal equal-area and Albers equal-area (on the mapping's ellipsoid), oblique stereographic and orthographic (spherical), and rotated-pole grids (whose rotated longitude/latitude are no longer mistaken for true ones). Each cell is then drawn like a curvilinear grid's, with coastlines, in any projection. A grid with no geography (an idealized box in km, or bare indices) is stretched over the sphere instead, x around and y pole to pole, with a notice that positions there mean nothing geographically. **Heatmap** goes back to the flat grid.
+- **Curvilinear and unstructured grids**, plotted automatically when a variable lives on one:
+
+  ![A ROMS ocean grid (curvilinear) with the hover card](screenshots/m7-roms-curvilinear.png)
+
+  | Grid | Recognised by | Examples |
+  |---|---|---|
+  | Curvilinear | 2-D longitude/latitude in `coordinates` | ROMS, NEMO, WRF, RASM, rotated-pole and tripolar ocean grids |
+  | Cubed sphere | six square tiles of longitude/latitude (`nf × Ydim × Xdim`) | FV3, GEOS |
+  | UGRID | a `mesh` topology with face–node connectivity | FESOM, ADCIRC, SCHISM, xugrid output |
+  | MPAS | `lonCell`, `verticesOnCell`, `nEdgesOnCell`, … | MPAS-Atmosphere, MPAS-Ocean |
+  | Cell bounds | 1-D longitude/latitude with 2-D `bounds` | ICON, CF cell-bounds files |
+
+  - **Drawing:** every cell is drawn as its own polygon on the GPU, through any projection or the globe. Missing cells are transparent, cells crossing the antimeridian or covering a pole are handled, and cubed-sphere tiles meet without seams.
+  - **Large grids:** curvilinear grids above 2 million cells are thinned for display only.
+  - **Interaction:** hover shows the value, position and cell indices, and outlines the cell. A click plots the cell's time series. Stepping, linking and animation work as on regular maps.
+
+  ![RASM's curvilinear Arctic grid on a north polar stereographic map](screenshots/m7-rasm-polar.png)
+
+  ![A cubed-sphere field on the globe](screenshots/m7-cubed-sphere.png)
+- **Overlays**: up to four more variables of the same grid drawn over a map or globe. Add them from the **Overlays** section or a variable's context menu. Each has its own colormap, opacity and limits. Missing values stay transparent, so a land-only or ice-only field shows the base layer around it. The hover card lists every layer's value.
+
+  ![An overlay of eastward wind over temperature](screenshots/m6-overlay.png)
+- **3-D views** (Plot type **Volume**, **Surface** or **Points**; drag to orbit, scroll to zoom). **Double-click a point** on the data to orbit and zoom around it: the first point the ray makes visible in volume rendering, the brightest (or darkest) one in intensity modes, the surface under the pointer, or the nearest point of a cloud. **View → Turn around** shows that point in data coordinates (longitude, latitude, level…) and takes typed values; **Centre** and **Reset camera** go back.
+  - **Volume** for fields with a third dimension (depth, level). Modes:
+    - direct volume rendering, with an opacity curve you drag (presets for high values, low values, both ends and more);
+    - maximum, minimum and average intensity projections.
+    The vertical axis can be scaled, and depth and pressure axes are drawn pointing down.
+  - **Surface**: the slice as a lit 3-D surface, with height and color from the value.
+  - **Points**: values placed by longitude/latitude and depth (or time) variables of the same shape, such as Argo or other point data. Use the context menu → **Open as a point cloud**, or the Points plot type.
+  - **Crop**: limit the box along each axis (shown in coordinate values). One-click buttons crop to the middle level or a middle section, and the cut faces of a volume can be drawn as solid cross-sections. **Open as a heatmap** turns the cropped plane (a level, a north–south or an east–west section) into a map pane.
+  - **Sizes**: data is read once per view and downsampled to fit the GPU (512² surfaces, up to 256³ volume voxels, 2 million points).
+  - **Stepping**: 3-D views step and animate through the remaining dimensions like maps.
+
+  ![Float observations as a point cloud](screenshots/m6-points.png)
+- **Animation**: **Play** (or Space) in the bottom bar steps through time (or the next dimension) at a chosen speed, with optional looping. Linked panes follow. Playback is buffered:
+  - Upcoming steps are prefetched: 8 for local files and 24 for remote files, limited to what fits in memory.
+  - A step is shown only once it is fully loaded. Until then the bar says "buffering", so frames never appear half-drawn.
+- **Map tools** (a strip in each map's corner):
+
+  ![A polygon mean over North America and its time series](screenshots/fb-polygon-mean.png)
+
+  - **Pan and pick** (default): drag to move, click a point for its time series. Right or middle drag pans with every tool.
+  - **Box** and **polygon means**: drag a box, or click the corners of a polygon and double-click. The area-weighted mean over time opens beside the map. Shift+drag draws a box with any tool.
+  - **Line**: drag across the map for the values along it, sampled bilinearly against distance in km. For a field with levels you get a vertical section (distance × depth or pressure) that steps and animates like any map. Sections are derived variables, so they are computed on the cluster for remote files. Closing a section's pane takes its line off the map.
+
+    ![A vertical temperature section along a drawn line](screenshots/fb-section.png)
+  - **Pen**: draw annotations (circle, box, line, polygon, point, text).
+  - **Right-click a point** to plot along any dimension through it: the time series, a vertical profile, or the row or column through it.
+- **Annotations** are shapes in data coordinates (for example longitude and latitude), drawn on every map, globe, mesh and 3-D view, with an optional vertical position (depth, level) for 3-D views. Add them with the pen or from the **Annotations** section of the controls, then edit their numbers, color and width, hide or delete them.
+
+  ![A circle annotation at the surface of a 3-D temperature volume](screenshots/fb-annotation-volume.png)
+- **More room for plots**: hide the Data panel (Ctrl+B) or the controls (Ctrl+Alt+B) with the buttons at the top right, drag the panels narrower or wider, and maximize a pane with the button in its tab bar (Ctrl+M; Esc restores).
+- **Several plots in one window**: panes tile freely. Split a pane right or below, drag a pane by its tab to move it beside, above or into another pane (as a tab), resize by dragging the gaps, and close it with its × button. Right-click a variable in the Data panel to open it in a new pane or add it to a line plot.
+- **Linked panes**: stepping time or level in one pane steps every linked pane. Panes match dimensions by name or kind and translate by coordinate value, so a daily file and an hourly file stay on the same date. The chain button in each pane's tab bar links or unlinks it.
+- **Line plots**: any number of series on one axis, with time series from different files lined up by date. Click a map to plot the time series at that point; draw a box or polygon for an area mean (weighted by cos(latitude) on lon/lat grids). Markers on the map match the series colors. Hover shows every series' value at that date. On a linked time series a line marks the time the linked panes show; click the plot or drag that line to move them to another date. Scroll zooms, drag pans, double-click resets. **Swap axes** (in the plot's controls) puts the coordinate on the vertical axis, for vertical profiles. The **Axes** controls also take typed limits: numbers, or dates on a time axis (`2023-01-25 06:00`); a first value above the second flips the axis. Flat maps take typed longitude/latitude (or x/y) limits under **View**. Long series are drawn as a per-pixel min/max envelope. 1-D variables plot as profiles with sliders for their other dimensions.
+- **Lazy, multi-resolution reading**: a map never reads a whole variable. It asks for 256×256 tiles of the plane it shows, at the level whose cells match the screen's pixels: a coarse overview first (instant), then finer tiles for what is on screen as you zoom, then the neighbours and the next time step in the background. Tiles are built from chunk-aligned blocks, decoded once into a bounded LRU cache (1 GB by default; **Cache** in the top bar, or `--cache-mb`), so each compressed chunk is decompressed once however many tiles and zoom levels use it. While a new step loads, the previous one stays on screen.
+- **Parallel decompression**: for compressed NetCDF-4 and HDF5 files (deflate, shuffle, fletcher32), FirstLook asks HDF5 where each chunk is, then reads and inflates the chunks on all cores. netCDF-C and HDF5 are single-threaded behind a global lock, so this makes big compressed planes about 3× faster to show on a 4-core machine. Other filters fall back to netCDF-C, with identical results.
+- **Remote mode** (the **Remote** button in the top bar):
+  - Pick a host from `~/.ssh/config` (with `ProxyJump`, `IdentityFile`, `User`, `Port`) or type `user@host`. One SSH connection carries everything. It authenticates with your SSH agent (OpenSSH agent or Pageant on Windows), key files (OpenSSH or PuTTY `.ppk`, passphrases asked in the app), then keyboard-interactive (Duo, with a **Send Duo Push** button) or a password. Host keys are checked against `~/.ssh/known_hosts`, and new hosts are confirmed in the app.
+  - The agent runs on a compute node: FirstLook starts a Slurm job (`srun`, partition, time, memory, CPUs, account), attaches to a job you already have (`srun --jobid=N --overlap`), or, for quick looks, runs on the login node. Queue position and the reason a job is waiting are shown while it starts.
+  - If the cluster has no FirstLook, or an older version, the app offers to upload its Linux build to `~/.local/bin` (no root needed). Client and agent check each other's protocol version.
+  - A remote file browser opens on your home directory. Remote files carry a host badge in the Data panel. Open `ssh://host/path/file.nc` from the path bar, or reopen from **File → Recent**.
+  - Only tiles and series cross the network, compressed (LZ4 with float byte-shuffling, typically half the raw size). The agent builds tiles with its own block cache next to the data, and the data is never copied to your machine.
+  - The bottom bar shows the host and round-trip time; the **Remote** menu shows the compute node and Slurm job. The app pings every 5 s and reconnects automatically (with backoff) after a dropped connection or a restarted job. Open files re-attach, and a job that hit its time limit or was preempted is reported as such.
+- **Derived variables** (right-click a variable → **Derive from …**, or **+ Derive** at the top of the Data panel):
+
+  ![The Derive dialog](screenshots/m4-derive-dialog.png)
+
+  | Operation | Details |
+  |---|---|
+  | Derivatives | nth-order ∂ⁿ/∂xⁿ along any dimension (longitude, latitude, time, level, …), and mixed partials such as ∂²/∂x∂t |
+  | Vector calculus | gradient components and magnitude, divergence, vertical vorticity, and any component of the 3-D curl |
+  | Statistics | mean along a dimension, optionally over a range (a base period, a band of levels); anomaly from that mean |
+  | Comparisons | difference between two variables, also from another open file (another run) |
+  | Units | conversions with presets (K → °C, Pa → hPa, kg m⁻² s⁻¹ → mm day⁻¹, m s⁻¹ → knot, …) |
+
+  - **On curvilinear and unstructured grids** the gradient, divergence and vorticity are least-squares fits over each cell's neighbours (second-order accurate, valid at the poles). Index "derivatives" along `nCells` or `xi_rho` are refused, because they have no meaning.
+  - **Units and geometry.** Results are in physical units on the sphere: per metre with the spherical metric terms, and per day or per hour along time, counted in the file's calendar. Units are worked out from the inputs, so vorticity from winds in m s⁻¹ is in s⁻¹.
+  - **Method.** Finite differences use the true grid spacing (2nd, 4th or 6th order) and step around missing values and edges. Spectral (FFT) derivatives are offered only along periodic, uniform axes. See [docs/DERIVATIVES.md](DERIVATIVES.md).
+  - **Vector components** are paired automatically from `standard_name` (`eastward_wind`/`northward_wind`, …) or names (`u`/`v`, `u10`/`v10`, `uo`/`vo`).
+  - **Behaves like a stored variable.** A derived variable appears in the Data panel with a ∂ mark and can be mapped, picked, averaged, linked and derived again. It is computed block by block as you look, so it works on multi-GB files. For remote files it is computed on the cluster.
+  - **Plots.** Signed results open in a new pane with a diverging colormap centred on zero.
+- **Non-blocking**: all I/O runs on background threads. Requests nobody needs any more (after a pan, zoom or step) are cancelled, and long series reads show progress and can be cancelled.
+- **Export** (**File → Export view…**, Ctrl+E): the focused pane or the whole view, every pane as laid out.
+  - **Images**: PNG, JPEG, WebP, and vector SVG and PDF. In SVG and PDF, axes, text, lines, coastlines, colorbars and annotations are vectors, and the data itself is embedded as an image. Exports are at screen resolution, so maximize the pane (Ctrl+M) or enlarge the window for more pixels.
+  - **Animations**: MP4 (H.264) or looping GIF, stepping the focused pane's time (or other) dimension over a range you choose, every n steps, at a frame rate you choose. Each frame waits until every pane has drawn that step fully, and color limits are frozen so colors mean the same in every frame.
+  - **Data**: CSV or NetCDF. A map writes the plane it shows at full resolution with its coordinates and attributes, a line plot writes every series, and a mesh pane writes its cells with their centres. For cluster data, this is the only time data is copied to your computer.
+
+  ![The Export dialog over a map](screenshots/m8-export.png)
+- **Figures for papers** (**Figure** in the top bar): a second mode for composing a figure on a page at its printed size.
+
+  ![Figure mode: three panels, a colorbar shared by two maps, panel letters](screenshots/m10-figure-editor.png)
+  - **The page** is set in cm, with presets for one column (8.5 cm), 1.5 columns (11.4 cm), two columns (17.8 cm) and a 16:9 slide. A grid of rows and columns has adjustable gaps and margin. Panels fill a cell or span several, and **insets** float on top, moved and resized on the page.
+  - **Filling it**: the page button in any pane's tab bar (View mode) sends a copy of that pane to the next free cell, with its colormap, limits, projection and zoom. Or click an empty cell and pick a variable in the Data panel. Each panel keeps its own controls (colormap, limits, projection, steps), and its zoom is kept exactly in the export.
+  - **Formatting**: each panel's title, x and y labels, colorbar label (automatic from the data until you type one), tick spacing, gridlines, colorbar (right or below, or one **shared** by several panels, which then use the same colors and limits) and legend position. Each line-plot series has its own color, legend label, width, dashes and markers, and the axes can have fixed limits. **Panel letters** are added in reading order: (a), a), a, A or (A), bold or not, outside or inside the frame. **Text and arrows** can go anywhere on the page. **Math** works in axis labels, titles, colorbar labels, legend entries and free text, between dollar signs as in matplotlib: `SST anomaly [$^\circ$C]`, `$\partial T/\partial x$ [K m$^{-1}$]`, `$\frac{\Delta T}{\Delta t}$`. Supported are sub- and superscripts, Greek letters, `\frac`, `\sqrt`, accents (`\bar`, `\hat`, `\vec`, `\dot`, `\tilde`), `\mathrm`/`\mathbf`/`\mathit`/`\text`, spacing and the common symbols (`\partial`, `\nabla`, `\cdot`, `\times`, `\pm`, `\leq`, `\approx`, `\infty`, arrows, …). FirstLook sets it itself, so no TeX installation is needed, and it stays vector in PDF and SVG.
+  - **Figure style**: new figures look like matplotlib's defaults (**matplotlib default** preset): DejaVu Sans at 10 pt with 12 pt titles, 0.8 pt axes with 3.5 pt ticks pointing out, 1.5 pt lines, matplotlib's label padding and its rounded legends. **matplotlib + LaTeX** is the same in Computer Modern (CMU Serif), the look of `text.usetex`. The font can also be Sans (Liberation Sans, Arial's metrics) or Serif (Liberation Serif, Times New Roman's); every size, line width, tick length and direction, padding, colorbar width and the legend frame can be set. Other presets (paper sans or serif at 7/8 pt, compact, slides, poster) apply with one click, and your own can be saved under a name. Math in `$…$` is set in the matching math font (DejaVu, or Computer Modern for the LaTeX look).
+  - **Export** (**File → Export figure…**) draws the page again at the chosen resolution, without screenshots. PDF and SVG keep text, axes, ticks, coastlines, line plots, legends, letters, text and arrows as vectors, with the fonts embedded. The gridded data, globes and 3-D views are embedded as images at the chosen dpi (600 by default). PNG and TIFF are written at that dpi and record it, so programs know their printed size. The page size is exact (17.8 cm is 17.8 cm).
+
+    ![An exported PDF, rendered back](screenshots/m10-figure-pdf.png)
+  - **Python export** (**File → Export figure…** → **Python (matplotlib)**) writes `NAME.py`, a commented matplotlib script that rebuilds the figure, and `NAME_data.nc` with exactly what each panel shows. That is map planes at full resolution over the visible extent (thinned to 2000 cells per side at most), line-plot series with their times, each panel's colormap as a 256-color table, and the coastlines. Every axes and colorbar sits where FirstLook put it, with the same fonts, sizes, padding, ticks, limits, labels (math included), legends, letters, text and arrows. With the LaTeX look the CMU Serif files (SIL Open Font License) are written to `NAME_fonts/` and registered by the script, with matplotlib's Computer Modern math (`mathtext.fontset = "cm"`), so no TeX installation is needed; a comment shows how to switch to real LaTeX (`text.usetex`). Projected maps and globes use cartopy, with the coastlines from the data file, so nothing is downloaded. 3-D views and meshes are embedded as images rendered at the chosen dpi. Run it with `python NAME.py` (it needs numpy, matplotlib, xarray and netCDF4, plus cartopy and shapely for maps). It writes `NAME.pdf` and `NAME.png`, and runs anywhere, without the original files or the cluster. Zoom on projected maps is not carried over (they are shown whole).
+  - **Figure files** (**Save…** / **Open…**): a `.firstlook-figure` file keeps the layout, every setting and the data by location, local paths or `ssh://` files on the cluster. Opening one opens the files again and rebuilds the figure, ready to change or to redo with new data. Like views, it never holds data.
+- **Sessions and links** (**File → Share session**): save the whole session (open files, derived variables, panes and their layout, steps, colormaps, projections, annotations) as a `.firstlook` file (Ctrl+S), or copy it as a `firstlook://view/…` link to paste into a chat or a notebook. Opening either (double-click, the path bar, or `firstlook LINK`) reopens the same files, recomputes the derived variables and rebuilds the panes. Views hold file locations (local paths or `ssh://host/path`), never data, so whoever opens one needs access to the same files.
+- **In a web browser** (`firstlook serve PATHS`): the same app, compiled to WebAssembly, served by FirstLook itself next to the data. Maps, globes, line plots, 3-D views and derived variables all work, computed where the files are. Only the files and directories given on the command line can be opened, the server listens on 127.0.0.1 unless told otherwise, and every request must carry the random access token in the address it prints. It needs WebGPU or WebGL 2 (any recent Chrome, Edge, Firefox or Safari). Export, views saved to files and local files are desktop-only.
+
+  ![FirstLook in a browser, with a derived variable computed on the server](screenshots/m9-browser.png)
+- Dark (default) and light themes, an About dialog with licenses and shortcuts, and `firstlook info FILE` for an `ncdump -h`-style listing.
+
+## Usage
+
+```bash
+firstlook                         # start empty: Open, drop files, or pick from Recent
+firstlook --cache-mb 4096 big.nc  # allow 4 GB of decoded data in memory
+firstlook a.nc b.nc data.h5       # open several files
+firstlook info file.nc            # print the structure (like ncdump -h) and exit
+firstlook agent --stdio           # data agent (started for you by remote mode)
+firstlook ssh://bouchet/~/data/run1.nc   # open a remote file (connects first)
+firstlook serve ~/data/run1 ~/data/obs.nc # show these in a web browser (prints the address)
+```
+
+| Action | How |
+|---|---|
+| Open files | Ctrl+O, **File → Open local…**, drag and drop, or paste a path into the top bar and press Enter |
+| Plot a variable | Click it in the Data panel |
+| Zoom / pan | Scroll or pinch at the pointer / drag |
+| Reset view | R or double-click (animated) |
+| Step time / level | Left/Right, Home/End / Up/Down, or the bottom timeline and the sliders in **Dimensions** |
+| Change colormap | Click the colorbar, or **Color → Colormap** |
+| Fix color limits | Type or drag the numbers at the colorbar's ends |
+| Time series at a point | Click the map (a line pane opens beside it) |
+| Area-mean time series | The box or polygon tool in the map's corner (or Shift+drag a box) |
+| Profile through a point | Right-click the map → **Plot along** depth, time, x or y |
+| Section along a line | The line tool: drag across the map |
+| Annotations | The pen tool in the map's corner, or **Annotations** in the controls |
+| More room | Hide the Data panel (Ctrl+B) or the controls (Ctrl+Alt+B); maximize a pane (Ctrl+M, Esc restores) |
+| Jump maps to a date | Click that date on a line plot, or drag its time marker (linked panes) |
+| New pane | The split buttons in a pane's tab bar, or right-click a variable → Open in a new pane |
+| Rearrange panes | Drag a pane's tab; drag the gaps between panes to resize |
+| Globe / projections | **Globe** under Plot type, or **Map → Projection**; drag turns the globe |
+| Volume / surface / points | **Plot type** buttons in the controls; drag to orbit, scroll to zoom, double-click a point to turn around it |
+| Overlay another variable | Right-click it → **Add as an overlay on the focused map**, or **Overlays** in the controls |
+| Play / pause an animation | Space, or the play button in the bottom bar |
+| Derive a variable | Right-click it → **Derive from …**, or **+ Derive** in the Data panel |
+| Remove a derived variable | Right-click it → **Remove this derived variable** |
+| Export an image, animation or data | **File → Export view…** (Ctrl+E) |
+| Undo / redo | Ctrl+Z / Ctrl+Shift+Z (⌘Z / ⇧⌘Z on macOS): pane layout (panes added, closed, moved, resized), plot settings and figure edits. View and Figure keep separate histories; pan, zoom, time steps and 3-D camera angles are not steps. |
+| Save a session / copy a session link | **File → Share session → Save session…** (Ctrl+S) / **Copy session link** |
+| Open a view | Double-click the `.firstlook` file, open it with Ctrl+O, or paste the link into the path bar |
+| Make a figure for a paper | **Figure** in the top bar; send panes to it with the page button in their tab bars |
+| Export a figure | **File → Export figure…** (PDF, SVG, PNG, TIFF at a chosen dpi, or a Python script) |
+| Connect to a cluster | **Remote** in the top bar → **Connect to remote…** |
+| Browse remote files | **File → Open remote…**, or click the connection in the status bar → **Browse files** (opens by itself after connecting) |
