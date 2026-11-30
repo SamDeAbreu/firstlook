@@ -54,6 +54,12 @@ Everything FirstLook does, and how. For installing it see [INSTALL.md](INSTALL.m
   - **Points**: values placed by longitude/latitude and depth (or time) variables of the same shape, such as Argo or other point data. Use the context menu → **Open as a point cloud**, or the Points plot type.
   - **Crop**: limit the box along each axis (shown in coordinate values). One-click buttons crop to the middle level or a middle section, and the cut faces of a volume can be drawn as solid cross-sections. **Open as a heatmap** turns the cropped plane (a level, a north–south or an east–west section) into a map pane.
   - **Sizes**: data is read once per view and downsampled to fit the GPU (512² surfaces, up to 256³ volume voxels, 2 million points).
+  - **Loading time steps**: a volume step is read whole (every chunk under it is decompressed), so each one takes a moment on large files. FirstLook keeps that wait out of the way:
+    - Once a step is shown, the next two time steps (and the one before) are read in the background. While playing, it reads ahead 8 steps (24 for remote data), within the 3-D memory in **Cache**.
+    - When a file's chunks hold several time steps, one read keeps all of them, because decompressing the chunk once costs the same as for one step.
+    - Stepping past a read cancels it.
+    - Remote volumes arrive as 16-bit values over their own range, about half the bytes. That is the precision the GPU keeps anyway.
+    - Files chunked for time series (for example 365 × 1 × 10 × 10) make every volume step decompress far more than it shows. Rechunking them once speeds up maps and volumes alike, for example `nccopy -c time/1,lat/256,lon/256 in.nc out.nc`.
   - **Stepping**: 3-D views step and animate through the remaining dimensions like maps.
 
   ![Float observations as a point cloud](screenshots/m6-points.png)

@@ -150,6 +150,19 @@ pub trait DataSource: Send + Sync {
         vec![]
     }
 
+    /// CF-decoded values of `var` over `slab` for display only, where a
+    /// source can send them more compactly than exact floats (a remote
+    /// source sends half floats over the values' own range). `None`: read
+    /// exactly instead (see [`crate::coords::read_display_f32`]).
+    fn read_display(
+        &self,
+        _var: &str,
+        _slab: &Hyperslab,
+        _cancel: &CancelToken,
+    ) -> Option<Result<NdArray<f32>>> {
+        None
+    }
+
     /// Whether the data lives on another machine (for UI badges).
     fn is_remote(&self) -> bool {
         matches!(self.location(), Location::Remote { .. })
@@ -240,6 +253,18 @@ impl DataSource for LatencySource {
         let out = self.inner.read_f32(var, slab, cancel)?;
         self.wait(out.len() * 4, cancel)?;
         Ok(out)
+    }
+    fn read_display(
+        &self,
+        var: &str,
+        slab: &Hyperslab,
+        cancel: &CancelToken,
+    ) -> Option<Result<NdArray<f32>>> {
+        let out = self.inner.read_display(var, slab, cancel)?;
+        Some(out.and_then(|o| {
+            self.wait(o.len() * 2, cancel)?;
+            Ok(o)
+        }))
     }
     fn read_f64(&self, var: &str, slab: &Hyperslab, cancel: &CancelToken) -> Result<NdArray<f64>> {
         let out = self.inner.read_f64(var, slab, cancel)?;

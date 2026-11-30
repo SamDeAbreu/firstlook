@@ -20,6 +20,28 @@ cargo run --release -p firstlook-bench -- gen --dir big --scale 8 --only huge   
 | `ocean_3d.nc` | temp | 6 × 40 × 721 × 1440 | 1 × 1 × 361 × 720 | 1.00 GB | 0.44 GB |
 | `huge_plane.nc`, `--scale 8` | elevation | 32 × 10000 × 20000 | 1 × 1000 × 1000 | 25.6 GB | 10.8 GB |
 
+## Volume time steps
+
+One volume step is a strided read of a whole 3-D field: each side is cut to at most 256 and the total to 12 million voxels. The test variable is 4 times × 100 levels × 1000 × 1000 (`float`, 400 MB per step), in five common layouts. Each read is cold, and the table gives the median of three runs on a 4-core cloud VM whose disk reads about 1.1 GB/s cold. To time a file of your own:
+
+```bash
+cargo run --release -p firstlook-core --example volread FILE VAR [STEP] [STEPS]
+```
+
+| Layout | One step | All 4 steps in one read | Per step, 4 at once |
+|---|---|---|---|
+| NetCDF-3 (64-bit offset) | 0.55 s | 2.48 s | 0.62 s |
+| NetCDF-4 contiguous | 0.24 s | 0.94 s | 0.23 s |
+| Chunks 1 × 1 × 1000 × 1000, deflate | 0.29 s | 1.17 s | 0.29 s |
+| Chunks 1 × 25 × 250 × 250, deflate | 0.37 s | 1.37 s | 0.34 s |
+| Chunks 4 × 10 × 250 × 250, deflate | 1.28 s | 1.34 s | 0.34 s |
+
+What follows:
+
+- **Chunks that span time steps** cost a whole chunk's decompression for each step. FirstLook reads the chunk's steps together, so here four steps cost what one did: about a quarter of the time per step.
+- **Every other layout** costs about the bytes of one step, and nothing can make a cold read cheaper than reading the data. FirstLook hides that time by reading the next steps in the background while one is shown. Stepping forward then shows a step at once, and playback runs at the read speed instead of stopping at every step.
+- **Remote volumes** are sent as half floats over their own range. The values of a typical volume step then take 1.9–2.7× fewer bytes on the wire than lossless floats: 2.2× for the idealized hurricane, 2.7× for ERA-Interim winds, 2.2× for ERSST, 1.9× for turbulence, and 2.0× for the noisy synthetic field above.
+
 ## Results (milestone 3)
 
 Same machine and settings as below (4 cores, virtual disk, 1920×1080, 4 tile workers, 1 GiB block cache). Milestone 3 decodes compressed NetCDF-4/HDF5 chunks in parallel outside netCDF-C's lock (see [ARCHITECTURE.md](ARCHITECTURE.md#thread-safety)). The "netCDF-C" column is the same build with `FIRSTLOOK_NO_FAST_CHUNKS=1`, measured in the same session.

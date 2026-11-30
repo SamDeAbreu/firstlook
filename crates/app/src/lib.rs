@@ -149,6 +149,14 @@ pub struct Playback {
 pub const PREFETCH_LOCAL: usize = 8;
 pub const PREFETCH_REMOTE: usize = 24;
 
+/// The most memory for 3-D steps kept and read ahead (each volume step is
+/// at most 12 M voxels, 48 MB).
+pub const SCENE_CACHE_BYTES: usize = 1 << 30;
+/// 3-D steps read ahead while a pane is shown (more while playing).
+pub const SCENE_AHEAD: usize = 2;
+/// The most a single read may take to keep a whole chunk's steps.
+pub const SCENE_AROUND_BYTES: usize = 512 << 20;
+
 /// Messages from background jobs.
 pub enum Msg {
     /// The paths `firstlook serve` shares (in the browser).
@@ -189,8 +197,9 @@ pub enum Msg {
     /// Data for a 3-D pane.
     Scene {
         pane: PaneId,
-        key: String,
-        result: Result<(scene::SceneData, Vec<f32>), String>,
+        /// The keys of the steps read, in step order.
+        keys: Vec<String>,
+        result: Result<Vec<scene::SceneStep>, String>,
     },
     /// A derived variable was defined (or failed to be).
     Defined {
@@ -365,6 +374,10 @@ pub struct FirstLookApp {
     pub(crate) last_export: export::ExportDialog,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) anim_capture: Option<export::AnimCapture>,
+    /// Recently read 3-D steps (and steps read ahead), for every 3-D pane.
+    pub(crate) scene_cache: scene::SceneCache,
+    /// 3-D reads in flight.
+    scene_jobs: Vec<scene::SceneJob>,
     /// In the browser: the server the page came from.
     #[cfg(target_arch = "wasm32")]
     pub(crate) web: Option<web_server::WebServer>,
@@ -512,6 +525,8 @@ impl FirstLookApp {
             last_export: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             anim_capture: None,
+            scene_cache: scene::SceneCache::new(scene_cache_bytes(settings.cache_mb)),
+            scene_jobs: Vec::new(),
             #[cfg(target_arch = "wasm32")]
             web: None,
             mode: Mode::View,
@@ -1162,71 +1177,230 @@ impl FirstLookApp {
         }
     }
 
-    /// Start reads for 3-D panes whose view changed.
+    /// Start reads for 3-D panes whose view changed: the wanted step from
+    /// the cache if it is there, else a read (cancelling reads for steps no
+    /// longer wanted); then one read ahead at a time along time.
     fn pump_scenes(&mut self) {
-        let mut jobs = Vec::new();
-        for (id, e) in &mut self.panes {
+        let playing = self.playback.as_ref().map(|p| (p.pane, p.dim));
+        let ids: Vec<PaneId> = self
+            .panes
+            .iter()
+            .filter(|(_, e)| matches!(e.pane, Pane::Scene(_)))
+            .map(|(id, _)| *id)
+            .collect();
+        // Reads for panes that are gone.
+        self.scene_jobs.retain(|j| {
+            let keep = ids.contains(&j.pane);
+            if !keep {
+                j.cancel.cancel();
+            }
+            keep
+        });
+        for id in ids {
+            let Some(e) = self.panes.get_mut(&id) else {
+                continue;
+            };
+            let linked = e.linked;
             let Pane::Scene(s) = &mut e.pane else {
                 continue;
             };
             let key = s.wanted_key();
-            if s.data_key.as_ref() == Some(&key) || s.loading.as_ref() == Some(&key) {
-                continue;
+            // 1. The wanted step.
+            if s.data_key.as_ref() != Some(&key) {
+                if let Some(step) = self.scene_cache.get(&key) {
+                    s.data = Some(step.data);
+                    s.stats = step.stats;
+                    s.robust = step.robust;
+                    s.data_key = Some(key.clone());
+                    s.loading = None;
+                    s.error = None;
+                } else if self
+                    .scene_jobs
+                    .iter()
+                    .any(|j| j.pane == id && j.keys.contains(&key))
+                {
+                    s.loading = Some(key.clone());
+                } else {
+                    // Nothing in flight helps: stop this pane's reads.
+                    for j in self.scene_jobs.iter().filter(|j| j.pane == id) {
+                        j.cancel.cancel();
+                    }
+                    self.scene_jobs.retain(|j| j.pane != id);
+                    s.loading = Some(key.clone());
+                    s.error = None;
+                    let step = s.indices.clone();
+                    self.start_scene_read(id, step);
+                    continue;
+                }
             }
-            s.loading = Some(key.clone());
-            s.error = None;
-            jobs.push((*id, s.dataset, key));
-        }
-        for (id, dataset, key) in jobs {
-            let Some(ds) = self.dataset(dataset) else {
-                continue;
-            };
-            let (src, meta) = (ds.source.clone(), ds.meta.clone());
+            // 2. Read ahead, one read at a time per pane, once the wanted
+            //    step is shown.
             let Some(Pane::Scene(s)) = self.panes.get(&id).map(|e| &e.pane) else {
                 continue;
             };
-            let req = s.request(meta);
-            self.jobs.spawn(move || {
-                let result = scene::load(src.as_ref(), &req, &CancelToken::new());
-                Some(Msg::Scene {
-                    pane: id,
-                    key: key.clone(),
-                    result,
+            if s.loading.is_some()
+                || s.error.is_some()
+                || s.kind == scene::SceneKind::Points
+                || self.scene_jobs.iter().any(|j| j.pane == id)
+            {
+                continue;
+            }
+            let dim = match playing {
+                Some((p, d)) if p == id || linked => {
+                    Some(d).filter(|&d| s.free_dims().contains(&d))
+                }
+                _ => None,
+            }
+            .or_else(|| s.animation_dim());
+            let Some(dim) = dim else { continue };
+            let n = s.var.dims[dim].len;
+            let step_bytes = s.data_bytes().max(1);
+            let ahead = if playing.is_some() {
+                if self
+                    .dataset(s.dataset)
+                    .is_some_and(|d| d.source.is_remote())
+                {
+                    PREFETCH_REMOTE
+                } else {
+                    PREFETCH_LOCAL
+                }
+            } else {
+                SCENE_AHEAD
+            }
+            .min(self.scene_cache.cap() / 2 / step_bytes)
+            .max(1);
+            let here = s.indices[dim];
+            let wrap = playing.is_some() && self.settings.play_loop;
+            let mut candidates: Vec<usize> = (1..=ahead)
+                .filter_map(|k| {
+                    let i = here + k;
+                    if i < n {
+                        Some(i)
+                    } else if wrap {
+                        Some(i % n)
+                    } else {
+                        None
+                    }
                 })
+                .collect();
+            if here > 0 && playing.is_none() {
+                candidates.push(here - 1);
+            }
+            let next = candidates.into_iter().find(|&i| {
+                let mut idx = s.indices.clone();
+                idx[dim] = i;
+                !self.scene_cache.contains(&s.key_at(&idx))
             });
+            if let Some(i) = next {
+                let mut idx = s.indices.clone();
+                idx[dim] = i;
+                self.start_scene_read(id, idx);
+            }
         }
+    }
+
+    /// Read the step of 3-D pane `id` at `indices`, with the rest of its
+    /// chunk along time when chunks span several steps.
+    fn start_scene_read(&mut self, id: PaneId, indices: Vec<usize>) {
+        let Some(Pane::Scene(s)) = self.panes.get(&id).map(|e| &e.pane) else {
+            return;
+        };
+        let Some(ds) = self.dataset(s.dataset) else {
+            return;
+        };
+        let (src, meta) = (ds.source.clone(), ds.meta.clone());
+        let mut req = s.request(meta);
+        req.indices = indices.clone();
+        // One step's size: what is loaded now, or the most a read can be.
+        let step_bytes = match s.data_bytes() {
+            0 => scene::VOLUME_VOXELS * 4,
+            b => b,
+        };
+        req.around = s.animation_dim().and_then(|dim| {
+            scene::read_around(&s.var, dim, indices[dim], step_bytes, SCENE_AROUND_BYTES)
+        });
+        let keys: Vec<String> = match req.around {
+            Some((dim, start, count)) => (start..start + count)
+                .map(|i| {
+                    let mut idx = indices.clone();
+                    idx[dim] = i;
+                    s.key_at(&idx)
+                })
+                .collect(),
+            None => vec![s.key_at(&indices)],
+        };
+        let cancel = CancelToken::new();
+        self.scene_jobs.push(scene::SceneJob {
+            pane: id,
+            keys: keys.clone(),
+            cancel: cancel.clone(),
+        });
+        self.jobs.spawn(move || {
+            let t0 = Instant::now();
+            let result = scene::load(src.as_ref(), &req, &cancel);
+            if let Ok(steps) = &result {
+                log::info!(
+                    "3-D read of {} at {:?}: {} step(s) in {:.2} s",
+                    req.var.path,
+                    indices,
+                    steps.len(),
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+            if cancel.is_cancelled() {
+                return Some(Msg::Scene {
+                    pane: id,
+                    keys: keys.clone(),
+                    result: Err("cancelled".into()),
+                });
+            }
+            Some(Msg::Scene {
+                pane: id,
+                keys: keys.clone(),
+                result,
+            })
+        });
     }
 
     fn on_scene(
         &mut self,
         pane: PaneId,
-        key: String,
-        result: Result<(scene::SceneData, Vec<f32>), String>,
+        keys: Vec<String>,
+        result: Result<Vec<scene::SceneStep>, String>,
     ) {
-        let Some(Pane::Scene(s)) = self.panes.get_mut(&pane).map(|e| &mut e.pane) else {
-            return;
+        let Some(pos) = self
+            .scene_jobs
+            .iter()
+            .position(|j| j.pane == pane && j.keys == keys)
+        else {
+            return; // cancelled and forgotten
         };
-        if s.loading.as_ref() != Some(&key) {
-            return; // superseded
+        let job = self.scene_jobs.remove(pos);
+        if job.cancel.is_cancelled() {
+            return;
         }
-        s.loading = None;
+        let wanted = match self.panes.get(&pane).map(|e| &e.pane) {
+            Some(Pane::Scene(s)) => s.wanted_key(),
+            _ => return,
+        };
         match result {
-            Ok((data, sample)) => {
-                let (mut lo, mut hi) = (f32::MAX, f32::MIN);
-                for v in sample.iter().filter(|v| v.is_finite()) {
-                    lo = lo.min(*v);
-                    hi = hi.max(*v);
+            Ok(steps) => {
+                for (key, step) in keys.into_iter().zip(steps) {
+                    self.scene_cache.insert(key, step);
                 }
-                s.stats = (lo <= hi).then_some((lo, hi));
-                s.robust = firstlook_core::stats::quantile_range(&sample, 0.02, 0.98, 1 << 18);
-                s.data = Some(data);
-                s.data_key = Some(key);
+                // The wanted step is installed by the next pump.
             }
             Err(e) => {
-                s.error = Some(e);
-                s.data_key = Some(key);
+                if keys.contains(&wanted)
+                    && let Some(Pane::Scene(s)) = self.panes.get_mut(&pane).map(|e| &mut e.pane)
+                {
+                    s.loading = None;
+                    s.error = Some(e);
+                    s.data_key = Some(wanted);
+                }
             }
         }
+        self.egui_ctx.request_repaint();
     }
 
     pub(crate) fn close_map_into_line(&mut self, pane: PaneId, dataset: DatasetId, var_path: &str) {
@@ -1570,7 +1744,7 @@ impl FirstLookApp {
                     steps,
                     result,
                 } => self.on_section(dataset, from, steps, result),
-                Msg::Scene { pane, key, result } => self.on_scene(pane, key, result),
+                Msg::Scene { pane, keys, result } => self.on_scene(pane, keys, result),
                 Msg::MeshGeom { key, result } => self.on_mesh_geom(key, result),
                 Msg::MeshValues { pane, key, result } => self.on_mesh_values(pane, key, result),
                 Msg::Removed {
@@ -3143,7 +3317,15 @@ impl FirstLookApp {
     pub(crate) fn set_cache_budget(&mut self, mb: usize) {
         self.settings.cache_mb = mb.clamp(64, 1 << 20);
         self.store.blocks.set_budget(self.settings.cache_mb << 20);
+        self.scene_cache
+            .set_cap(scene_cache_bytes(self.settings.cache_mb));
     }
+}
+
+/// Memory for 3-D steps: half the cache limit, between 256 MB and the most
+/// read ahead.
+fn scene_cache_bytes(cache_mb: usize) -> usize {
+    ((cache_mb << 20) / 2).clamp(256 << 20, SCENE_CACHE_BYTES)
 }
 
 fn empty_cf() -> VarCf {

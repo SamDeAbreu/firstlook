@@ -1,7 +1,7 @@
 //! End-to-end tests of the real `firstlook agent --stdio` binary through the
 //! remote client, over a simulated slow link (25 ms each way).
 
-use firstlook_core::coords::read_decoded_f32;
+use firstlook_core::coords::{read_decoded_f32, read_display_f32};
 use firstlook_core::open::open_path;
 use firstlook_core::series::{area_mean_series, point_series};
 use firstlook_core::tiles::{PlaneKey, TileKey, get_tile, new_block_cache};
@@ -114,6 +114,30 @@ fn remote_reads_match_local() {
     assert_eq!(a.shape, b.shape);
     assert!(
         a.data
+            .iter()
+            .zip(b.data.iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits())
+    );
+
+    // Values for display come as half floats over their own range: within
+    // 1/2048 of it, and NaN where the data is missing.
+    let d = read_display_f32(remote.as_ref(), &var, &slab, &CancelToken::new()).unwrap();
+    assert_eq!(d.shape, b.shape);
+    let (lo, hi) = b
+        .data
+        .iter()
+        .filter(|v| v.is_finite())
+        .fold((f32::MAX, f32::MIN), |(l, h), &v| (l.min(v), h.max(v)));
+    for (x, y) in d.data.iter().zip(b.data.iter()) {
+        assert_eq!(x.is_nan(), y.is_nan());
+        if y.is_finite() {
+            assert!((x - y).abs() <= (hi - lo) / 2048.0, "{y} came back as {x}");
+        }
+    }
+    // Local files are read exactly.
+    let e = read_display_f32(local.as_ref(), &var, &slab, &CancelToken::new()).unwrap();
+    assert!(
+        e.data
             .iter()
             .zip(b.data.iter())
             .all(|(x, y)| x.to_bits() == y.to_bits())

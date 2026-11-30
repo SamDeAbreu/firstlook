@@ -297,6 +297,41 @@ pub struct Volume3D {
     pub nz: u32,
     pub data: Arc<[f32]>,
     pub version: u64,
+    /// (offset, half): the texture holds `(v − offset) / half`.
+    pub xform: (f32, f32),
+}
+
+impl Volume3D {
+    pub fn new(nx: u32, ny: u32, nz: u32, data: Arc<[f32]>, version: u64) -> Volume3D {
+        let xform = texture_range(&data);
+        Volume3D {
+            nx,
+            ny,
+            nz,
+            data,
+            version,
+            xform,
+        }
+    }
+}
+
+/// The volume texture holds `(v − offset) / half` as half floats, which
+/// keeps 11 bits of precision across the data's own range whatever its
+/// magnitude (raw half floats overflow above 65504 and lose small values
+/// such as mixing ratios). Returns (offset, half).
+pub fn texture_range(data: &[f32]) -> (f32, f32) {
+    {
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for &v in data.iter().filter(|v| v.is_finite()) {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        if lo > hi {
+            return (0.0, 1.0);
+        }
+        let half = (hi - lo) / 2.0;
+        (lo + half, if half > 0.0 { half } else { 1.0 })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -364,6 +399,8 @@ struct Uniforms {
     line_color: [f32; 4],
     clip_lo: [f32; 4],
     clip_hi: [f32; 4],
+    /// Volume texture to value: v = texel · x[1] + x[0].
+    vol_xform: [f32; 4],
     opacity_lut: [[f32; 4]; 64],
 }
 
@@ -869,7 +906,12 @@ impl SceneRenderer {
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 });
-                let half: Vec<u16> = vol.data.iter().map(|&v| f32_to_f16(v)).collect();
+                let (off, h) = vol.xform;
+                let half: Vec<u16> = vol
+                    .data
+                    .iter()
+                    .map(|&v| f32_to_f16((v - off) / h))
+                    .collect();
                 queue.write_texture(
                     texture.as_image_copy(),
                     bytemuck::cast_slice(&half),
@@ -994,6 +1036,10 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
             }) as f32
         };
         let mut lut = [[0f32; 4]; 64];
+        let vol_xform = match &self.content {
+            SceneContent::Volume { vol, .. } => [vol.xform.0, vol.xform.1, 0.0, 0.0],
+            _ => [0.0, 1.0, 0.0, 0.0],
+        };
         let (grid, mode, steps, density, point_px) = match &self.content {
             SceneContent::Surface { grid } => {
                 ([grid.width as f32, grid.height as f32, 1.0], 0, 0, 0.0, 0.0)
@@ -1047,6 +1093,7 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
             line_color: self.box_color,
             clip_lo,
             clip_hi,
+            vol_xform,
             opacity_lut: lut,
         };
         let Some(t) = r.targets.get_mut(&self.paint_id) else {
@@ -1173,7 +1220,7 @@ mod tests {
 
     #[test]
     fn uniform_size() {
-        assert_eq!(std::mem::size_of::<Uniforms>(), 1312);
+        assert_eq!(std::mem::size_of::<Uniforms>(), 1328);
     }
 
     #[test]
@@ -1189,6 +1236,43 @@ mod tests {
             )
             .validate(&module)
             .expect("WGSL validates");
+        }
+    }
+
+    #[test]
+    fn volume_texels_keep_precision_at_any_magnitude() {
+        // Raw half floats overflow above 65504 and flush tiny values; the
+        // normalized texels keep ~11 bits of the data's own range.
+        for (lo, hi) in [
+            (99_000.0f32, 103_000.0),
+            (1e-9, 5e-9),
+            (-40.0, 30.0),
+            (280.0, 280.5),
+        ] {
+            let data: Vec<f32> = (0..=100)
+                .map(|i| lo + (hi - lo) * i as f32 / 100.0)
+                .collect();
+            let (off, half) = texture_range(&data);
+            for &v in &data {
+                let back = f16_to_f32(f32_to_f16((v - off) / half)) * half + off;
+                assert!(
+                    (back - v).abs() <= (hi - lo) * 1e-3,
+                    "{v} came back as {back}"
+                );
+            }
+        }
+        assert_eq!(texture_range(&[f32::NAN, 3.0, 3.0]), (3.0, 1.0));
+        assert_eq!(texture_range(&[]), (0.0, 1.0));
+    }
+
+    fn f16_to_f32(h: u16) -> f32 {
+        let s = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+        let e = ((h >> 10) & 0x1f) as i32;
+        let m = (h & 0x3ff) as f32;
+        match e {
+            0 => s * m * 2f32.powi(-24),
+            31 => f32::NAN,
+            _ => s * (1.0 + m / 1024.0) * 2f32.powi(e - 15),
         }
     }
 
@@ -1212,13 +1296,7 @@ mod tests {
         let (i, j, k) = (5, 4, 4);
         data[(k * n + j) * n + i] = 1.0;
         let content = SceneContent::Volume {
-            vol: Volume3D {
-                nx: n as u32,
-                ny: n as u32,
-                nz: n as u32,
-                data: data.into(),
-                version: 1,
-            },
+            vol: Volume3D::new(n as u32, n as u32, n as u32, data.into(), 1),
             mode: VolumeMode::Mip,
             steps: 256,
             density: 1.0,

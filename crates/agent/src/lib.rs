@@ -248,6 +248,19 @@ impl State {
                     data: Floats(a.data),
                 }
             }
+            Request::ReadDisplay { handle, var, slab } => {
+                let src = self.source(handle)?;
+                let meta = src.metadata();
+                let v = meta
+                    .variable(&var)
+                    .ok_or_else(|| from_core(firstlook_core::Error::NoSuchVariable(var.clone())))?;
+                let a = firstlook_core::coords::read_decoded_f32(src.as_ref(), v, &slab, cancel)
+                    .map_err(from_core)?;
+                Response::F16 {
+                    shape: a.shape,
+                    data: firstlook_protocol::Halves::quantize(&a.data),
+                }
+            }
             Request::ReadF64 { handle, var, slab } => {
                 let src = self.source(handle)?;
                 let a = src.read_f64(&var, &slab, cancel).map_err(from_core)?;

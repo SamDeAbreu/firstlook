@@ -30,6 +30,9 @@ struct Uniforms {
     // Crop box in world space.
     clip_lo: vec4<f32>,
     clip_hi: vec4<f32>,
+    // Volume texel to value: v = texel * y + x (the texture holds the
+    // data normalized to its own range, for half-float precision).
+    vol_xform: vec4<f32>,
     // Opacity transfer function: 256 values, 4 per vec4.
     opacity_lut: array<vec4<f32>, 64>,
 };
@@ -239,7 +242,7 @@ fn fs_volume(in: FullOut) -> @location(0) vec4<f32> {
         if (cut) {
             let p = a + dir * (tmin + 1.0e-5);
             let q = p / u.half.xyz * 0.5 + vec3<f32>(0.5);
-            let v = textureSampleLevel(vol_tex, lin_sampler, vec3<f32>(q.x, 1.0 - q.z, q.y), 0.0).r;
+            let v = textureSampleLevel(vol_tex, lin_sampler, vec3<f32>(q.x, 1.0 - q.z, q.y), 0.0).r * u.vol_xform.y + u.vol_xform.x;
             if (shown(v)) {
                 return vec4<f32>(cmap(normalize_value(v)), 1.0) * u.opacity;
             }
@@ -261,7 +264,7 @@ fn fs_volume(in: FullOut) -> @location(0) vec4<f32> {
         let q = p / u.half.xyz * 0.5 + vec3<f32>(0.5);
         // Texture axes: x = data x, y = data y (world -z), z = vertical (world y).
         let uvw = vec3<f32>(q.x, 1.0 - q.z, q.y);
-        let v = textureSampleLevel(vol_tex, lin_sampler, uvw, 0.0).r;
+        let v = textureSampleLevel(vol_tex, lin_sampler, uvw, 0.0).r * u.vol_xform.y + u.vol_xform.x;
         if (!shown(v)) {
             continue;
         }

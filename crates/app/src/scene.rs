@@ -2,9 +2,10 @@
 //! view (downsampled to fit the GPU), on a background job, then drawn by
 //! `firstlook_render::SceneRenderer`.
 
+use crate::panes::PaneId;
 use crate::state::{ColorSettings, DatasetId};
 use firstlook_core::cf::{AxisKind, VarCf, classify};
-use firstlook_core::coords::{Coord, read_decoded_f32};
+use firstlook_core::coords::{Coord, read_decoded_f32, read_display_f32};
 use firstlook_core::model::DatasetMeta;
 use firstlook_core::{CancelToken, DataSource, DimSlice, Hyperslab, Variable};
 use firstlook_render::{Grid2D, OrbitCamera, Volume3D, VolumeMode};
@@ -226,10 +227,38 @@ impl ScenePane {
 
     /// Identifies the data this view needs; a change means a new read.
     pub fn wanted_key(&self) -> String {
+        self.key_at(&self.indices)
+    }
+
+    /// The time dimension among the sliders, if any (what read-ahead
+    /// follows).
+    pub fn animation_dim(&self) -> Option<usize> {
+        crate::panes::animation_dim(&self.cf, &self.free_dims())
+    }
+
+    /// The key of the same view at other indices (another time step).
+    pub fn key_at(&self, indices: &[usize]) -> String {
         format!(
-            "{}|{:?}|{}|{}|{:?}|{:?}|{:?}",
-            self.var.path, self.kind, self.x_dim, self.y_dim, self.z_dim, self.indices, self.points
+            "{}|{}|{:?}|{}|{}|{:?}|{:?}|{:?}",
+            self.dataset,
+            self.var.path,
+            self.kind,
+            self.x_dim,
+            self.y_dim,
+            self.z_dim,
+            indices,
+            self.points
         )
+    }
+
+    /// Bytes held by the loaded data (to size the read-ahead).
+    pub fn data_bytes(&self) -> usize {
+        match &self.data {
+            Some(SceneData::Volume(v)) => v.data.len() * 4,
+            Some(SceneData::Surface(g)) => g.data.len() * 4,
+            Some(SceneData::Points { points, .. }) => points.len() * 16,
+            None => 0,
+        }
     }
 
     /// Dimensions with sliders (not drawn).
@@ -505,6 +534,156 @@ pub struct SceneRequest {
     /// Flip so that index order runs east, north and up.
     pub flip: [bool; 3],
     pub meta: Arc<DatasetMeta>,
+    /// Read the steps `start..start + count` along dimension `dim` in one
+    /// go (instead of only `indices[dim]`): when a chunk spans several time
+    /// steps, decoding it once gives all of them.
+    pub around: Option<(usize, usize, usize)>,
+}
+
+/// Recently read scene steps, shared by every 3-D pane, least recently used
+/// out first. Steps read ahead (and the other steps of a chunk) wait here.
+pub struct SceneCache {
+    entries: std::collections::VecDeque<(String, CachedStep)>,
+    bytes: usize,
+    cap: usize,
+}
+
+#[derive(Clone)]
+pub struct CachedStep {
+    pub data: SceneData,
+    pub stats: Option<(f32, f32)>,
+    pub robust: Option<(f64, f64)>,
+    bytes: usize,
+}
+
+impl SceneCache {
+    pub fn new(cap: usize) -> SceneCache {
+        SceneCache {
+            entries: Default::default(),
+            bytes: 0,
+            cap,
+        }
+    }
+
+    pub fn contains(&self, key: &str) -> bool {
+        self.entries.iter().any(|(k, _)| k == key)
+    }
+
+    /// The step under `key`, now the most recently used.
+    pub fn get(&mut self, key: &str) -> Option<CachedStep> {
+        let i = self.entries.iter().position(|(k, _)| k == key)?;
+        let e = self.entries.remove(i)?;
+        let step = e.1.clone();
+        self.entries.push_back(e);
+        Some(step)
+    }
+
+    pub fn insert(&mut self, key: String, step: SceneStep) {
+        if let Some(i) = self.entries.iter().position(|(k, _)| *k == key)
+            && let Some((_, old)) = self.entries.remove(i)
+        {
+            self.bytes -= old.bytes;
+        }
+        let bytes = step.bytes();
+        self.bytes += bytes;
+        self.entries.push_back((
+            key,
+            CachedStep {
+                data: step.data,
+                stats: step.stats,
+                robust: step.robust,
+                bytes,
+            },
+        ));
+        while self.bytes > self.cap && self.entries.len() > 1 {
+            if let Some((_, old)) = self.entries.pop_front() {
+                self.bytes -= old.bytes;
+            }
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    pub fn set_cap(&mut self, cap: usize) {
+        self.cap = cap;
+        while self.bytes > self.cap && self.entries.len() > 1 {
+            if let Some((_, old)) = self.entries.pop_front() {
+                self.bytes -= old.bytes;
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+}
+
+/// A scene read in flight.
+pub struct SceneJob {
+    pub pane: PaneId,
+    /// The keys it will fill.
+    pub keys: Vec<String>,
+    pub cancel: CancelToken,
+}
+
+/// One step of a scene, read and summarized on a background job.
+pub struct SceneStep {
+    /// Index along `around`'s dimension (or the requested one).
+    pub step: usize,
+    pub data: SceneData,
+    pub stats: Option<(f32, f32)>,
+    pub robust: Option<(f64, f64)>,
+}
+
+impl SceneStep {
+    fn new(step: usize, data: SceneData, sample: &[f32]) -> SceneStep {
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for v in sample.iter().filter(|v| v.is_finite()) {
+            lo = lo.min(*v);
+            hi = hi.max(*v);
+        }
+        SceneStep {
+            step,
+            data,
+            stats: (lo <= hi).then_some((lo, hi)),
+            robust: firstlook_core::stats::quantile_range(sample, 0.02, 0.98, 1 << 18),
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        match &self.data {
+            SceneData::Volume(v) => v.data.len() * 4,
+            SceneData::Surface(g) => g.data.len() * 4,
+            SceneData::Points { points, .. } => points.len() * 16,
+        }
+    }
+}
+
+/// The steps a read along `dim` should cover so `step` comes with the rest
+/// of its chunk: the chunk-aligned block holding it, if the variable is
+/// chunked along `dim` and the block fits in `max_bytes`.
+pub fn read_around(
+    var: &Variable,
+    dim: usize,
+    step: usize,
+    step_bytes: usize,
+    max_bytes: usize,
+) -> Option<(usize, usize, usize)> {
+    let c = *var.storage.chunks.as_ref()?.get(dim)?;
+    let n = var.dims.get(dim)?.len;
+    if c <= 1 || step >= n {
+        return None;
+    }
+    let start = step - step % c;
+    let count = c.min(n - start);
+    (count > 1 && count * step_bytes <= max_bytes).then_some((dim, start, count))
 }
 
 impl ScenePane {
@@ -524,6 +703,7 @@ impl ScenePane {
             z_dim: self.z_dim,
             indices: self.indices.clone(),
             points: self.points.clone(),
+            around: None,
             flip: [
                 desc(self.x_dim),
                 desc(self.y_dim),
@@ -534,15 +714,18 @@ impl ScenePane {
     }
 }
 
-/// Read and arrange the data for a scene; returns it with (min, max) and a
-/// sample for robust limits.
+/// Read and arrange the data for a scene: the requested step, or every
+/// step of `req.around`.
 pub fn load(
     src: &dyn DataSource,
     req: &SceneRequest,
     cancel: &CancelToken,
-) -> Result<(SceneData, Vec<f32>), String> {
+) -> Result<Vec<SceneStep>, String> {
     match req.kind {
-        SceneKind::Points => load_points(src, req, cancel),
+        SceneKind::Points => {
+            let (data, sample) = load_points(src, req, cancel)?;
+            Ok(vec![SceneStep::new(0, data, &sample)])
+        }
         SceneKind::Surface | SceneKind::Volume => {
             let shape = req.var.shape();
             let mut drawn = vec![req.x_dim, req.y_dim];
@@ -583,40 +766,63 @@ pub fn load(
                             count: shape[d].div_ceil(stride[k]),
                             stride: stride[k],
                         },
-                        None => DimSlice::index(req.indices[d].min(shape[d].saturating_sub(1))),
+                        None => match req.around {
+                            Some((dim, start, count)) if dim == d => DimSlice {
+                                start,
+                                count,
+                                stride: 1,
+                            },
+                            _ => DimSlice::index(req.indices[d].min(shape[d].saturating_sub(1))),
+                        },
                     })
                     .collect(),
             );
-            let arr = read_decoded_f32(src, &req.var, &slab, cancel).map_err(|e| e.to_string())?;
+            let arr = read_display_f32(src, &req.var, &slab, cancel).map_err(|e| e.to_string())?;
             let counts: Vec<usize> = slab.0.iter().map(|s| s.count).collect();
             // Output order: outermost first — (y, x) for surfaces, (z, y, x)
-            // for volumes.
-            let order: Vec<usize> = drawn.iter().rev().copied().collect();
-            let flips: Vec<bool> = match req.kind {
+            // for volumes — after the steps of `around`, if any.
+            let mut order: Vec<usize> = drawn.iter().rev().copied().collect();
+            let mut flips: Vec<bool> = match req.kind {
                 SceneKind::Surface => vec![req.flip[1], req.flip[0]],
                 _ => vec![req.flip[2], req.flip[1], req.flip[0]],
             };
-            let data = reorder(&arr.data, &counts, &order, &flips);
-            let sample = data.clone();
+            let (steps, first) = match req.around {
+                Some((dim, start, count)) => {
+                    order.insert(0, dim);
+                    flips.insert(0, false);
+                    (count, start)
+                }
+                None => (1, 0),
+            };
+            let all = reorder(&arr.data, &counts, &order, &flips);
+            let per = all.len() / steps.max(1);
             let n = |d: usize| counts[d] as u32;
-            Ok((
-                match req.kind {
+            let mut out = Vec::with_capacity(steps);
+            for (j, data) in all.chunks(per.max(1)).enumerate() {
+                cancel.check().map_err(|e| e.to_string())?;
+                let step = match req.around {
+                    Some(_) => first + j,
+                    None => 0,
+                };
+                let data: Arc<[f32]> = data.into();
+                let scene = match req.kind {
                     SceneKind::Surface => SceneData::Surface(Grid2D {
                         width: n(req.x_dim),
                         height: n(req.y_dim),
-                        data: data.into(),
+                        data: data.clone(),
                         version: next_version(),
                     }),
-                    _ => SceneData::Volume(Volume3D {
-                        nx: n(req.x_dim),
-                        ny: n(req.y_dim),
-                        nz: n(req.z_dim.unwrap()),
-                        data: data.into(),
-                        version: next_version(),
-                    }),
-                },
-                sample,
-            ))
+                    _ => SceneData::Volume(Volume3D::new(
+                        n(req.x_dim),
+                        n(req.y_dim),
+                        n(req.z_dim.unwrap()),
+                        data.clone(),
+                        next_version(),
+                    )),
+                };
+                out.push(SceneStep::new(step, scene, &data));
+            }
+            Ok(out)
         }
     }
 }
@@ -751,6 +957,119 @@ fn load_points(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn volume_source() -> firstlook_core::source::MemSource {
+        // v[t][z][y][x] = 1000 t + 100 z + 10 y + x
+        let mut values = Vec::new();
+        for t in 0..3 {
+            for z in 0..2 {
+                for y in 0..3 {
+                    for x in 0..4 {
+                        values.push((1000 * t + 100 * z + 10 * y + x) as f64);
+                    }
+                }
+            }
+        }
+        firstlook_core::source::MemSource::new(
+            "test",
+            vec![(
+                "v",
+                vec![("t", 3), ("z", 2), ("y", 3), ("x", 4)],
+                vec![],
+                values,
+            )],
+        )
+    }
+
+    fn volume_request(src: &dyn DataSource, around: Option<(usize, usize, usize)>) -> SceneRequest {
+        let meta = src.metadata();
+        SceneRequest {
+            kind: SceneKind::Volume,
+            var: meta.variable("/v").unwrap().clone(),
+            x_dim: 3,
+            y_dim: 2,
+            z_dim: Some(1),
+            indices: vec![1, 0, 0, 0],
+            points: None,
+            flip: [false; 3],
+            meta,
+            around,
+        }
+    }
+
+    fn voxels(step: &SceneStep) -> Vec<f32> {
+        match &step.data {
+            SceneData::Volume(v) => v.data.to_vec(),
+            _ => panic!("not a volume"),
+        }
+    }
+
+    #[test]
+    fn reads_one_step_or_a_chunk_of_steps() {
+        let src = volume_source();
+        let one = load(&src, &volume_request(&src, None), &CancelToken::new()).unwrap();
+        assert_eq!(one.len(), 1);
+        let v = voxels(&one[0]);
+        assert_eq!((v[0], v[v.len() - 1]), (1000.0, 1123.0));
+        assert_eq!(one[0].stats, Some((1000.0, 1123.0)));
+
+        // Steps 1 and 2 in one read: each is the same as reading it alone.
+        let two = load(
+            &src,
+            &volume_request(&src, Some((0, 1, 2))),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert_eq!(two.iter().map(|s| s.step).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(voxels(&two[0]), v);
+        let w = voxels(&two[1]);
+        assert_eq!(
+            (w[0], w[1], w[4], w[12], w[w.len() - 1]),
+            (2000.0, 2001.0, 2010.0, 2100.0, 2123.0)
+        );
+    }
+
+    #[test]
+    fn reads_around_whole_chunks_that_fit() {
+        let src = volume_source();
+        let mut var = src.metadata().variable("/v").unwrap().clone();
+        var.dims[0].len = 10;
+        assert_eq!(read_around(&var, 0, 5, 100, 1000), None, "not chunked");
+        var.storage.chunks = Some(vec![4, 2, 3, 4]);
+        assert_eq!(read_around(&var, 0, 5, 100, 1000), Some((0, 4, 4)));
+        assert_eq!(
+            read_around(&var, 0, 9, 100, 1000),
+            Some((0, 8, 2)),
+            "last chunk is short"
+        );
+        assert_eq!(read_around(&var, 0, 5, 300, 1000), None, "too big");
+        var.storage.chunks = Some(vec![1, 2, 3, 4]);
+        assert_eq!(
+            read_around(&var, 0, 5, 100, 1000),
+            None,
+            "one step per chunk"
+        );
+    }
+
+    #[test]
+    fn scene_cache_drops_least_recently_used() {
+        let src = volume_source();
+        let steps = load(
+            &src,
+            &volume_request(&src, Some((0, 0, 3))),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        let bytes = steps[0].bytes();
+        let mut cache = SceneCache::new(2 * bytes);
+        let mut it = steps.into_iter();
+        cache.insert("a".into(), it.next().unwrap());
+        cache.insert("b".into(), it.next().unwrap());
+        assert!(cache.get("a").is_some()); // a is now the most recent
+        cache.insert("c".into(), it.next().unwrap());
+        assert!(cache.contains("a") && cache.contains("c") && !cache.contains("b"));
+        assert_eq!(cache.bytes(), 2 * bytes);
+    }
 
     #[test]
     fn reorder_transposes_and_flips() {

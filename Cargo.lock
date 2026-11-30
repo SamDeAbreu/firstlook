@@ -1781,6 +1781,7 @@ name = "firstlook-protocol"
 version = "0.1.0"
 dependencies = [
  "firstlook-core",
+ "half",
  "lz4_flex",
  "postcard",
  "serde",

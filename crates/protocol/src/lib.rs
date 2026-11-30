@@ -19,7 +19,7 @@ mod floats;
 mod frame;
 mod messages;
 
-pub use floats::Floats;
+pub use floats::{Floats, Halves};
 pub use frame::{FrameError, MAX_FRAME, read_frame, write_frame};
 pub use messages::*;
 
@@ -58,13 +58,13 @@ pub fn skip_to_marker(r: &mut dyn std::io::Read) -> std::io::Result<String> {
 }
 
 /// Protocol version. Client and agent refuse to talk across versions.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// What `firstlook --version` prints after the program name: the release
 /// and the protocol, so the client can tell whether an installed agent can
 /// talk to it before starting it. Keep the number in step with
 /// [`PROTOCOL_VERSION`] (a test checks).
-pub const VERSION_STRING: &str = concat!(env!("CARGO_PKG_VERSION"), " protocol 4");
+pub const VERSION_STRING: &str = concat!(env!("CARGO_PKG_VERSION"), " protocol 5");
 
 pub use firstlook_core::VERSION as FIRSTLOOK_VERSION;
 

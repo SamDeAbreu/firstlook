@@ -259,6 +259,27 @@ impl DataSource for RemoteSource {
         }
     }
 
+    fn read_display(
+        &self,
+        var: &str,
+        slab: &Hyperslab,
+        cancel: &CancelToken,
+    ) -> Option<Result<NdArray<f32>>> {
+        let r = self.call(
+            |handle| Request::ReadDisplay {
+                handle,
+                var: var.to_string(),
+                slab: slab.clone(),
+            },
+            cancel,
+        );
+        Some(match r {
+            Ok(Response::F16 { shape, data }) => Ok(NdArray::new(shape, data.values())),
+            Ok(_) => Err(Error::Other("unexpected reply".into())),
+            Err(e) => Err(e),
+        })
+    }
+
     fn read_f64(&self, var: &str, slab: &Hyperslab, cancel: &CancelToken) -> Result<NdArray<f64>> {
         match self.call(
             |handle| Request::ReadF64 {

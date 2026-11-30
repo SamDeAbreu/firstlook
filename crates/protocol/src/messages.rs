@@ -1,7 +1,7 @@
 //! Requests and responses.
 
-use crate::Floats;
 use crate::frame::{FrameError, read_frame, write_frame};
+use crate::{Floats, Halves};
 use firstlook_core::analysis::DerivedSpec;
 use firstlook_core::model::DatasetMeta;
 use firstlook_core::model::Variable;
@@ -98,6 +98,13 @@ pub enum Request {
     /// The places this agent may read: the paths given to `firstlook
     /// serve`, or the home directory for an unrestricted agent.
     Roots,
+    /// CF-decoded values for display, as half floats over their own range
+    /// (3-D views): about half the bytes of `ReadF32`. Answered by `F16`.
+    ReadDisplay {
+        handle: Handle,
+        var: String,
+        slab: Hyperslab,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -185,6 +192,11 @@ pub enum Response {
     Removed(Vec<String>),
     /// Answer to `Roots`: entries named by their full paths.
     Roots(Vec<DirEntry>),
+    /// Answer to `ReadDisplay`.
+    F16 {
+        shape: Vec<usize>,
+        data: Halves,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

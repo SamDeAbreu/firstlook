@@ -273,6 +273,22 @@ pub fn read_decoded_f32(
     Ok(NdArray::new(arr.shape, data))
 }
 
+/// CF-decoded values for display (3-D views): compact half floats from
+/// sources that offer them (remote data), else exact as
+/// [`read_decoded_f32`]. Half floats keep each value within 1/2048 of the
+/// range of the values read, the precision the GPU keeps anyway.
+pub fn read_display_f32(
+    src: &dyn DataSource,
+    var: &Variable,
+    slab: &Hyperslab,
+    cancel: &CancelToken,
+) -> Result<NdArray<f32>> {
+    match src.read_display(&var.path, slab, cancel) {
+        Some(r) => r,
+        None => read_decoded_f32(src, var, slab, cancel),
+    }
+}
+
 pub fn read_decoded_f64(
     src: &dyn DataSource,
     var: &Variable,
