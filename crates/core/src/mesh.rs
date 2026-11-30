@@ -27,6 +27,10 @@ pub enum MeshKind {
     Mpas,
     /// Cells with longitude/latitude bounds (ICON, FESOM, CF cell bounds).
     CellBounds,
+    /// A projected grid placed by its grid mapping.
+    Projected,
+    /// A grid with no geography, stretched over the sphere.
+    Wrapped,
 }
 
 impl MeshKind {
@@ -37,6 +41,8 @@ impl MeshKind {
             MeshKind::Ugrid => "UGRID mesh",
             MeshKind::Mpas => "MPAS mesh",
             MeshKind::CellBounds => "unstructured cells",
+            MeshKind::Projected => "projected grid",
+            MeshKind::Wrapped => "grid wrapped onto a sphere (not geographic)",
         }
     }
 }
@@ -70,6 +76,124 @@ pub struct MeshSpec {
     pub conn: Option<Connectivity>,
     /// Coordinates in radians (MPAS, ICON) rather than degrees.
     pub radians: bool,
+    /// Longitude/latitude computed rather than read (projected or
+    /// wrapped grids; `lon`/`lat` are then empty).
+    pub synth: Option<Synth>,
+}
+
+/// Where computed longitudes and latitudes come from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Synth {
+    /// 1-D x/y coordinate variables (or indices) through a grid mapping;
+    /// `scale` turns their units into metres.
+    Projected {
+        x: Option<String>,
+        y: Option<String>,
+        x_dim: usize,
+        y_dim: usize,
+        mapping: crate::cf::gridmap::GridMapping,
+        scale: [f64; 2],
+        len: [usize; 2],
+    },
+    /// x across 360° of longitude and y across 180° of latitude.
+    Wrapped {
+        x: Option<String>,
+        y: Option<String>,
+        x_dim: usize,
+        y_dim: usize,
+        len: [usize; 2],
+    },
+}
+
+/// Names `load` gives computed longitudes and latitudes.
+const SYNTH_LON: &str = "\u{0}lon";
+const SYNTH_LAT: &str = "\u{0}lat";
+
+impl Synth {
+    pub fn dims(&self) -> (usize, usize) {
+        match self {
+            Synth::Projected { x_dim, y_dim, .. } | Synth::Wrapped { x_dim, y_dim, .. } => {
+                (*x_dim, *y_dim)
+            }
+        }
+    }
+}
+
+/// `var` on its grid dimensions `x_dim` and `y_dim` as cells on the
+/// sphere: placed by its grid mapping when it has one this crate knows
+/// (projected or rotated-pole grids), else stretched over the whole sphere
+/// with no geographic meaning.
+pub fn detect_flat(
+    meta: &DatasetMeta,
+    var: &Variable,
+    x_dim: usize,
+    y_dim: usize,
+) -> Option<MeshSpec> {
+    if x_dim == y_dim || x_dim >= var.ndim() || y_dim >= var.ndim() {
+        return None;
+    }
+    let cf = VarCf::analyze(meta, var);
+    let (xc, yc) = (cf.dims[x_dim].var.clone(), cf.dims[y_dim].var.clone());
+    let mapping = cf
+        .grid_mapping
+        .as_deref()
+        // `grid_mapping` may be "crs" or "crs: x y" (extended form).
+        .and_then(|g| g.split([':', ' ']).next())
+        .and_then(|g| meta.resolve_in_scope(&var.path, g))
+        .and_then(crate::cf::gridmap::GridMapping::from_var);
+    let mut dims = vec![x_dim, y_dim];
+    dims.sort();
+    let len = [var.dims[x_dim].len, var.dims[y_dim].len];
+    let synth = match (mapping, &xc, &yc) {
+        (Some(m), Some(xp), Some(yp)) => {
+            let unit = |p: &str| {
+                if m.uses_degrees() {
+                    1.0
+                } else {
+                    crate::cf::gridmap::metres_per_unit(meta.variable(p).and_then(|v| v.units()))
+                }
+            };
+            Synth::Projected {
+                x: Some(xp.clone()),
+                y: Some(yp.clone()),
+                x_dim,
+                y_dim,
+                mapping: m,
+                scale: [unit(xp), unit(yp)],
+                len,
+            }
+        }
+        _ => Synth::Wrapped {
+            x: xc,
+            y: yc,
+            x_dim,
+            y_dim,
+            len,
+        },
+    };
+    let kind = match synth {
+        Synth::Projected { .. } => MeshKind::Projected,
+        Synth::Wrapped { .. } => MeshKind::Wrapped,
+    };
+    Some(MeshSpec {
+        kind,
+        dims,
+        lon: SYNTH_LON.into(),
+        lat: SYNTH_LAT.into(),
+        lon_bnds: None,
+        lat_bnds: None,
+        conn: None,
+        radians: false,
+        synth: Some(synth),
+    })
+}
+
+/// The grid mapping's name for a variable, if it has one FirstLook can use.
+pub fn mapping_of(meta: &DatasetMeta, var: &Variable) -> Option<crate::cf::gridmap::GridMapping> {
+    var.attr_str("grid_mapping")
+        .and_then(|g| g.trim().split([':', ' ']).next())
+        .and_then(|g| meta.resolve_in_scope(&var.path, g))
+        .and_then(crate::cf::gridmap::GridMapping::from_var)
 }
 
 fn is_radians(v: &Variable) -> bool {
@@ -109,6 +233,7 @@ pub fn detect(meta: &DatasetMeta, var: &Variable) -> Option<MeshSpec> {
                     lat_bnds: bnds(la),
                     conn: None,
                     radians: is_radians(lv),
+                    synth: None,
                 });
             }
         }
@@ -173,6 +298,7 @@ pub fn detect(meta: &DatasetMeta, var: &Variable) -> Option<MeshSpec> {
                 start_index: start,
             }),
             radians: is_radians(node_lon),
+            synth: None,
         });
     }
 
@@ -202,6 +328,7 @@ pub fn detect(meta: &DatasetMeta, var: &Variable) -> Option<MeshSpec> {
                     start_index: 1,
                 }),
                 radians: true,
+                synth: None,
             });
         }
     }
@@ -242,6 +369,7 @@ pub fn detect(meta: &DatasetMeta, var: &Variable) -> Option<MeshSpec> {
         lat_bnds: Some(ab),
         conn: None,
         radians: is_radians(lon),
+        synth: None,
     })
 }
 
@@ -520,7 +648,7 @@ pub fn load(
             .cloned()
             .ok_or_else(|| Error::NoSuchVariable(p.to_string()))
     };
-    let read = |p: &str| -> Result<(Vec<usize>, Vec<f64>)> {
+    let read_file = |p: &str| -> Result<(Vec<usize>, Vec<f64>)> {
         let v = var(p)?;
         let a = read_decoded_f64(src, &v, &Hyperslab::full(&v.shape()), cancel)?;
         let k = if spec.radians {
@@ -530,8 +658,22 @@ pub fn load(
         };
         Ok((a.shape.clone(), a.data.iter().map(|x| x * k).collect()))
     };
+    // Projected and wrapped grids: longitude/latitude computed per point.
+    let computed = match &spec.synth {
+        Some(sy) => Some(synth_lonlat(sy, &|p: &str| read_file(p).map(|r| r.1))?),
+        None => None,
+    };
+    let read = |p: &str| -> Result<(Vec<usize>, Vec<f64>)> {
+        match (&computed, p) {
+            (Some((shape, lon, _)), SYNTH_LON) => Ok((shape.clone(), lon.clone())),
+            (Some((shape, _, lat)), SYNTH_LAT) => Ok((shape.clone(), lat.clone())),
+            _ => read_file(p),
+        }
+    };
     let mut g = match spec.kind {
-        MeshKind::Curvilinear | MeshKind::CubedSphere => curvilinear(&read, spec, max_cells)?,
+        MeshKind::Curvilinear | MeshKind::CubedSphere | MeshKind::Projected | MeshKind::Wrapped => {
+            curvilinear(&read, spec, max_cells)?
+        }
         _ => unstructured(&read, spec)?,
     };
     g.build_bins();
@@ -539,6 +681,97 @@ pub fn load(
 }
 
 type Reader<'a> = dyn Fn(&str) -> Result<(Vec<usize>, Vec<f64>)> + 'a;
+
+/// Longitude and latitude of every point of a projected or wrapped grid,
+/// shaped like the variable's two grid dimensions (in its order).
+#[allow(clippy::type_complexity)]
+fn synth_lonlat(
+    sy: &Synth,
+    read: &dyn Fn(&str) -> Result<Vec<f64>>,
+) -> Result<(Vec<usize>, Vec<f64>, Vec<f64>)> {
+    let coord = |p: &Option<String>, n: usize| -> Result<Vec<f64>> {
+        match p {
+            Some(p) => {
+                let v = read(p)?;
+                Ok(if v.len() == n {
+                    v
+                } else {
+                    (0..n).map(|i| i as f64).collect()
+                })
+            }
+            None => Ok((0..n).map(|i| i as f64).collect()),
+        }
+    };
+    let (xd, yd) = sy.dims();
+    let (x, y, len) = match sy {
+        Synth::Projected { x, y, len, .. } | Synth::Wrapped { x, y, len, .. } => (x, y, *len),
+    };
+    let (xs, ys) = (coord(x, len[0])?, coord(y, len[1])?);
+    let (nx, ny) = (len[0], len[1]);
+    let lonlat = |ix: usize, iy: usize| -> (f64, f64) {
+        match sy {
+            Synth::Projected { mapping, scale, .. } => mapping
+                .inverse(xs[ix] * scale[0], ys[iy] * scale[1])
+                .unwrap_or((f64::NAN, f64::NAN)),
+            Synth::Wrapped { .. } => {
+                // Cell centres spread evenly by coordinate value: larger x
+                // further east, larger y further north (as the heatmap
+                // draws them).
+                let frac = |v: &[f64], i: usize| -> f64 {
+                    let n = v.len().max(1);
+                    let (lo, hi) = v
+                        .iter()
+                        .fold((f64::MAX, f64::MIN), |m, &x| (m.0.min(x), m.1.max(x)));
+                    let t = if n > 1 && hi > lo {
+                        (v[i] - lo) / (hi - lo)
+                    } else {
+                        0.5
+                    };
+                    (t * (n as f64 - 1.0) + 0.5) / n as f64
+                };
+                (
+                    -180.0 + 360.0 * frac(&xs, ix),
+                    -90.0 + 180.0 * frac(&ys, iy),
+                )
+            }
+        }
+    };
+    // Row-major over the two dims in the variable's order.
+    let x_first = xd < yd;
+    let (n0, n1) = if x_first { (nx, ny) } else { (ny, nx) };
+    let mut lon = Vec::with_capacity(n0 * n1);
+    let mut lat = Vec::with_capacity(n0 * n1);
+    for a in 0..n0 {
+        for b in 0..n1 {
+            let (ix, iy) = if x_first { (a, b) } else { (b, a) };
+            let (l, p) = lonlat(ix, iy);
+            lon.push(l);
+            lat.push(p);
+        }
+    }
+    // Points outside a projection's domain (off an orthographic disk)
+    // take their row neighbour's position, so no cell has NaN corners.
+    for row in 0..n0 {
+        let r = row * n1;
+        let first = (0..n1).find(|&k| lon[r + k].is_finite());
+        let Some(f) = first else { continue };
+        let mut last = (lon[r + f], lat[r + f]);
+        for k in 0..n1 {
+            if lon[r + k].is_finite() {
+                last = (lon[r + k], lat[r + k]);
+            } else {
+                lon[r + k] = last.0;
+                lat[r + k] = last.1;
+            }
+        }
+    }
+    if lon.iter().any(|v| !v.is_finite()) {
+        return Err(Error::Other(
+            "the grid mapping places no point of some rows".into(),
+        ));
+    }
+    Ok((vec![n0, n1], lon, lat))
+}
 
 fn curvilinear(read: &Reader, spec: &MeshSpec, max_cells: usize) -> Result<MeshGeometry> {
     let (shape, lon) = read(&spec.lon)?;
@@ -904,6 +1137,53 @@ fn unstructured(read: &Reader, spec: &MeshSpec) -> Result<MeshGeometry> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wrapped_and_projected_grids_get_positions() {
+        // (y, x) order, x ascending, y descending: y's first row is north.
+        let w = Synth::Wrapped {
+            x: Some("x".into()),
+            y: Some("y".into()),
+            x_dim: 1,
+            y_dim: 0,
+            len: [4, 2],
+        };
+        let read = |p: &str| -> Result<Vec<f64>> {
+            Ok(match p {
+                "x" => vec![0.0, 1.0, 2.0, 3.0],
+                _ => vec![10.0, 0.0],
+            })
+        };
+        let (shape, lon, lat) = synth_lonlat(&w, &read).unwrap();
+        assert_eq!(shape, vec![2, 4]);
+        assert_eq!(lon[..4], [-135.0, -45.0, 45.0, 135.0]);
+        // Descending y: the first row (y = 10, the largest) is north.
+        assert_eq!((lat[0], lat[4]), (45.0, -45.0));
+        // A rotated-pole grid: its (0, 0) is at 18°E, 50.75°N.
+        let m = crate::cf::gridmap::GridMapping {
+            kind: crate::cf::gridmap::MappingKind::RotatedPole {
+                pole_lat: 39.25,
+                pole_lon: -162.0,
+                north_pole_grid_lon: 0.0,
+            },
+            a: 6371229.0,
+            e: 0.0,
+            false_easting: 0.0,
+            false_northing: 0.0,
+        };
+        let p = Synth::Projected {
+            x: Some("rlon".into()),
+            y: Some("rlat".into()),
+            x_dim: 1,
+            y_dim: 0,
+            mapping: m,
+            scale: [1.0, 1.0],
+            len: [3, 3],
+        };
+        let read = |_: &str| -> Result<Vec<f64>> { Ok(vec![-1.0, 0.0, 1.0]) };
+        let (_, lon, lat) = synth_lonlat(&p, &read).unwrap();
+        assert!((lon[4] - 18.0).abs() < 1e-9 && (lat[4] - 50.75).abs() < 1e-9);
+    }
+
     use super::*;
     use crate::model::AttrValue;
     use crate::source::MemSource;

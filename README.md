@@ -38,6 +38,7 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
   - **Overlays:** Natural Earth coastlines (public domain, 1:110m and 1:50m when zoomed in) and a graticule. Coastlines also show on unprojected lon/lat maps.
   - **Navigation:** drag to pan, or to turn the globe and azimuthal views; scroll to zoom; double-click to reset. You can also set the centre longitude and latitude directly.
   - **Interaction:** hover values, point picks, area means and markers all work through the projection.
+- **Any grid on a globe** (**Globe** under Plot type, from a flat map that is not on longitude/latitude). A grid with a CF `grid_mapping` is placed by it: polar stereographic, Lambert conformal conic, Mercator, transverse Mercator, Lambert azimuthal equal-area and Albers equal-area (on the mapping's ellipsoid), oblique stereographic and orthographic (spherical), and rotated-pole grids (whose rotated longitude/latitude are no longer mistaken for true ones). Each cell is then drawn like a curvilinear grid's, with coastlines, in any projection. A grid with no geography (an idealized box in km, or bare indices) is stretched over the sphere instead, x around and y pole to pole, with a notice that positions there mean nothing geographically. **Heatmap** goes back to the flat grid.
 - **Curvilinear and unstructured grids**, plotted automatically when a variable lives on one:
 
   ![A ROMS ocean grid (curvilinear) with the hover card](docs/screenshots/m7-roms-curvilinear.png)

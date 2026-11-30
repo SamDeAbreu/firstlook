@@ -87,6 +87,8 @@ pub struct MapPane {
     pub auto_fit: bool,
     /// Keep the view when the coordinates arrive (a pane rebuilt by undo).
     pub keep_view: bool,
+    /// The grid is rotated-pole: its "longitude/latitude" are not true ones.
+    pub rotated_grid: bool,
     pub last_rect: Option<egui::Rect>,
     /// Color range in use.
     pub range: (f64, f64),
@@ -202,6 +204,13 @@ impl MapPane {
         let coords = cf.dims.iter().cloned().map(Coord::index_only).collect();
         let n = var.ndim();
         let (x, y) = cf.suggest_xy().unwrap_or((n.saturating_sub(1), 0));
+        // Rotated-pole grids look like longitude/latitude but are not.
+        let rotated_grid = firstlook_core::mesh::mapping_of(meta, var).is_some_and(|m| {
+            matches!(
+                m.kind,
+                firstlook_core::cf::gridmap::MappingKind::RotatedPole { .. }
+            )
+        });
         let geographic = n >= 2
             && cf.dims[x].kind == AxisKind::Longitude
             && cf.dims[y].kind == AxisKind::Latitude;
@@ -227,6 +236,7 @@ impl MapPane {
             needs_fit: true,
             auto_fit: true,
             keep_view: false,
+            rotated_grid,
             last_rect: None,
             range: (0.0, 1.0),
             stats: None,
@@ -323,7 +333,8 @@ impl MapPane {
 
     /// Plotted as longitude (x) against latitude (y), with coordinate values.
     pub fn is_geographic(&self) -> bool {
-        self.coords_loaded
+        !self.rotated_grid
+            && self.coords_loaded
             && self.cf.dims[self.x_dim].kind == AxisKind::Longitude
             && self.cf.dims[self.y_dim].kind == AxisKind::Latitude
             && self.coords[self.x_dim].values.is_some()

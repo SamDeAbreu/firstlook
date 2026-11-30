@@ -124,6 +124,10 @@ pub enum PaneState {
         coastlines: bool,
         graticule: bool,
         linked: bool,
+        /// A flat grid's (x, y) dimensions put on the globe (projected or
+        /// wrapped), rather than a curvilinear or unstructured mesh.
+        #[serde(default)]
+        grid: Option<(usize, usize)>,
     },
     Empty,
 }
@@ -340,6 +344,7 @@ impl FirstLookApp {
                 coastlines: m.coastlines,
                 graticule: m.graticule,
                 linked: e.linked,
+                grid: m.spec.synth.as_ref().map(|s| s.dims()),
             }),
             Pane::Empty => Some(PaneState::Empty),
         }
@@ -687,11 +692,16 @@ impl FirstLookApp {
                 coastlines,
                 graticule,
                 linked,
+                grid,
             } => {
                 let Some((id, uid, meta, v)) = lookup(*dataset, var) else {
                     return (Pane::Empty, *linked);
                 };
-                let Some(spec) = firstlook_core::mesh::detect(&meta, &v) else {
+                let spec = match grid {
+                    Some((x, y)) => firstlook_core::mesh::detect_flat(&meta, &v, *x, *y),
+                    None => firstlook_core::mesh::detect(&meta, &v),
+                };
+                let Some(spec) = spec else {
                     return (Pane::Empty, *linked);
                 };
                 let mut m = crate::mesh_pane::MeshPane::new(id, uid, &meta, &v, spec);

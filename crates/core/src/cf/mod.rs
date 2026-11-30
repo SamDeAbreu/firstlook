@@ -1,6 +1,7 @@
 //! CF-convention interpretation of a variable: what each dimension means,
 //! how values decode, and which auxiliary coordinates and grid mapping apply.
 
+pub mod gridmap;
 pub mod packing;
 pub mod time;
 

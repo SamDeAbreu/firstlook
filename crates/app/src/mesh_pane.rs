@@ -105,12 +105,13 @@ impl MeshPane {
     /// Identifies the grid (for the geometry cache).
     pub fn geom_key(&self) -> String {
         format!(
-            "{}|{}|{}|{:?}|{:?}",
+            "{}|{}|{}|{:?}|{:?}|{:?}",
             self.source_uid,
             self.spec.lon,
             self.spec.lat,
             self.spec.lon_bnds,
-            self.spec.conn.as_ref().map(|c| &c.cells)
+            self.spec.conn.as_ref().map(|c| &c.cells),
+            self.spec.synth
         )
     }
 

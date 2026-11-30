@@ -287,6 +287,9 @@ pub enum Action {
     ToScene(PaneId, scene::SceneKind),
     /// Back from a 3-D view to a map.
     ToMap(PaneId),
+    /// A flat map that is not on longitude/latitude, onto a globe (by its
+    /// grid mapping, or stretched over the sphere).
+    ToGlobe(PaneId),
     /// A click on a cell of a curvilinear/unstructured map.
     PickCell {
         pane: PaneId,
@@ -922,12 +925,79 @@ impl FirstLookApp {
 
     /// Back from a 3-D view to a map of the same variable.
     pub(crate) fn scene_to_map(&mut self, pane: PaneId) {
-        let Some(Pane::Scene(s)) = self.panes.get(&pane).map(|e| &e.pane) else {
+        match self.panes.get(&pane).map(|e| &e.pane) {
+            Some(Pane::Scene(s)) => {
+                let (d, p) = (s.dataset, s.var.path.clone());
+                self.focused = Some(pane);
+                self.plot_variable(d, &p, Target::Focused);
+            }
+            // A projected or wrapped grid's globe, back to its heatmap.
+            Some(Pane::Mesh(m)) if m.spec.synth.is_some() => {
+                let Some((xd, yd)) = m.spec.synth.as_ref().map(|s| s.dims()) else {
+                    return;
+                };
+                let (d, uid, var) = (m.dataset, m.source_uid, m.var.clone());
+                let (indices, color) = (m.indices.clone(), m.color.clone());
+                let Some(meta) = self.dataset(d).map(|ds| ds.meta.clone()) else {
+                    return;
+                };
+                let mut map = MapPane::new(d, uid, &meta, &var);
+                map.x_dim = xd;
+                map.y_dim = yd;
+                if indices.len() == map.indices.len() {
+                    map.indices = indices;
+                }
+                map.color = color;
+                if let Some(e) = self.panes.get_mut(&pane) {
+                    crate::cancel_pane(&e.pane);
+                    e.pane = Pane::Map(Box::new(map));
+                }
+                self.focused = Some(pane);
+                self.load_map_coords(pane);
+            }
+            _ => {}
+        }
+    }
+
+    /// A flat map not on longitude/latitude, onto a globe.
+    fn map_to_globe(&mut self, pane: PaneId) {
+        let Some(Pane::Map(m)) = self.panes.get(&pane).map(|e| &e.pane) else {
             return;
         };
-        let (d, p) = (s.dataset, s.var.path.clone());
+        let (d, uid, var) = (m.dataset, m.source_uid, m.var.clone());
+        let (xd, yd, indices, color) = (m.x_dim, m.y_dim, m.indices.clone(), m.color.clone());
+        let Some(meta) = self.dataset(d).map(|ds| ds.meta.clone()) else {
+            return;
+        };
+        let Some(spec) = firstlook_core::mesh::detect_flat(&meta, &var, xd, yd) else {
+            return;
+        };
+        let wrapped = spec.kind == firstlook_core::mesh::MeshKind::Wrapped;
+        let mut mesh = mesh_pane::MeshPane::new(d, uid, &meta, &var, spec);
+        mesh.projection =
+            firstlook_render::ProjParams::new(firstlook_render::Projection::Orthographic);
+        if indices.len() == mesh.indices.len() {
+            mesh.indices = indices;
+        }
+        mesh.color = color;
+        // Coastlines mean nothing on a grid stretched over the sphere.
+        mesh.coastlines = !wrapped;
+        mesh.graticule = !wrapped;
+        if wrapped {
+            self.notify(
+                NoticeKind::Info,
+                format!(
+                    "{} has no geographic coordinates: its grid is stretched over the sphere (x around, y pole to pole). Positions on this globe have no geographic meaning.",
+                    var.name
+                ),
+            );
+        }
+        if let Some(e) = self.panes.get_mut(&pane) {
+            crate::cancel_pane(&e.pane);
+            e.pane = Pane::Mesh(Box::new(mesh));
+        }
         self.focused = Some(pane);
-        self.plot_variable(d, &p, Target::Focused);
+        self.load_map_coords(pane);
     }
 
     /// Start geometry and value reads for mesh panes.
@@ -1618,6 +1688,7 @@ impl FirstLookApp {
                 }
                 Action::ToScene(p, kind) => self.open_scene(p, kind),
                 Action::ToMap(p) => self.scene_to_map(p),
+                Action::ToGlobe(p) => self.map_to_globe(p),
                 Action::PickCell { pane, cell } => self.pick_cell(pane, cell),
                 Action::ToggleLink(p) => {
                     if let Some(e) = self.panes.get_mut(&p) {

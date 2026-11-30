@@ -118,22 +118,28 @@ fn plot_type_map(
                     to_line = true;
                 }
                 let r = ui
-                    .add_enabled_ui(geographic, |ui| {
+                    .add_enabled_ui(m.coords_loaded, |ui| {
                         icons::button(
                             ui,
                             Icon::Globe,
                             Some("Globe"),
                             globe,
-                            "The field on a globe: drag to turn it, scroll to zoom",
+                            if geographic {
+                                "The field on a globe: drag to turn it, scroll to zoom"
+                            } else {
+                                "The field on a globe, placed by the file's grid mapping (projected or rotated-pole grids). Without one, the grid is stretched over the sphere, with no geographic meaning."
+                            },
                         )
                     })
                     .inner;
                 if r.clicked() && !globe {
-                    set_projection(m, Some(ProjParams::new(Projection::Orthographic)));
+                    if geographic {
+                        set_projection(m, Some(ProjParams::new(Projection::Orthographic)));
+                    } else {
+                        actions.push(Action::ToGlobe(id));
+                    }
                 }
-                r.on_disabled_hover_text(
-                    "Globes need a longitude/latitude grid on the x and y axes",
-                );
+                r.on_disabled_hover_text("Reading the coordinates…");
                 ui.end_row();
                 let vol_ok = volume_ok(&m.var, m.x_dim, m.y_dim);
                 if let Some(k) = scene_buttons(ui, None, vol_ok, points_ok) {
@@ -171,6 +177,29 @@ fn mesh_controls(
         );
     }
     ui.add_space(4.0);
+    if m.spec.synth.is_some() {
+        ui.horizontal(|ui| {
+            if icons::button(
+                ui,
+                Icon::Heatmap,
+                Some("Heatmap"),
+                false,
+                "Back to the flat heatmap on the data's own grid",
+            )
+            .clicked()
+            {
+                actions.push(Action::ToMap(id));
+            }
+        });
+        if m.spec.kind == firstlook_core::mesh::MeshKind::Wrapped {
+            ui.label(
+                RichText::new("No geographic coordinates: x runs around the sphere and y from pole to pole. Positions and coastlines have no geographic meaning here.")
+                    .weak()
+                    .small(),
+            );
+        }
+        ui.add_space(4.0);
+    }
     section(ui, "Map", true, |ui| {
         ui.horizontal(|ui| {
             ui.label("Projection");
