@@ -122,7 +122,8 @@ hurricane() {
   xdotool mousemove 628 236; sleep 2    # UI position: the frame count
   xdotool click --repeat 2 --delay 80 1; sleep 5
   xdotool key ctrl+a; xdotool type --delay 300 "120"; xdotool key Return; sleep 6
-  click 624 285          # UI position: Save…
+  click 624 285 700      # UI position: Save…
+  xdotool mousemove 150 600   # off the volume, so its tooltip stays out of the frames
   echo "rendering the orbit (each frame waits until drawn; slow without a GPU)…"
   until grep -q "Exported\|Export failed" "$WORK/app.log"; do
     pgrep -x firstlook >/dev/null || { echo "the app exited"; exit 1; }

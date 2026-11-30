@@ -41,13 +41,13 @@ Every picture below is the FirstLook window or one of its exports. The text besi
     </td>
   </tr>
   <tr>
-    <td width="58%"><img src="docs/gallery/hurricane-volume.webp" width="100%" alt="A hurricane's radar reflectivity as a turning 3-D volume in FirstLook, beside a map at 3 km height and a vertical slice across the storm"></td>
+    <td width="58%"><img src="docs/gallery/hurricane-volume.webp" width="100%" alt="A hurricane's radar reflectivity as a turning 3-D volume in FirstLook, beside a map at 2.6 km height and a vertical slice through the eye"></td>
     <td>
       <b>A 3-D field as a volume</b><br><br>
       <b>Data:</b> radar reflectivity of an idealized hurricane, 24 hours × 36 heights × 260 × 260 (synthetic).<br><br>
       <b>In FirstLook:</b><br>
       • The <b>volume pane</b> ray-marches the 3-D grid on the GPU, through an editable opacity curve. You see the eyewall and the spiral rainbands.<br>
-      • Linked panes: a map at 3 km height, and a vertical slice across the storm at 24°N.<br>
+      • Linked panes: a map at 2.6 km height, and a vertical slice through the eye.<br>
       • The turn was recorded with <i>File → Export view → Animation → Orbit the camera</i>.
     </td>
   </tr>
