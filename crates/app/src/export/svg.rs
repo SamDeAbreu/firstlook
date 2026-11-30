@@ -271,10 +271,11 @@ impl Writer<'_> {
                         .find(|f| f.name == n.as_ref())
                         .map(|f| {
                             (
-                                if f.family == "Liberation Sans" {
-                                    "'Liberation Sans', 'DejaVu Sans'"
-                                } else {
-                                    "'Liberation Serif', 'DejaVu Sans'"
+                                match f.family {
+                                    "Liberation Sans" => "'Liberation Sans', 'DejaVu Sans'",
+                                    "Liberation Serif" => "'Liberation Serif', 'DejaVu Sans'",
+                                    "CMU Serif" => "'CMU Serif', 'DejaVu Sans'",
+                                    _ => "'DejaVu Sans'",
                                 },
                                 match (f.bold, f.italic) {
                                     (true, _) => " font-weight=\"bold\"",

@@ -45,6 +45,18 @@ pub struct PyPlan {
     vars: Vec<OutVar>,
     reads: Vec<PlaneRead>,
     images: Vec<(PathBuf, egui::ColorImage)>,
+    /// Font files written beside the script (Computer Modern).
+    files: Vec<(PathBuf, &'static [u8])>,
+}
+
+/// Font weight keywords: Computer Modern's bold is Bold Extended (as in
+/// LaTeX), which matplotlib picks only when asked for that width.
+fn bold_kw(style: &super::FigStyle, bold: bool) -> &'static str {
+    match (bold, style.font == super::FontKind::ComputerModern) {
+        (true, true) => "fontweight=\"bold\", fontstretch=\"expanded\"",
+        (true, false) => "fontweight=\"bold\"",
+        (false, _) => "fontweight=\"normal\"",
+    }
 }
 
 /// A Python string literal (raw when possible, so math reads naturally).
@@ -355,7 +367,7 @@ pub fn plan(
         body.line("# ---- Panel letters ----");
         for (k, &i) in order.iter().enumerate() {
             let text = style.letter_format.apply(k);
-            let weight = if style.letter_bold { "bold" } else { "normal" };
+            let weight = bold_kw(style, style.letter_bold);
             let pos = match (style.letter_inside, page.frames.get(i).copied().flatten()) {
                 (true, Some(f)) => f.min + egui::vec2(2.5, 1.5),
                 _ => fig.panel_rect(&fig.panels[i]).min,
@@ -366,7 +378,7 @@ pub fn plan(
                 ""
             };
             body.line(format!(
-                "fig.text({:.5}, {:.5}, {}, ha=\"left\", va=\"top\", fontsize={}, fontweight=\"{weight}\"{bbox})",
+                "fig.text({:.5}, {:.5}, {}, ha=\"left\", va=\"top\", fontsize={}, {weight}{bbox})",
                 pos.x / body.page.x,
                 1.0 - pos.y / body.page.y,
                 py_str(&text),
@@ -384,12 +396,12 @@ pub fn plan(
             1.0 - t.y * PT_PER_CM / body.page.y,
         );
         body.line(format!(
-            "fig.text({x:.5}, {y:.5}, {}, ha=\"left\", va=\"top\", fontsize={}, color={}, rotation={}, rotation_mode=\"anchor\", fontweight=\"{}\")",
+            "fig.text({x:.5}, {y:.5}, {}, ha=\"left\", va=\"top\", fontsize={}, color={}, rotation={}, rotation_mode=\"anchor\", {})",
             py_str(&t.text),
             pt(t.size_pt),
             hex(t.color),
             py_f(t.angle_deg as f64),
-            if t.bold { "bold" } else { "normal" }
+            bold_kw(style, t.bold)
         ));
     }
     for a in &fig.arrows {
@@ -448,6 +460,21 @@ pub fn plan(
         fig.dpi
     );
     let script = header + &c.s + &footer;
+    // Computer Modern is rarely installed: ship CMU Serif (OFL) with it.
+    let mut files = vec![];
+    if fig.style.font == super::FontKind::ComputerModern {
+        let fonts = dir.join(format!("{stem}_fonts"));
+        for f in crate::theme::FIGURE_FONTS
+            .iter()
+            .filter(|f| f.family == "CMU Serif")
+        {
+            files.push((fonts.join(format!("{}.ttf", f.name)), f.data));
+        }
+        files.push((
+            fonts.join("LICENSE-CMU.txt"),
+            crate::theme::CMU_LICENSE.as_bytes(),
+        ));
+    }
     Ok(PyPlan {
         script_path: script_path.to_path_buf(),
         data_path: dir.join(data_name),
@@ -456,12 +483,12 @@ pub fn plan(
         vars: c.vars,
         reads: c.reads,
         images: c.images,
+        files,
     })
 }
 
 fn header(c: &Ctx, fig: &Figure, stem: &str, data_name: &str) -> String {
     let st = &fig.style;
-    let serif = st.font == super::FontKind::Serif;
     let mut h = String::new();
     let _ = writeln!(
         h,
@@ -490,18 +517,41 @@ fn header(c: &Ctx, fig: &Figure, stem: &str, data_name: &str) -> String {
         h,
         "\nHERE = Path(__file__).resolve().parent\ndata = xr.open_dataset(HERE / \"{data_name}\")\n\n"
     );
+    if st.font == super::FontKind::ComputerModern {
+        let _ = writeln!(
+            h,
+            "# Computer Modern (CMU Serif, SIL Open Font License) comes with this script.\nfrom matplotlib import font_manager\n\nfor font in sorted((HERE / \"{stem}_fonts\").glob(\"*.ttf\")):\n    font_manager.fontManager.addfont(font)\n"
+        );
+    }
     let _ = writeln!(h, "# Typography and lines, as in FirstLook (points).");
-    let family = if serif { "serif" } else { "sans-serif" };
-    let fonts = if serif {
-        "[\"Liberation Serif\", \"Times New Roman\", \"DejaVu Serif\"]"
-    } else {
-        "[\"Liberation Sans\", \"Arial\", \"Helvetica\", \"DejaVu Sans\"]"
+    let (family, fonts, math) = match st.font {
+        super::FontKind::DejaVu => ("sans-serif", "[\"DejaVu Sans\"]", "dejavusans"),
+        super::FontKind::ComputerModern => (
+            "serif",
+            "[\"CMU Serif\", \"cmr10\", \"Computer Modern Roman\", \"DejaVu Serif\"]",
+            "cm",
+        ),
+        super::FontKind::Serif => (
+            "serif",
+            "[\"Liberation Serif\", \"Times New Roman\", \"DejaVu Serif\"]",
+            "dejavuserif",
+        ),
+        super::FontKind::Sans => (
+            "sans-serif",
+            "[\"Liberation Sans\", \"Arial\", \"Helvetica\", \"DejaVu Sans\"]",
+            "dejavusans",
+        ),
     };
     let dir = if st.ticks_inward { "in" } else { "out" };
+    let cm = st.font == super::FontKind::ComputerModern;
     let _ = writeln!(
         h,
-        "mpl.rcParams.update({{\n    \"font.family\": \"{family}\",\n    \"font.{family}\": {fonts},\n    \"mathtext.fontset\": \"{}\",\n    \"font.size\": {},\n    \"axes.labelsize\": {},\n    \"axes.titlesize\": {},\n    \"xtick.labelsize\": {},\n    \"ytick.labelsize\": {},\n    \"legend.fontsize\": {},\n    \"axes.linewidth\": {},\n    \"xtick.major.width\": {},\n    \"ytick.major.width\": {},\n    \"xtick.major.size\": {},\n    \"ytick.major.size\": {},\n    \"xtick.direction\": \"{dir}\",\n    \"ytick.direction\": \"{dir}\",\n    \"pdf.fonttype\": 42,\n    \"svg.fonttype\": \"none\",\n}})",
-        if serif { "dejavuserif" } else { "dejavusans" },
+        "mpl.rcParams.update({{\n    \"font.family\": \"{family}\",\n    \"font.{family}\": {fonts},\n    \"mathtext.fontset\": \"{math}\",\n{}    \"font.size\": {},\n    \"axes.labelsize\": {},\n    \"axes.titlesize\": {},\n    \"xtick.labelsize\": {},\n    \"ytick.labelsize\": {},\n    \"legend.fontsize\": {},\n    \"axes.linewidth\": {},\n    \"xtick.major.width\": {},\n    \"ytick.major.width\": {},\n    \"xtick.major.size\": {},\n    \"ytick.major.size\": {},\n    \"xtick.major.pad\": {},\n    \"ytick.major.pad\": {},\n    \"axes.labelpad\": {},\n    \"axes.titlepad\": {},\n    \"xtick.direction\": \"{dir}\",\n    \"ytick.direction\": \"{dir}\",\n    \"pdf.fonttype\": 42,\n    \"svg.fonttype\": \"none\",\n}})",
+        if cm {
+            "    \"axes.formatter.use_mathtext\": True,\n"
+        } else {
+            ""
+        },
         st.label_pt,
         st.label_pt,
         st.title_pt,
@@ -512,8 +562,18 @@ fn header(c: &Ctx, fig: &Figure, stem: &str, data_name: &str) -> String {
         st.line_pt,
         st.line_pt,
         st.tick_len_pt,
-        st.tick_len_pt
+        st.tick_len_pt,
+        st.tick_pad_pt,
+        st.tick_pad_pt,
+        st.label_pad_pt,
+        st.title_pad_pt,
     );
+    if cm {
+        let _ = writeln!(
+            h,
+            "# Computer Modern through matplotlib's own math renderer (no TeX needed).\n# For real LaTeX instead (needs a TeX installation):\n# mpl.rcParams[\"text.usetex\"] = True"
+        );
+    }
     let _ = writeln!(
         h,
         "\n\ndef cmap(name):\n    \"\"\"A panel's colormap, as FirstLook drew it (256 colors).\"\"\"\n    return ListedColormap(data[name].values, name=name)\n"
@@ -558,7 +618,7 @@ fn panel_code(
             c.line(format!(
                 "ax.set_title({}, pad={:.2})",
                 py_str(&panel.title),
-                style.title_pt * 0.35
+                style.title_pad_pt
             ));
         }
     };
@@ -956,9 +1016,14 @@ fn panel_code(
                 Legend::LowerLeft => Some("lower left"),
             };
             if let Some(loc) = loc {
-                c.line(format!(
-                    "ax.legend(loc=\"{loc}\", frameon=True, fancybox=False, edgecolor=\"#969696\", framealpha=0.9)"
-                ));
+                if style.legend_rounded {
+                    // matplotlib's own legend style.
+                    c.line(format!("ax.legend(loc=\"{loc}\")"));
+                } else {
+                    c.line(format!(
+                        "ax.legend(loc=\"{loc}\", frameon=True, fancybox=False, edgecolor=\"#969696\", framealpha=0.9)"
+                    ));
+                }
             }
             title(c);
             Ok(None)
@@ -1005,7 +1070,14 @@ pub fn write(plan: PyPlan) -> Result<String, String> {
         mut vars,
         reads,
         images,
+        files,
     } = plan;
+    for (path, bytes) in files {
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
+        std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     for r in reads {
         let arr = firstlook_core::coords::read_decoded_f32(
             r.source.as_ref(),

@@ -36,10 +36,17 @@ Font Name Liberation; digitized data copyright (c) 2010 Google Corporation.
 SIL Open Font License 1.1; the full text is in
 crates/app/assets/fonts/LICENSE-Liberation.txt.
 
-DejaVu Sans (math symbols in figures, crates/app/assets/fonts) — Copyright
-(c) 2003 by Bitstream, Inc. (Bitstream Vera); DejaVu changes are in the
-public domain. Bitstream Vera license; the full text is in
+DejaVu Sans, Bold and Oblique (matplotlib-style figures and math symbols,
+crates/app/assets/fonts; the files matplotlib ships) — Copyright (c) 2003
+by Bitstream, Inc. (Bitstream Vera); DejaVu changes are in the public
+domain. Bitstream Vera license; the full text is in
 crates/app/assets/fonts/LICENSE-DejaVu.txt.
+
+CMU Serif Roman, Bold and Italic (Computer Modern Unicode, for the LaTeX
+look; crates/app/assets/fonts, also written beside Python exports that use
+them) — converted by Andrey V. Panov from Donald E. Knuth's Computer Modern
+and later TeX fonts. SIL Open Font License 1.1; the full text, with the
+authors, is in crates/app/assets/fonts/LICENSE-CMU.txt.
 
 Browser front end and `firstlook serve` (Rust): tungstenite, httparse,
 getrandom, flate2, wasm-bindgen, js-sys, web-sys, wasm-bindgen-futures

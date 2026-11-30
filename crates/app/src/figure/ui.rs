@@ -323,7 +323,7 @@ pub fn draw_page(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, editing: boo
         if !panel.title.is_empty() {
             super::math::draw(
                 &deco,
-                pos2(framed.center().x, framed.top() - style.title_pt * 0.35 * z),
+                pos2(framed.center().x, framed.top() - style.title_pad_pt * z),
                 Align2::CENTER_BOTTOM,
                 &panel.title,
                 style.font,
@@ -639,17 +639,28 @@ fn legend(
         return;
     }
     let font = style.font(style.tick_pt * z, false);
-    let row = style.tick_pt * 1.35 * z;
-    let sample = 14.0 * z;
-    let pad = 3.0 * z;
+    let fs = font.size;
+    // matplotlib's legend spacing is in font sizes: 2 em lines, 0.8 em
+    // before the text, 0.4 em border, 0.5 em between rows and from the axes.
+    let (row, sample, pad, text_pad, inset) = if style.legend_rounded {
+        (fs * 1.45, 2.0 * fs, 0.4 * fs, 0.8 * fs, 0.5 * fs)
+    } else {
+        (
+            style.tick_pt * 1.35 * z,
+            14.0 * z,
+            3.0 * z,
+            3.0 * z,
+            4.0 * z,
+        )
+    };
     let width = shown
         .iter()
         .map(|s| super::math::measure(painter, &s.label, style.font, font.size, false).x)
         .fold(0.0, f32::max)
         + sample
-        + 3.0 * pad;
+        + 2.0 * pad
+        + text_pad;
     let size = vec2(width, row * shown.len() as f32 + pad * 1.2);
-    let inset = 4.0 * z;
     let min = match pos {
         Legend::UpperLeft => frame.min + vec2(inset, inset),
         Legend::LowerLeft => pos2(frame.left() + inset, frame.bottom() - inset - size.y),
@@ -657,13 +668,25 @@ fn legend(
         _ => pos2(frame.right() - inset - size.x, frame.top() + inset),
     };
     let r = Rect::from_min_size(min, size);
-    painter.rect_filled(r, 0.0, Color32::from_white_alpha(230));
-    painter.rect_stroke(
-        r,
-        0.0,
-        Stroke::new(style.line_pt * 0.6 * z, Color32::from_gray(150)),
-        egui::StrokeKind::Inside,
-    );
+    if style.legend_rounded {
+        // framealpha 0.8, edgecolor 0.8, rounded by 0.2 em, 1 pt edge.
+        let round = 0.2 * fs;
+        painter.rect_filled(r, round, Color32::from_white_alpha(204));
+        painter.rect_stroke(
+            r,
+            round,
+            Stroke::new(1.0 * z, Color32::from_gray(204)),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        painter.rect_filled(r, 0.0, Color32::from_white_alpha(230));
+        painter.rect_stroke(
+            r,
+            0.0,
+            Stroke::new(style.line_pt * 0.6 * z, Color32::from_gray(150)),
+            egui::StrokeKind::Inside,
+        );
+    }
     for (k, s) in shown.iter().enumerate() {
         let y = r.top() + pad * 0.6 + row * (k as f32 + 0.5);
         let x0 = r.left() + pad;
@@ -687,15 +710,43 @@ fn legend(
                 painter.extend(egui::Shape::dotted_line(&[a, b], s.color, 2.0 * u, 0.6 * u));
             }
         }
-        if matches!(
-            s.style.marker,
-            MarkerKind::Circle | MarkerKind::Square | MarkerKind::Triangle
-        ) {
-            painter.circle_filled(pos2(x0 + sample / 2.0, y), 1.4 * z * s.style.width, s.color);
+        // One marker mid-line, as matplotlib's legends show it, sized and
+        // shaped like the plot's.
+        let n = s.values().map(|v| v.len()).unwrap_or(0);
+        let marker = match s.style.marker {
+            MarkerKind::Auto if n <= 64 => MarkerKind::Circle,
+            MarkerKind::Auto => MarkerKind::None,
+            m => m,
+        };
+        let c = pos2(x0 + sample / 2.0, y);
+        let r = 2.5 * 0.55 * z * style.data_line * s.style.width;
+        match marker {
+            MarkerKind::Circle => {
+                painter.circle_filled(c, r, s.color);
+            }
+            MarkerKind::Square => {
+                painter.rect_filled(
+                    Rect::from_center_size(c, vec2(1.7 * r, 1.7 * r)),
+                    0.0,
+                    s.color,
+                );
+            }
+            MarkerKind::Triangle => {
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        c + vec2(0.0, -1.15 * r),
+                        c + vec2(r, 0.7 * r),
+                        c + vec2(-r, 0.7 * r),
+                    ],
+                    s.color,
+                    Stroke::NONE,
+                ));
+            }
+            _ => {}
         }
         super::math::draw(
             painter,
-            pos2(x0 + sample + pad, y),
+            pos2(x0 + sample + text_pad, y),
             Align2::LEFT_CENTER,
             &s.label,
             style.font,
@@ -1347,8 +1398,13 @@ fn style_section(s: &mut super::FigStyle, ui: &mut Ui) {
         .show(ui, |ui| {
             ui.label("Font");
             ui.horizontal(|ui| {
-                ui.radio_value(&mut s.font, FontKind::Sans, "Sans (Arial-like)");
-                ui.radio_value(&mut s.font, FontKind::Serif, "Serif (Times-like)");
+                egui::ComboBox::from_id_salt("fig_font")
+                    .selected_text(s.font.label())
+                    .show_ui(ui, |ui| {
+                        for k in FontKind::ALL {
+                            ui.selectable_value(&mut s.font, k, k.label());
+                        }
+                    });
             });
             ui.end_row();
             let size = |ui: &mut Ui, name: &str, v: &mut f32| {
@@ -1401,6 +1457,33 @@ fn style_section(s: &mut super::FigStyle, ui: &mut Ui) {
                     .speed(0.1)
                     .suffix(" pt"),
             );
+            ui.end_row();
+            ui.label("Padding");
+            ui.horizontal(|ui| {
+                for (v, tip) in [
+                    (
+                        &mut s.tick_pad_pt,
+                        "Tick to tick label (matplotlib: 3.5 pt)",
+                    ),
+                    (
+                        &mut s.label_pad_pt,
+                        "Tick labels to axis label (matplotlib: 4 pt)",
+                    ),
+                    (&mut s.title_pad_pt, "Frame to title (matplotlib: 6 pt)"),
+                ] {
+                    ui.add(
+                        egui::DragValue::new(v)
+                            .range(0.0..=20.0)
+                            .speed(0.05)
+                            .suffix(" pt"),
+                    )
+                    .on_hover_text(tip);
+                }
+            });
+            ui.end_row();
+            ui.label("Legends");
+            ui.checkbox(&mut s.legend_rounded, "Rounded (matplotlib)")
+                .on_hover_text("matplotlib's rounded, translucent light-grey frame and spacing");
             ui.end_row();
             ui.label("Panel letters");
             ui.horizontal(|ui| {

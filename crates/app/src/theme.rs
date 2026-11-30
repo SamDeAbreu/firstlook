@@ -40,10 +40,20 @@ macro_rules! fig_font {
     };
 }
 
+/// CMU Serif's license, written beside Python exports that use it.
+pub const CMU_LICENSE: &str = include_str!("../assets/fonts/LICENSE-CMU.txt");
+
+/// DejaVu Sans, shared by the matplotlib-style figures and the symbol
+/// fallback (included once).
+const DEJAVU_SANS: &[u8] = include_bytes!("../assets/fonts/DejaVuSans.ttf");
+
 /// Fonts for figures: Liberation Sans and Serif (metric-compatible with
-/// Arial and Times New Roman), SIL Open Font License 1.1; see
-/// `assets/fonts/LICENSE-Liberation.txt`.
-pub const FIGURE_FONTS: [FigFont; 6] = [
+/// Arial and Times New Roman), SIL Open Font License 1.1, see
+/// `assets/fonts/LICENSE-Liberation.txt`; DejaVu Sans as matplotlib ships
+/// it (its default font), Bitstream Vera license, see
+/// `LICENSE-DejaVu.txt`; and CMU Serif (Computer Modern, the LaTeX look),
+/// SIL Open Font License 1.1, see `LICENSE-CMU.txt`.
+pub const FIGURE_FONTS: [FigFont; 12] = [
     fig_font!(
         "fig-sans",
         "Liberation Sans",
@@ -86,12 +96,47 @@ pub const FIGURE_FONTS: [FigFont; 6] = [
         true,
         "LiberationSerif-Italic.ttf"
     ),
+    FigFont {
+        name: "fig-dejavu",
+        family: "DejaVu Sans",
+        bold: false,
+        italic: false,
+        data: DEJAVU_SANS,
+    },
+    fig_font!(
+        "fig-dejavu-bold",
+        "DejaVu Sans",
+        true,
+        false,
+        "DejaVuSans-Bold.ttf"
+    ),
+    fig_font!(
+        "fig-dejavu-italic",
+        "DejaVu Sans",
+        false,
+        true,
+        "DejaVuSans-Oblique.ttf"
+    ),
+    fig_font!("fig-cm", "CMU Serif", false, false, "CMUSerif-Roman.ttf"),
+    fig_font!("fig-cm-bold", "CMU Serif", true, false, "CMUSerif-Bold.ttf"),
+    fig_font!(
+        "fig-cm-italic",
+        "CMU Serif",
+        false,
+        true,
+        "CMUSerif-Italic.ttf"
+    ),
 ];
 
 /// Math symbols Liberation lacks (∇, ∘, ⟨⟩, …): DejaVu Sans, Bitstream
 /// Vera license; see `assets/fonts/LICENSE-DejaVu.txt`.
-pub const SYMBOL_FONT: FigFont =
-    fig_font!("fig-symbols", "DejaVu Sans", false, false, "DejaVuSans.ttf");
+pub const SYMBOL_FONT: FigFont = FigFont {
+    name: "fig-symbols",
+    family: "DejaVu Sans",
+    bold: false,
+    italic: false,
+    data: DEJAVU_SANS,
+};
 
 /// egui's fonts plus the figure fonts, each a family of its own (with the
 /// symbol font and the default fonts behind it for missing glyphs).

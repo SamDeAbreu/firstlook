@@ -281,9 +281,7 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
     let pad = ((y1 - y0) * 0.06).max(1e-9 * y1.abs().max(1.0));
     let (y0, y1) = p.y_range.unwrap_or((y0 - pad, y1 + pad));
     (f.y0, f.y1) = (y0, y1);
-    if !ctx.print {
-        p.shown = Some(((a, b), (y0, y1)));
-    }
+    p.shown = Some(((a, b), (y0, y1)));
 
     let first = p.series.iter().find(|s| s.visible);
     let coord_label = first.map(|s| s.x_coord().dim.label()).unwrap_or_default();

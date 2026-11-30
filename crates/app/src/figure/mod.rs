@@ -211,6 +211,42 @@ pub enum FontKind {
     Sans,
     /// Liberation Serif (Times New Roman's metrics).
     Serif,
+    /// DejaVu Sans: matplotlib's default font.
+    DejaVu,
+    /// Computer Modern (CMU Serif): the LaTeX look.
+    ComputerModern,
+}
+
+impl FontKind {
+    pub const ALL: [FontKind; 4] = [
+        FontKind::DejaVu,
+        FontKind::ComputerModern,
+        FontKind::Sans,
+        FontKind::Serif,
+    ];
+
+    /// The egui family names start with this (`-bold`, `-italic` added).
+    pub fn prefix(self) -> &'static str {
+        match self {
+            FontKind::Sans => "fig-sans",
+            FontKind::Serif => "fig-serif",
+            FontKind::DejaVu => "fig-dejavu",
+            FontKind::ComputerModern => "fig-cm",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FontKind::Sans => "Sans (Arial-like)",
+            FontKind::Serif => "Serif (Times-like)",
+            FontKind::DejaVu => "DejaVu Sans (matplotlib)",
+            FontKind::ComputerModern => "Computer Modern (LaTeX)",
+        }
+    }
+
+    pub fn is_serif(self) -> bool {
+        matches!(self, FontKind::Serif | FontKind::ComputerModern)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -269,10 +305,77 @@ pub struct FigStyle {
     pub letter_bold: bool,
     /// Letters inside the frame's corner instead of outside it.
     pub letter_inside: bool,
+    /// Gap between a tick and its label, and between tick labels and the
+    /// axis label (matplotlib's `xtick.major.pad`, `axes.labelpad`).
+    #[serde(default = "legacy_tick_pad")]
+    pub tick_pad_pt: f32,
+    #[serde(default = "legacy_label_pad")]
+    pub label_pad_pt: f32,
+    /// Gap between the frame and the title (`axes.titlepad`).
+    #[serde(default = "legacy_title_pad")]
+    pub title_pad_pt: f32,
+    /// Legends with matplotlib's rounded, translucent light-grey frame.
+    #[serde(default)]
+    pub legend_rounded: bool,
+    /// Shrink a colorbar label longer than its bar (matplotlib does not).
+    #[serde(default = "legacy_shrink")]
+    pub shrink_labels: bool,
+}
+
+fn legacy_shrink() -> bool {
+    true
+}
+
+// Figures saved before these settings existed keep their spacing.
+fn legacy_tick_pad() -> f32 {
+    1.5
+}
+fn legacy_label_pad() -> f32 {
+    1.0
+}
+fn legacy_title_pad() -> f32 {
+    2.8
 }
 
 impl Default for FigStyle {
+    /// New figures look like matplotlib's defaults.
     fn default() -> Self {
+        FigStyle::matplotlib()
+    }
+}
+
+impl FigStyle {
+    /// matplotlib's default style (rcParams of a fresh install): DejaVu
+    /// Sans at 10 pt (titles 12 pt), 0.8 pt axes and ticks 3.5 pt long
+    /// pointing out, 1.5 pt lines, 3.5 / 4 / 6 pt label pads, rounded
+    /// legends.
+    pub fn matplotlib() -> FigStyle {
+        FigStyle {
+            font: FontKind::DejaVu,
+            tick_pt: 10.0,
+            label_pt: 10.0,
+            title_pt: 12.0,
+            letter_pt: 12.0,
+            line_pt: 0.8,
+            tick_len_pt: 3.5,
+            ticks_inward: false,
+            colorbar_pt: 12.0,
+            // Series are 0.88 pt × this: 1.5 pt.
+            data_line: 1.7,
+            letters: true,
+            letter_format: LetterFormat::Paren,
+            letter_bold: true,
+            letter_inside: false,
+            tick_pad_pt: 3.5,
+            label_pad_pt: 4.0,
+            title_pad_pt: 6.0,
+            legend_rounded: true,
+            shrink_labels: false,
+        }
+    }
+
+    /// FirstLook's compact paper style (Arial-like, 7/8 pt).
+    pub fn paper() -> FigStyle {
         FigStyle {
             font: FontKind::Sans,
             tick_pt: 7.0,
@@ -288,6 +391,11 @@ impl Default for FigStyle {
             letter_format: LetterFormat::Paren,
             letter_bold: true,
             letter_inside: false,
+            tick_pad_pt: legacy_tick_pad(),
+            label_pad_pt: legacy_label_pad(),
+            title_pad_pt: legacy_title_pad(),
+            legend_rounded: false,
+            shrink_labels: true,
         }
     }
 }
@@ -295,8 +403,16 @@ impl Default for FigStyle {
 impl FigStyle {
     /// Styles that come with FirstLook.
     pub fn presets() -> Vec<(&'static str, FigStyle)> {
-        let paper = FigStyle::default();
+        let paper = FigStyle::paper();
         vec![
+            ("matplotlib default", FigStyle::matplotlib()),
+            (
+                "matplotlib + LaTeX (Computer Modern)",
+                FigStyle {
+                    font: FontKind::ComputerModern,
+                    ..FigStyle::matplotlib()
+                },
+            ),
             ("Paper, sans (7/8 pt)", paper.clone()),
             (
                 "Paper, serif (7/8 pt)",
@@ -351,11 +467,11 @@ impl FigStyle {
 
     /// The figure's font at `size` (already scaled to the screen).
     pub fn font(&self, size: f32, bold: bool) -> FontId {
-        let name = match (self.font, bold) {
-            (FontKind::Sans, false) => "fig-sans",
-            (FontKind::Sans, true) => "fig-sans-bold",
-            (FontKind::Serif, false) => "fig-serif",
-            (FontKind::Serif, true) => "fig-serif-bold",
+        let p = self.font.prefix();
+        let name = if bold {
+            format!("{p}-bold")
+        } else {
+            p.to_string()
         };
         FontId::new(size, FontFamily::Name(name.into()))
     }
@@ -571,11 +687,11 @@ pub enum BarSpace {
 /// `title` is the title's height in points (0 for none).
 pub fn margins(style: &FigStyle, frame: Frame, bar: BarSpace, title: f32) -> [f32; 4] {
     let ticks = if style.ticks_inward {
-        2.0
+        style.tick_pad_pt
     } else {
-        style.tick_len_pt + 2.0
+        style.tick_len_pt + style.tick_pad_pt
     };
-    let label = style.label_pt * 1.35;
+    let label = style.label_pt * 1.2 + style.label_pad_pt;
     let (mut l, mut r, mut t, mut b) = match frame {
         Frame::Axes => (
             ticks + style.tick_pt * 2.9 + label,
@@ -592,7 +708,7 @@ pub fn margins(style: &FigStyle, frame: Frame, bar: BarSpace, title: f32) -> [f3
         BarSpace::None => {}
     }
     if title > 0.0 {
-        t += title.max(style.title_pt) + style.title_pt * 0.4;
+        t += title.max(style.title_pt) + style.title_pad_pt + style.title_pt * 0.05;
     }
     if style.letters && !style.letter_inside {
         t = t.max(style.letter_pt * 1.3);
@@ -711,7 +827,7 @@ pub fn draw_axes(painter: &egui::Painter, frame: Rect, style: &FigStyle, z: f32,
             stroke,
         );
         painter.text(
-            pos2(*x, frame.bottom() + out + 1.0 * z),
+            pos2(*x, frame.bottom() + out + style.tick_pad_pt * z),
             Align2::CENTER_TOP,
             label,
             tick_font.clone(),
@@ -725,7 +841,7 @@ pub fn draw_axes(painter: &egui::Painter, frame: Rect, style: &FigStyle, z: f32,
             stroke,
         );
         let r = painter.text(
-            pos2(frame.left() - out - 1.5 * z, *y),
+            pos2(frame.left() - out - style.tick_pad_pt * z, *y),
             Align2::RIGHT_CENTER,
             label,
             tick_font.clone(),
@@ -738,7 +854,11 @@ pub fn draw_axes(painter: &egui::Painter, frame: Rect, style: &FigStyle, z: f32,
             painter,
             pos2(
                 frame.center().x,
-                frame.bottom() + out + 1.0 * z + style.tick_pt * 1.2 * z,
+                frame.bottom()
+                    + out
+                    + style.tick_pad_pt * z
+                    + style.tick_pt * 1.2 * z
+                    + (style.label_pad_pt - 1.0) * z,
             ),
             Align2::CENTER_TOP,
             a.x_label,
@@ -750,7 +870,7 @@ pub fn draw_axes(painter: &egui::Painter, frame: Rect, style: &FigStyle, z: f32,
         );
     }
     if !a.y_label.is_empty() {
-        let x = frame.left() - out - 1.5 * z - widest - 1.5 * z;
+        let x = frame.left() - out - style.tick_pad_pt * z - widest - style.label_pad_pt * z;
         math::draw(
             painter,
             pos2(x, frame.center().y),
@@ -780,12 +900,12 @@ pub fn bar_rect(along: Rect, below: bool, style: &FigStyle, z: f32) -> Rect {
     if below {
         let top = along.bottom()
             + if style.ticks_inward {
-                2.0
+                style.tick_pad_pt
             } else {
-                style.tick_len_pt + 2.0
+                style.tick_len_pt + style.tick_pad_pt
             } * z
             + style.tick_pt * 1.25 * z
-            + style.label_pt * 1.35 * z
+            + (style.label_pt * 1.2 + style.label_pad_pt) * z
             + 6.0 * z;
         Rect::from_min_size(pos2(along.left(), top), vec2(along.width(), w))
     } else {
@@ -855,7 +975,7 @@ pub fn draw_colorbar(
             let x = bar.left() + t * bar.width();
             painter.line_segment([pos2(x, bar.bottom()), pos2(x, bar.bottom() + tl)], stroke);
             painter.text(
-                pos2(x, bar.bottom() + tl + 1.0 * z),
+                pos2(x, bar.bottom() + tl + style.tick_pad_pt * z),
                 Align2::CENTER_TOP,
                 l,
                 font.clone(),
@@ -865,7 +985,7 @@ pub fn draw_colorbar(
             let y = bar.bottom() - t * bar.height();
             painter.line_segment([pos2(bar.right(), y), pos2(bar.right() + tl, y)], stroke);
             let r = painter.text(
-                pos2(bar.right() + tl + 1.5 * z, y),
+                pos2(bar.right() + tl + style.tick_pad_pt * z, y),
                 Align2::LEFT_CENTER,
                 l,
                 font.clone(),
@@ -880,7 +1000,7 @@ pub fn draw_colorbar(
     // A long label shrinks to the bar's length (down to 60 %).
     let mut size = style.label_pt * z;
     let w = math::measure(painter, spec.label, style.font, size, false).x;
-    if w > len {
+    if w > len && style.shrink_labels {
         size *= (len / w).max(0.6);
     }
     if below {
@@ -888,7 +1008,11 @@ pub fn draw_colorbar(
             painter,
             pos2(
                 bar.center().x,
-                bar.bottom() + tl + 1.0 * z + style.tick_pt * 1.2 * z,
+                bar.bottom()
+                    + tl
+                    + style.tick_pad_pt * z
+                    + style.tick_pt * 1.2 * z
+                    + (style.label_pad_pt - 1.0) * z,
             ),
             Align2::CENTER_TOP,
             spec.label,
@@ -901,7 +1025,10 @@ pub fn draw_colorbar(
     } else {
         math::draw(
             painter,
-            pos2(bar.right() + tl + 3.0 * z + widest, bar.center().y),
+            pos2(
+                bar.right() + tl + (style.tick_pad_pt + style.label_pad_pt) * z + widest,
+                bar.center().y,
+            ),
             Align2::CENTER_TOP,
             spec.label,
             style.font,

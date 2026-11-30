@@ -22,10 +22,7 @@ pub enum Face {
 }
 
 pub fn font(kind: FontKind, face: Face, size: f32) -> FontId {
-    let base = match kind {
-        FontKind::Sans => "fig-sans",
-        FontKind::Serif => "fig-serif",
-    };
+    let base = kind.prefix();
     let name = match face {
         Face::Roman => base.to_string(),
         Face::Italic => format!("{base}-italic"),
