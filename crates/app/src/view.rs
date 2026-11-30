@@ -211,6 +211,11 @@ pub struct PendingView {
 impl FirstLookApp {
     /// Describe what is on screen.
     pub(crate) fn capture_view(&self) -> ViewState {
+        self.capture_view_with_ids().0
+    }
+
+    /// The view and the pane ids its `panes` stand for, in order.
+    pub(crate) fn capture_view_with_ids(&self) -> (ViewState, Vec<PaneId>) {
         let mut ds_index: HashMap<DatasetId, usize> = HashMap::new();
         let mut datasets = Vec::new();
         for d in &self.datasets {
@@ -236,17 +241,21 @@ impl FirstLookApp {
             let state = Self::pane_state(e, &ds);
             panes.push(state.unwrap_or(PaneState::Empty));
         }
-        ViewState {
-            version: VIEW_VERSION,
-            app_version: firstlook_core::VERSION.to_string(),
-            datasets,
-            panes,
-            layout,
-            focused: self
-                .focused
-                .and_then(|f| order.iter().position(|p| *p == f)),
-            annotations: self.annotations.clone(),
-        }
+        let focused = self
+            .focused
+            .and_then(|f| order.iter().position(|p| *p == f));
+        (
+            ViewState {
+                version: VIEW_VERSION,
+                app_version: firstlook_core::VERSION.to_string(),
+                datasets,
+                panes,
+                layout,
+                focused,
+                annotations: self.annotations.clone(),
+            },
+            order,
+        )
     }
 
     /// A pane as saved in views (datasets by their index in `ds`).
@@ -764,7 +773,7 @@ fn layout_node(
     }
 }
 
-fn build_layout(
+pub(crate) fn build_layout(
     tiles: &mut egui_tiles::Tiles<PaneId>,
     n: &LayoutNode,
     ids: &[PaneId],

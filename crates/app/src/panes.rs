@@ -85,6 +85,8 @@ pub struct MapPane {
     pub target_view: Option<View>,
     pub needs_fit: bool,
     pub auto_fit: bool,
+    /// Keep the view when the coordinates arrive (a pane rebuilt by undo).
+    pub keep_view: bool,
     pub last_rect: Option<egui::Rect>,
     /// Color range in use.
     pub range: (f64, f64),
@@ -224,6 +226,7 @@ impl MapPane {
             target_view: None,
             needs_fit: true,
             auto_fit: true,
+            keep_view: false,
             last_rect: None,
             range: (0.0, 1.0),
             stats: None,

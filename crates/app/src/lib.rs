@@ -20,6 +20,7 @@ pub mod state;
 pub mod theme;
 pub mod tilestore;
 mod ui;
+mod undo;
 pub mod view;
 #[cfg(target_arch = "wasm32")]
 pub mod web_server;
@@ -342,6 +343,10 @@ pub struct FirstLookApp {
     pub(crate) annotations: Vec<annotations::Annotation>,
     /// A view being restored (waiting for its files).
     pub(crate) pending_view: Option<view::PendingView>,
+    /// Undo histories of View and Figure mode, and when they were checked.
+    pub(crate) view_history: undo::History<view::ViewState>,
+    pub(crate) figure_history: undo::History<figure::file::FigureFile>,
+    pub(crate) history_checked: f64,
     /// Where panes and the canvas were drawn last frame (for export).
     pub(crate) pane_rects: ui::layout::PaneRects,
     pub(crate) canvas_rect: Option<(egui::Rect, egui::LayerId)>,
@@ -488,6 +493,9 @@ impl FirstLookApp {
             maximized: None,
             annotations: Vec::new(),
             pending_view: None,
+            view_history: Default::default(),
+            figure_history: Default::default(),
+            history_checked: f64::NEG_INFINITY,
             pane_rects: Default::default(),
             canvas_rect: None,
             exporting: false,
@@ -1508,7 +1516,7 @@ impl FirstLookApp {
                         Some(Pane::Map(m)) if m.var.path == var => {
                             m.coords = coords;
                             m.coords_loaded = true;
-                            m.needs_fit = true;
+                            m.needs_fit = !std::mem::take(&mut m.keep_view);
                         }
                         Some(Pane::Mesh(m)) if m.var.path == var => m.coords = coords,
                         Some(Pane::Scene(s)) if s.var.path == var => s.coords = coords,
@@ -2923,10 +2931,27 @@ impl FirstLookApp {
         if ctx.input_mut(|i| i.consume_shortcut(&save)) {
             self.save_dialog(
                 SaveKind::View,
-                "Save this view",
-                "view.firstlook",
-                &[("FirstLook view", &["firstlook"])],
+                "Save this session",
+                "session.firstlook",
+                &[("FirstLook session", &["firstlook"])],
             );
+        }
+        // Undo / redo (text fields keep their own while editing).
+        if !ctx.text_edit_focused() {
+            let redo = ctx.input_mut(|i| {
+                i.consume_shortcut(&KeyboardShortcut::new(
+                    Modifiers::COMMAND | Modifiers::SHIFT,
+                    Key::Z,
+                )) || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Y))
+            });
+            let undo = ctx.input_mut(|i| {
+                i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Z))
+            });
+            if redo {
+                self.redo();
+            } else if undo {
+                self.undo();
+            }
         }
         if ctx.input_mut(|i| i.consume_shortcut(&controls)) {
             self.settings.show_controls = !self.settings.show_controls;
@@ -3127,6 +3152,7 @@ impl eframe::App for FirstLookApp {
         #[cfg(target_arch = "wasm32")]
         let _ = frame;
         self.apply_actions();
+        self.observe_history(&ctx);
         self.request_series();
         self.pump_tiles();
         self.pump_scenes();

@@ -225,6 +225,7 @@ firstlook serve ~/data/run1 ~/data/obs.nc # show these in a web browser (prints 
 | Derive a variable | Right-click it → **Derive from …**, or **+ Derive** in the Data panel |
 | Remove a derived variable | Right-click it → **Remove this derived variable** |
 | Export an image, animation or data | **File → Export view…** (Ctrl+E) |
+| Undo / redo | Ctrl+Z / Ctrl+Shift+Z (⌘Z / ⇧⌘Z on macOS): pane layout (panes added, closed, moved, resized), plot settings and figure edits. View and Figure keep separate histories; pan, zoom, time steps and 3-D camera angles are not steps. |
 | Save a session / copy a session link | **File → Share session → Save session…** (Ctrl+S) / **Copy session link** |
 | Open a view | Double-click the `.firstlook` file, open it with Ctrl+O, or paste the link into the path bar |
 | Make a figure for a paper | **Figure** in the top bar; send panes to it with the page button in their tab bars |
