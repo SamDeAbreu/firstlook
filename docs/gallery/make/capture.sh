@@ -118,7 +118,7 @@ hurricane() {
   sleep 3
   local d; d=$(fresh hur)
   ffmpeg -loglevel error -y -i "$(ls "$OUT"/*.mp4 | head -1)" "$d/f%03d.png"
-  webp "$d" 24 "crop=iw*0.78:ih*0.80:iw*0.11:ih*0.06,scale=780:-1:flags=lanczos" 80 hurricane-volume.webp
+  webp "$d" 24 "crop=iw*0.578:ih*0.704:iw*0.211:ih*0.211,scale=780:-1:flags=lanczos" 80 hurricane-volume.webp
 }
 
 # Decaying turbulence: zoom in, then step through time two steps a frame.
