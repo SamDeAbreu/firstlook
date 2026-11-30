@@ -7,9 +7,8 @@ after the UI changes. The pictures in `docs/gallery/` come from the app itself.
 |---|---|---|---|
 | `el-nino.webp` | `ersst.nc` (real) | `enso.firstlook` | `capture.sh WORK el-nino` |
 | `jet-stream-globe.webp` | `eraint_uvz.nc` (real) | `jets.firstlook` | `capture.sh WORK globe` |
-| `hurricane-volume.webp` | `hurricane.nc` (synthetic) | `hurricane-orbit.firstlook` | `capture.sh WORK hurricane` (the app's orbit export) |
+| `hurricane-volume.webp` | `hurricane.nc` (synthetic) | `hurricane.firstlook` | `capture.sh WORK hurricane` (the app's orbit export) |
 | `turbulence.webp` | `turbulence.nc` (synthetic) | `turb.firstlook` | `capture.sh WORK turbulence` |
-| `el-nino-panes.webp`, `hurricane-panes.webp` | as above | `enso.firstlook`, `hurricane.firstlook` | `capture.sh WORK stills` |
 | `figure-el-nino.png` | `ersst.nc` | `enso-figure.firstlook-figure` | `capture.sh WORK figure` (you click Export) |
 
 The MPAS screenshot in the gallery is `docs/screenshots/m7-mpas-vorticity.png`
@@ -68,32 +67,36 @@ from milestone 7.
    ```
 
    ```bash
-   docs/gallery/make/capture.sh ~/firstlook-gallery hurricane stills
+   docs/gallery/make/capture.sh ~/firstlook-gallery hurricane turbulence
    ```
 
 ## When the UI changes
 
 - Most steps use keyboard shortcuts and the session files, so they keep
   working:
-  - Ctrl+B and Ctrl+Alt+B hide the side panels.
-  - Ctrl+M maximizes a pane.
+  - Ctrl+Alt+B hides the plot controls.
   - The arrow keys step through time.
   - Scrolling zooms.
-- The hurricane step clicks the File menu and the Export dialog at fixed
-  positions, which are marked `UI position` in `capture.sh`. If those
-  controls move, take a screenshot and update the coordinates:
+- A few steps click at fixed positions, marked `UI position` in
+  `capture.sh`:
+  - the path bar, in the globe step;
+  - the File menu and the Export dialog, in the hurricane step.
+
+  If those controls move, take a screenshot and update the coordinates:
 
   ```bash
   import -window root shot.png
   ```
 
-  Or make the orbit by hand:
-  1. Open `hurricane-orbit.firstlook` and choose **File → Export view… →
-     Animation → Orbit the camera**.
+  Or make the hurricane orbit by hand:
+  1. Open `hurricane.firstlook` and choose **File → Export view… →
+     Animation → The whole view → Orbit the camera**.
   2. Set 120 frames, choose MP4 and save it.
   3. Run the `ffmpeg` and `webp` lines from `hurricane()` on the file.
-- In the El Niño, globe and turbulence steps, each frame is captured after
-  nudging the mouse, because egui redraws only on input. On a slow machine,
-  raise the `settle` delays.
+- Each frame is captured after nudging the mouse, because egui redraws only
+  on input. On a slow machine, raise the `settle` delays.
+- Derived variables are part of the session files. If they look wrong after a
+  change, open the session and check the Data panel: derived variables are
+  marked ∂.
 - Without a GPU, the volume renders slowly. The orbit export waits for each
   frame to finish, so it stays smooth, but 120 frames take several minutes.

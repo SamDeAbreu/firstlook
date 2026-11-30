@@ -41,13 +41,13 @@ Every picture below is the FirstLook window or one of its exports. The text besi
     </td>
   </tr>
   <tr>
-    <td width="58%"><img src="docs/gallery/hurricane-volume.webp" width="100%" alt="A hurricane's radar reflectivity as a turning 3-D volume in FirstLook, beside a map at 2 km height and a vertical slice through the eye"></td>
+    <td width="58%"><img src="docs/gallery/hurricane-volume.webp" width="100%" alt="A hurricane's radar reflectivity as a turning 3-D volume in FirstLook, beside a map at 3 km height and a vertical slice across the storm"></td>
     <td>
       <b>A 3-D field as a volume</b><br><br>
       <b>Data:</b> radar reflectivity of an idealized hurricane, 24 hours × 36 heights × 260 × 260 (synthetic).<br><br>
       <b>In FirstLook:</b><br>
       • The <b>volume pane</b> ray-marches the 3-D grid on the GPU, through an editable opacity curve. You see the eyewall and the spiral rainbands.<br>
-      • Linked panes: a map at 2 km and a vertical slice through the eye.<br>
+      • Linked panes: a map at 3 km height, and a vertical slice across the storm at 24°N.<br>
       • The turn was recorded with <i>File → Export view → Animation → Orbit the camera</i>.
     </td>
   </tr>
@@ -68,7 +68,7 @@ Every picture below is the FirstLook window or one of its exports. The text besi
       <b>A figure for a paper</b><br><br>
       <b>In FirstLook:</b><br>
       • Panes from the El Niño view, sent to <b>Figure mode</b> and laid out on a page at print size.<br>
-      • Panel letters and a shared colorbar, in matplotlib's look with Computer Modern type.<br>
+      • Panel letters, titles and a colorbar, in matplotlib's look with Computer Modern type.<br>
       • Exported as PNG. It also exports PDF, SVG and TIFF, or a <b>matplotlib script</b> with its data that redraws the same figure.
     </td>
   </tr>
