@@ -1,0 +1,171 @@
+{
+ "version": 1,
+ "app_version": "",
+ "datasets": [
+  {
+   "location": "@DATA@/ersst.nc",
+   "derived": []
+  }
+ ],
+ "panes": [
+  {
+   "Map": {
+    "dataset": 0,
+    "var": "/sst_anomaly",
+    "x_dim": 2,
+    "y_dim": 1,
+    "indices": [
+     335,
+     0,
+     0
+    ],
+    "color": {
+     "cmap": "balance",
+     "reversed": false,
+     "norm": "Linear",
+     "linthresh": 1.0,
+     "limits": "Manual",
+     "manual": [
+      -3.5,
+      3.5
+     ],
+     "symmetric": false,
+     "levels": 0,
+     "smooth": true,
+     "opacity": 1.0
+    },
+    "projection": {
+     "proj": "EqualEarth",
+     "lon0": -160,
+     "lat0": 0
+    },
+    "coastlines": true,
+    "graticule": false,
+    "lock_aspect": true,
+    "overlays": [],
+    "linked": true
+   }
+  },
+  {
+   "Line": {
+    "series": [
+     {
+      "dataset": 0,
+      "var": "/sst_anomaly",
+      "along": 0,
+      "fixed": [
+       0,
+       44,
+       0
+      ],
+      "kind": {
+       "Area": {
+        "x_dim": 2,
+        "x": [
+         95,
+         121
+        ],
+        "y_dim": 1,
+        "y": [
+         42,
+         47
+        ],
+        "weights": null
+       }
+      },
+      "label": "Ni\u00f1o 3.4 (5\u00b0S\u20135\u00b0N, 170\u00b0\u2013120\u00b0W)",
+      "visible": true,
+      "style": {
+       "width": 1.4,
+       "dash": "Solid",
+       "marker": "None"
+      },
+      "color": [
+       214,
+       96,
+       77,
+       255
+      ]
+     }
+    ],
+    "linked": true,
+    "x_range": null,
+    "y_range": [
+     -2.8,
+     3.2
+    ],
+    "swap": false
+   }
+  },
+  {
+   "Map": {
+    "dataset": 0,
+    "var": "/equatorial_pacific",
+    "x_dim": 1,
+    "y_dim": 0,
+    "indices": [
+     335,
+     0
+    ],
+    "color": {
+     "cmap": "balance",
+     "reversed": false,
+     "norm": "Linear",
+     "linthresh": 1.0,
+     "limits": "Manual",
+     "manual": [
+      -3.5,
+      3.5
+     ],
+     "symmetric": false,
+     "levels": 0,
+     "smooth": true,
+     "opacity": 1.0
+    },
+    "projection": null,
+    "coastlines": false,
+    "graticule": false,
+    "lock_aspect": false,
+    "overlays": [],
+    "linked": true
+   }
+  }
+ ],
+ "layout": {
+  "Linear": {
+   "horizontal": true,
+   "children": [
+    [
+     {
+      "Linear": {
+       "horizontal": false,
+       "children": [
+        [
+         {
+          "Pane": 0
+         },
+         0.64
+        ],
+        [
+         {
+          "Pane": 1
+         },
+         0.36
+        ]
+       ]
+      }
+     },
+     0.68
+    ],
+    [
+     {
+      "Pane": 2
+     },
+     0.32
+    ]
+   ]
+  }
+ },
+ "focused": 0,
+ "annotations": []
+}

@@ -1,0 +1,255 @@
+{
+ "version": 1,
+ "app_version": "0.1.0",
+ "view": {
+  "version": 1,
+  "app_version": "0.1.0",
+  "datasets": [
+   {
+    "location": "@DATA@/ersst.nc",
+    "derived": []
+   }
+  ],
+  "panes": [
+   {
+    "Map": {
+     "dataset": 0,
+     "var": "/sst_anomaly",
+     "x_dim": 2,
+     "y_dim": 1,
+     "indices": [
+      335,
+      0,
+      0
+     ],
+     "color": {
+      "cmap": "balance",
+      "reversed": false,
+      "norm": "Linear",
+      "linthresh": 1.0,
+      "limits": "Manual",
+      "manual": [
+       -3.5,
+       3.5
+      ],
+      "symmetric": false,
+      "levels": 0,
+      "smooth": true,
+      "opacity": 1.0
+     },
+     "projection": {
+      "proj": "EqualEarth",
+      "lon0": -160.0,
+      "lat0": 0.0
+     },
+     "coastlines": true,
+     "graticule": false,
+     "lock_aspect": true,
+     "overlays": [],
+     "linked": false
+    }
+   },
+   {
+    "Line": {
+     "series": [
+      {
+       "dataset": 0,
+       "var": "/sst_anomaly",
+       "along": 0,
+       "fixed": [
+        0,
+        44,
+        0
+       ],
+       "kind": {
+        "Area": {
+         "x_dim": 2,
+         "x": [
+          95,
+          121
+         ],
+         "y_dim": 1,
+         "y": [
+          42,
+          47
+         ],
+         "weights": null
+        }
+       },
+       "label": "Ni\u00f1o 3.4 (5\u00b0S\u20135\u00b0N, 170\u00b0\u2013120\u00b0W)",
+       "visible": true,
+       "style": {
+        "width": 1.4,
+        "dash": "Solid",
+        "marker": "None"
+       },
+       "color": [
+        214,
+        96,
+        77,
+        255
+       ]
+      }
+     ],
+     "linked": false,
+     "x_range": null,
+     "y_range": [
+      -2.8,
+      3.2
+     ],
+     "swap": false
+    }
+   },
+   {
+    "Map": {
+     "dataset": 0,
+     "var": "/equatorial_pacific",
+     "x_dim": 1,
+     "y_dim": 0,
+     "indices": [
+      335,
+      0
+     ],
+     "color": {
+      "cmap": "balance",
+      "reversed": false,
+      "norm": "Linear",
+      "linthresh": 1.0,
+      "limits": "Manual",
+      "manual": [
+       -3.5,
+       3.5
+      ],
+      "symmetric": false,
+      "levels": 0,
+      "smooth": true,
+      "opacity": 1.0
+     },
+     "projection": null,
+     "coastlines": false,
+     "graticule": false,
+     "lock_aspect": false,
+     "overlays": [],
+     "linked": false
+    }
+   }
+  ],
+  "layout": null,
+  "focused": null,
+  "annotations": []
+ },
+ "figure": {
+  "width_cm": 18.0,
+  "height_cm": 11.5,
+  "margin_cm": 0.25,
+  "rows": [
+   1.35,
+   1.0
+  ],
+  "cols": [
+   1.0,
+   1.0,
+   0.62
+  ],
+  "hgap_cm": 0.5,
+  "vgap_cm": 0.5,
+  "panels": [
+   {
+    "place": {
+     "Cell": {
+      "row": 0,
+      "col": 0,
+      "rows": 1,
+      "cols": 2
+     }
+    },
+    "colorbar": true,
+    "colorbar_below": true,
+    "title": "December 1997",
+    "x_label": null,
+    "y_label": null,
+    "colorbar_label": "SST anomaly [$^\\circ$C]",
+    "x_step": null,
+    "y_step": null,
+    "grid": false,
+    "legend": "UpperRight",
+    "view": {
+     "Geo": {
+      "center": [
+       0.037592083106889884,
+       0.0
+      ],
+      "scale": 0.03582057164356799
+     }
+    }
+   },
+   {
+    "place": {
+     "Cell": {
+      "row": 1,
+      "col": 0,
+      "rows": 1,
+      "cols": 2
+     }
+    },
+    "colorbar": true,
+    "colorbar_below": false,
+    "title": "",
+    "x_label": "",
+    "y_label": "Ni\u00f1o 3.4 [$^\\circ$C]",
+    "colorbar_label": null,
+    "x_step": null,
+    "y_step": 1.0,
+    "grid": true,
+    "legend": "None",
+    "view": null
+   },
+   {
+    "place": {
+     "Cell": {
+      "row": 0,
+      "col": 2,
+      "rows": 2,
+      "cols": 1
+     }
+    },
+    "colorbar": false,
+    "colorbar_below": false,
+    "title": "Equator",
+    "x_label": "Longitude [$^\\circ$E]",
+    "y_label": "",
+    "colorbar_label": null,
+    "x_step": null,
+    "y_step": null,
+    "grid": false,
+    "legend": "UpperRight",
+    "view": null
+   }
+  ],
+  "bars": [],
+  "texts": [],
+  "arrows": [],
+  "style": {
+   "font": "ComputerModern",
+   "tick_pt": 8.5,
+   "label_pt": 9.5,
+   "title_pt": 10.5,
+   "letter_pt": 11.0,
+   "line_pt": 0.8,
+   "tick_len_pt": 3.5,
+   "ticks_inward": false,
+   "colorbar_pt": 8.0,
+   "data_line": 1.7,
+   "letters": true,
+   "letter_format": "Paren",
+   "letter_bold": true,
+   "letter_inside": false,
+   "tick_pad_pt": 3.5,
+   "label_pad_pt": 4.0,
+   "title_pad_pt": 6.0,
+   "legend_rounded": true,
+   "shrink_labels": false
+  },
+  "dpi": 300
+ }
+}

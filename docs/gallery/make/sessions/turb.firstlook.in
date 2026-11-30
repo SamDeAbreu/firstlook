@@ -1,0 +1,51 @@
+{
+ "version": 1,
+ "app_version": "",
+ "datasets": [
+  {
+   "location": "@DATA@/turbulence.nc",
+   "derived": []
+  }
+ ],
+ "panes": [
+  {
+   "Map": {
+    "dataset": 0,
+    "var": "/vorticity",
+    "x_dim": 2,
+    "y_dim": 1,
+    "indices": [
+     0,
+     0,
+     0
+    ],
+    "color": {
+     "cmap": "balance",
+     "reversed": false,
+     "norm": "Linear",
+     "linthresh": 1.0,
+     "limits": "Manual",
+     "manual": [
+      -4.5,
+      4.5
+     ],
+     "symmetric": false,
+     "levels": 0,
+     "smooth": true,
+     "opacity": 1.0
+    },
+    "projection": null,
+    "coastlines": false,
+    "graticule": false,
+    "lock_aspect": true,
+    "overlays": [],
+    "linked": true
+   }
+  }
+ ],
+ "layout": {
+  "Pane": 0
+ },
+ "focused": 0,
+ "annotations": []
+}

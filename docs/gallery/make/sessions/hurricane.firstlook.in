@@ -1,0 +1,210 @@
+{
+ "version": 1,
+ "app_version": "",
+ "datasets": [
+  {
+   "location": "@DATA@/hurricane.nc",
+   "derived": []
+  }
+ ],
+ "panes": [
+  {
+   "Scene": {
+    "dataset": 0,
+    "var": "/reflectivity",
+    "kind": "Volume",
+    "x_dim": 3,
+    "y_dim": 2,
+    "z_dim": 1,
+    "indices": [
+     0,
+     0,
+     0,
+     0
+    ],
+    "color": {
+     "cmap": "turbo",
+     "reversed": false,
+     "norm": "Linear",
+     "linthresh": 1.0,
+     "limits": "Manual",
+     "manual": [
+      5,
+      60
+     ],
+     "symmetric": false,
+     "levels": 0,
+     "smooth": false,
+     "opacity": 1.0
+    },
+    "camera": {
+     "yaw": -0.5,
+     "pitch": 0.62,
+     "distance": 1.55,
+     "fov_deg": 30.0,
+     "target": [
+      0,
+      -0.05,
+      0
+     ]
+    },
+    "exaggeration": 0.55,
+    "mode": "Dvr",
+    "density": 1.6,
+    "steps": 384,
+    "curve": [
+     [
+      0.0,
+      0.0
+     ],
+     [
+      0.16,
+      0.0
+     ],
+     [
+      0.32,
+      0.05
+     ],
+     [
+      0.55,
+      0.3
+     ],
+     [
+      0.8,
+      0.8
+     ],
+     [
+      1.0,
+      0.95
+     ]
+    ],
+    "point_size": 4.0,
+    "points": null,
+    "crop": [
+     [
+      0,
+      1
+     ],
+     [
+      0,
+      1
+     ],
+     [
+      0,
+      1
+     ]
+    ],
+    "solid_cuts": true,
+    "show_box": false,
+    "linked": true
+   }
+  },
+  {
+   "Map": {
+    "dataset": 0,
+    "var": "/reflectivity",
+    "x_dim": 3,
+    "y_dim": 2,
+    "indices": [
+     0,
+     5,
+     0,
+     0
+    ],
+    "color": {
+     "cmap": "turbo",
+     "reversed": false,
+     "norm": "Linear",
+     "linthresh": 1.0,
+     "limits": "Manual",
+     "manual": [
+      5,
+      60
+     ],
+     "symmetric": false,
+     "levels": 0,
+     "smooth": true,
+     "opacity": 1.0
+    },
+    "projection": null,
+    "coastlines": true,
+    "graticule": false,
+    "lock_aspect": true,
+    "overlays": [],
+    "linked": true
+   }
+  },
+  {
+   "Map": {
+    "dataset": 0,
+    "var": "/reflectivity",
+    "x_dim": 3,
+    "y_dim": 1,
+    "indices": [
+     0,
+     0,
+     130,
+     0
+    ],
+    "color": {
+     "cmap": "turbo",
+     "reversed": false,
+     "norm": "Linear",
+     "linthresh": 1.0,
+     "limits": "Manual",
+     "manual": [
+      5,
+      60
+     ],
+     "symmetric": false,
+     "levels": 0,
+     "smooth": true,
+     "opacity": 1.0
+    },
+    "projection": null,
+    "coastlines": false,
+    "graticule": false,
+    "lock_aspect": false,
+    "overlays": [],
+    "linked": true
+   }
+  }
+ ],
+ "layout": {
+  "Linear": {
+   "horizontal": true,
+   "children": [
+    [
+     {
+      "Pane": 0
+     },
+     0.6
+    ],
+    [
+     {
+      "Linear": {
+       "horizontal": false,
+       "children": [
+        [
+         {
+          "Pane": 1
+         },
+         0.55
+        ],
+        [
+         {
+          "Pane": 2
+         },
+         0.45
+        ]
+       ]
+      }
+     },
+     0.4
+    ]
+   ]
+  }
+ },
+ "focused": 0,
+ "annotations": []
+}

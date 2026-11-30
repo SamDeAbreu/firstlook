@@ -1,0 +1,111 @@
+{
+ "version": 1,
+ "app_version": "",
+ "datasets": [
+  {
+   "location": "@DATA@/era_winds.nc",
+   "derived": []
+  }
+ ],
+ "panes": [
+  {
+   "Map": {
+    "dataset": 0,
+    "var": "/wind_speed",
+    "x_dim": 3,
+    "y_dim": 2,
+    "indices": [
+     0,
+     0,
+     0,
+     0
+    ],
+    "color": {
+     "cmap": "amber",
+     "reversed": false,
+     "norm": "Linear",
+     "linthresh": 1.0,
+     "limits": "Manual",
+     "manual": [
+      0,
+      75
+     ],
+     "symmetric": false,
+     "levels": 0,
+     "smooth": true,
+     "opacity": 1.0
+    },
+    "projection": {
+     "proj": "Orthographic",
+     "lon0": -40,
+     "lat0": 45
+    },
+    "coastlines": true,
+    "graticule": false,
+    "lock_aspect": true,
+    "overlays": [],
+    "linked": false
+   }
+  },
+  {
+   "Map": {
+    "dataset": 0,
+    "var": "/wind_speed",
+    "x_dim": 3,
+    "y_dim": 2,
+    "indices": [
+     1,
+     0,
+     0,
+     0
+    ],
+    "color": {
+     "cmap": "amber",
+     "reversed": false,
+     "norm": "Linear",
+     "linthresh": 1.0,
+     "limits": "Manual",
+     "manual": [
+      0,
+      75
+     ],
+     "symmetric": false,
+     "levels": 0,
+     "smooth": true,
+     "opacity": 1.0
+    },
+    "projection": {
+     "proj": "Orthographic",
+     "lon0": -40,
+     "lat0": 45
+    },
+    "coastlines": true,
+    "graticule": false,
+    "lock_aspect": true,
+    "overlays": [],
+    "linked": false
+   }
+  }
+ ],
+ "layout": {
+  "Linear": {
+   "horizontal": true,
+   "children": [
+    [
+     {
+      "Pane": 0
+     },
+     0.5
+    ],
+    [
+     {
+      "Pane": 1
+     },
+     0.5
+    ]
+   ]
+  }
+ },
+ "focused": 0,
+ "annotations": []
+}

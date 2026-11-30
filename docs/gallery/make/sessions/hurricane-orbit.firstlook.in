@@ -1,0 +1,108 @@
+{
+ "version": 1,
+ "app_version": "",
+ "datasets": [
+  {
+   "location": "@DATA@/hurricane.nc",
+   "derived": []
+  }
+ ],
+ "panes": [
+  {
+   "Scene": {
+    "dataset": 0,
+    "var": "/reflectivity",
+    "kind": "Volume",
+    "x_dim": 3,
+    "y_dim": 2,
+    "z_dim": 1,
+    "indices": [
+     0,
+     0,
+     0,
+     0
+    ],
+    "color": {
+     "cmap": "turbo",
+     "reversed": false,
+     "norm": "Linear",
+     "linthresh": 1.0,
+     "limits": "Manual",
+     "manual": [
+      5,
+      60
+     ],
+     "symmetric": false,
+     "levels": 0,
+     "smooth": false,
+     "opacity": 1.0
+    },
+    "camera": {
+     "yaw": -0.5,
+     "pitch": 0.55,
+     "distance": 1.35,
+     "fov_deg": 30.0,
+     "target": [
+      0,
+      -0.05,
+      0
+     ]
+    },
+    "exaggeration": 0.55,
+    "mode": "Dvr",
+    "density": 1.6,
+    "steps": 448,
+    "curve": [
+     [
+      0.0,
+      0.0
+     ],
+     [
+      0.16,
+      0.0
+     ],
+     [
+      0.32,
+      0.05
+     ],
+     [
+      0.55,
+      0.3
+     ],
+     [
+      0.8,
+      0.8
+     ],
+     [
+      1.0,
+      0.95
+     ]
+    ],
+    "point_size": 4.0,
+    "points": null,
+    "crop": [
+     [
+      0,
+      1
+     ],
+     [
+      0,
+      1
+     ],
+     [
+      0,
+      1
+     ]
+    ],
+    "solid_cuts": true,
+    "show_box": false,
+    "linked": true
+   }
+  }
+ ],
+ "layout": {
+  "Pane": 0
+ },
+ "focused": 0,
+ "annotations": []
+}
