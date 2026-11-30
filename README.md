@@ -60,7 +60,7 @@ FirstLook's features, layout and visual design are modeled on [Octant](https://g
 - **Overlays**: up to four more variables of the same grid drawn over a map or globe. Add them from the **Overlays** section or a variable's context menu. Each has its own colormap, opacity and limits. Missing values stay transparent, so a land-only or ice-only field shows the base layer around it. The hover card lists every layer's value.
 
   ![An overlay of eastward wind over temperature](docs/screenshots/m6-overlay.png)
-- **3-D views** (Plot type **Volume**, **Surface** or **Points**; drag to orbit, scroll to zoom, double-click to reset):
+- **3-D views** (Plot type **Volume**, **Surface** or **Points**; drag to orbit, scroll to zoom). **Double-click a point** on the data to orbit and zoom around it: the first point the ray makes visible in volume rendering, the brightest (or darkest) one in intensity modes, the surface under the pointer, or the nearest point of a cloud. **View → Turn around** shows that point in data coordinates (longitude, latitude, level…) and takes typed values; **Centre** and **Reset camera** go back.
   - **Volume** for fields with a third dimension (depth, level). Modes:
     - direct volume rendering, with an opacity curve you drag (presets for high values, low values, both ends and more);
     - maximum, minimum and average intensity projections.
@@ -219,7 +219,7 @@ firstlook serve ~/data/run1 ~/data/obs.nc # show these in a web browser (prints 
 | New pane | The split buttons in a pane's tab bar, or right-click a variable → Open in a new pane |
 | Rearrange panes | Drag a pane's tab; drag the gaps between panes to resize |
 | Globe / projections | **Globe** under Plot type, or **Map → Projection**; drag turns the globe |
-| Volume / surface / points | **Plot type** buttons in the controls; drag to orbit, scroll to zoom |
+| Volume / surface / points | **Plot type** buttons in the controls; drag to orbit, scroll to zoom, double-click a point to turn around it |
 | Overlay another variable | Right-click it → **Add as an overlay on the focused map**, or **Overlays** in the controls |
 | Play / pause an animation | Space, or the play button in the bottom bar |
 | Derive a variable | Right-click it → **Derive from …**, or **+ Derive** in the Data panel |

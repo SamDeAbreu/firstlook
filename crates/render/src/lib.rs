@@ -14,4 +14,6 @@ pub use heatmap::{GeoDraw, Grid2D, HeatmapPaint, HeatmapRenderer, HeatmapStyle, 
 pub use mesh::{MeshPaint, MeshRenderer, MeshTriangles, MeshValues, MeshVertex};
 pub use norm::{Norm, NormKind};
 pub use projection::{CoordLut, ProjParams, Projection};
-pub use scene::{OrbitCamera, SceneContent, ScenePaint, SceneRenderer, Volume3D, VolumeMode};
+pub use scene::{
+    OrbitCamera, PickInput, SceneContent, ScenePaint, SceneRenderer, Volume3D, VolumeMode, pick,
+};

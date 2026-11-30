@@ -19,9 +19,6 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
         let d = resp.drag_delta();
         s.camera.orbit(d.x, d.y);
     }
-    if resp.double_clicked() {
-        s.camera = Default::default();
-    }
     if resp.hovered() {
         let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
         let f = (-scroll * 0.0018).exp() / zoom;
@@ -62,6 +59,40 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
                 size_px: s.point_size * ppp,
             },
         };
+        // Double-click: turn around the point under the pointer.
+        if resp.double_clicked()
+            && let Some(ptr) = resp.interact_pointer_pos()
+        {
+            let hit = firstlook_render::pick(&firstlook_render::PickInput {
+                camera: s.camera,
+                aspect: rect.width() / rect.height().max(1.0),
+                ndc: [
+                    (ptr.x - rect.center().x) / (rect.width() / 2.0),
+                    (rect.center().y - ptr.y) / (rect.height() / 2.0),
+                ],
+                half: s.half(),
+                crop: s.crop,
+                norm: Norm {
+                    kind: s.color.norm,
+                    vmin: s.range.0,
+                    vmax: s.range.1,
+                    linthresh: s.color.linthresh,
+                    levels: s.color.levels,
+                },
+                reversed: s.color.reversed,
+                content: &content,
+            });
+            if let Some(t) = hit {
+                // Keep the eye where it is: only what it turns around moves.
+                let eye = s.camera.eye();
+                let off = [eye.x - t[0], eye.y - t[1], eye.z - t[2]];
+                let len = (off[0] * off[0] + off[1] * off[1] + off[2] * off[2]).sqrt();
+                s.camera.target = t;
+                s.camera.distance = len.clamp(0.05, 20.0);
+                s.camera.pitch = (off[1] / len.max(1e-6)).asin().clamp(-1.55, 1.55);
+                s.camera.yaw = off[0].atan2(off[2]);
+            }
+        }
         let line = if dark {
             [0.75, 0.75, 0.78, 0.55]
         } else {

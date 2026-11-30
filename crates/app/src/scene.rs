@@ -320,6 +320,55 @@ impl ScenePane {
         Some(if desc { 1.0 - f } else { f } as f32)
     }
 
+    /// Inverse of `frac_of`: the coordinate value at fraction `f` along
+    /// world axis `k` (0 east, 1 north, 2 up).
+    pub fn value_of(&self, k: usize, f: f32) -> Option<f64> {
+        let f = f.clamp(0.0, 1.0) as f64;
+        if let Some(SceneData::Points { extent, .. }) = &self.data {
+            let [a, b] = extent[k];
+            return Some(a as f64 + f * (b - a) as f64);
+        }
+        let d = match k {
+            0 => self.x_dim,
+            1 => self.y_dim,
+            _ => self.z_dim?,
+        };
+        let c = self.coords.get(d)?;
+        let n = (c.len().max(2) - 1) as f64;
+        let desc = match c.dim.kind {
+            AxisKind::Vertical { down: true } => c.ascending(),
+            _ => c.values.is_some() && !c.ascending(),
+        };
+        Some(c.value_at(if desc { 1.0 - f } else { f } * n))
+    }
+
+    /// The camera's turning point in data coordinates (east, north, up).
+    pub fn target_coords(&self) -> [Option<f64>; 3] {
+        let h = self.half();
+        let t = self.camera.target;
+        let fr = [
+            t[0] / (2.0 * h[0]) + 0.5,
+            0.5 - t[2] / (2.0 * h[2]),
+            t[1] / (2.0 * h[1]) + 0.5,
+        ];
+        [
+            self.value_of(0, fr[0]),
+            self.value_of(1, fr[1]),
+            self.value_of(2, fr[2]),
+        ]
+    }
+
+    /// Move the turning point along world axis `k` to coordinate value `v`.
+    pub fn set_target_coord(&mut self, k: usize, v: f64) {
+        let Some(f) = self.frac_of(k, v) else { return };
+        let h = self.half();
+        match k {
+            0 => self.camera.target[0] = (f - 0.5) * 2.0 * h[0],
+            1 => self.camera.target[2] = (0.5 - f) * 2.0 * h[2],
+            _ => self.camera.target[1] = (f - 0.5) * 2.0 * h[1],
+        }
+    }
+
     /// World position of data coordinates (x, y) and an optional vertical
     /// coordinate (the bottom of the box when absent or not applicable).
     pub fn world_of(&self, x: f64, y: f64, z: Option<f64>) -> Option<[f32; 3]> {

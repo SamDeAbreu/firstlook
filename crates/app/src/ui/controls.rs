@@ -481,11 +481,44 @@ fn scene_controls(
     crop_controls(ui, id, s, actions);
     section(ui, "View", true, |ui| {
         ui.checkbox(&mut s.show_box, "Bounding box");
-        if ui.button("Reset camera").clicked() {
-            s.camera = Default::default();
-        }
+        ui.label(RichText::new("Turn around").strong())
+            .on_hover_text("The point the camera orbits and zooms toward, in data coordinates. Double-click the view to pick a point on the data.");
+        let at = s.target_coords();
+        egui::Grid::new("orbit_target")
+            .num_columns(2)
+            .spacing([6.0, 3.0])
+            .show(ui, |ui| {
+                for (k, v) in at.iter().enumerate() {
+                    let Some(v) = *v else { continue };
+                    ui.label(s.axis_name(k));
+                    let mut x = v;
+                    let span = (s.value_of(k, 1.0).unwrap_or(1.0)
+                        - s.value_of(k, 0.0).unwrap_or(0.0))
+                    .abs()
+                    .max(1e-9);
+                    if ui
+                        .add(egui::DragValue::new(&mut x).speed(span / 400.0))
+                        .changed()
+                    {
+                        s.set_target_coord(k, x);
+                    }
+                    ui.end_row();
+                }
+            });
+        ui.horizontal(|ui| {
+            if ui
+                .button("Centre")
+                .on_hover_text("Turn around the middle of the data box again")
+                .clicked()
+            {
+                s.camera.target = [0.0; 3];
+            }
+            if ui.button("Reset camera").clicked() {
+                s.camera = Default::default();
+            }
+        });
         ui.label(
-            RichText::new("Drag to orbit, scroll to zoom, double-click to reset.")
+            RichText::new("Drag to orbit, scroll to zoom, double-click a point to turn around it.")
                 .weak()
                 .small(),
         );

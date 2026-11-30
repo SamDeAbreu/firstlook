@@ -13,7 +13,8 @@ use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// An orbiting camera looking at the origin.
+/// An orbiting camera looking at (and turning around) `target`, the
+/// centre of the data box unless set.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OrbitCamera {
     /// Radians around the vertical axis.
@@ -22,6 +23,9 @@ pub struct OrbitCamera {
     pub pitch: f32,
     pub distance: f32,
     pub fov_deg: f32,
+    /// The point turned around, in world units (x east, y up, z south).
+    #[serde(default)]
+    pub target: [f32; 3],
 }
 
 impl Default for OrbitCamera {
@@ -31,6 +35,7 @@ impl Default for OrbitCamera {
             pitch: 0.55,
             distance: 3.3,
             fov_deg: 30.0,
+            target: [0.0; 3],
         }
     }
 }
@@ -38,12 +43,13 @@ impl Default for OrbitCamera {
 impl OrbitCamera {
     pub fn eye(&self) -> Vec3 {
         let (cp, sp) = (self.pitch.cos(), self.pitch.sin());
-        Vec3::new(self.yaw.sin() * cp, sp, self.yaw.cos() * cp) * self.distance
+        Vec3::from(self.target)
+            + Vec3::new(self.yaw.sin() * cp, sp, self.yaw.cos() * cp) * self.distance
     }
 
     /// (view-projection, its inverse) for a viewport of `aspect` = w / h.
     pub fn matrices(&self, aspect: f32) -> (Mat4, Mat4) {
-        let view = Mat4::look_at_rh(self.eye(), Vec3::ZERO, Vec3::Y);
+        let view = Mat4::look_at_rh(self.eye(), Vec3::from(self.target), Vec3::Y);
         let proj = Mat4::perspective_rh(self.fov_deg.to_radians(), aspect.max(1e-3), 0.01, 100.0);
         let vp = proj * view;
         (vp, vp.inverse())
@@ -64,7 +70,183 @@ impl OrbitCamera {
     }
 
     pub fn zoom(&mut self, factor: f32) {
-        self.distance = (self.distance * factor).clamp(0.4, 20.0);
+        self.distance = (self.distance * factor).clamp(0.05, 20.0);
+    }
+
+    /// The ray through normalized device position `ndc` (x right, y up):
+    /// origin on the near plane and unit direction.
+    pub fn ray(&self, aspect: f32, ndc: [f32; 2]) -> (Vec3, Vec3) {
+        let (_, inv) = self.matrices(aspect);
+        let at = |z: f32| {
+            let p = inv * glam::Vec4::new(ndc[0], ndc[1], z, 1.0);
+            p.truncate() / p.w
+        };
+        let (a, b) = (at(0.0), at(1.0));
+        (a, (b - a).normalize_or_zero())
+    }
+}
+
+/// The crop box in world space (x east, y up, z south) for a data box of
+/// half-sizes `half` and a crop given as fractions per axis (east, north,
+/// up).
+pub fn crop_box(half: [f32; 3], crop: [[f32; 2]; 3]) -> (Vec3, Vec3) {
+    let c = |f: f32| f.clamp(0.0, 1.0);
+    let (ex, nx, ux) = (crop[0], crop[1], crop[2]);
+    (
+        Vec3::new(
+            (c(ex[0].min(ex[1])) - 0.5) * 2.0 * half[0],
+            (c(ux[0].min(ux[1])) - 0.5) * 2.0 * half[1],
+            (0.5 - c(nx[0].max(nx[1]))) * 2.0 * half[2],
+        ),
+        Vec3::new(
+            (c(ex[0].max(ex[1])) - 0.5) * 2.0 * half[0],
+            (c(ux[0].max(ux[1])) - 0.5) * 2.0 * half[1],
+            (0.5 - c(nx[0].min(nx[1]))) * 2.0 * half[2],
+        ),
+    )
+}
+
+/// Where a ray enters and leaves a box (distances along it), if it hits.
+fn slab(o: Vec3, d: Vec3, lo: Vec3, hi: Vec3) -> Option<(f32, f32)> {
+    let inv = d.recip();
+    let t0 = (lo - o) * inv;
+    let t1 = (hi - o) * inv;
+    let tn = t0.min(t1);
+    let tf = t0.max(t1);
+    let a = tn.max_element().max(0.0);
+    let b = tf.min_element();
+    (b >= a - 1e-6).then_some((a, b.max(a)))
+}
+
+/// What a double-click on a 3-D view should turn around: the first point
+/// the ray through `ndc` makes visible, found the way the GPU draws it.
+pub struct PickInput<'a> {
+    pub camera: OrbitCamera,
+    pub aspect: f32,
+    pub ndc: [f32; 2],
+    pub half: [f32; 3],
+    pub crop: [[f32; 2]; 3],
+    pub norm: crate::Norm,
+    /// The colormap is reversed (the opacity curve follows the color).
+    pub reversed: bool,
+    pub content: &'a SceneContent,
+}
+
+pub fn pick(p: &PickInput) -> Option<[f32; 3]> {
+    let (o, d) = p.camera.ray(p.aspect, p.ndc);
+    let (lo, hi) = crop_box(p.half, p.crop);
+    let h = Vec3::from(p.half);
+    match p.content {
+        SceneContent::Volume {
+            vol,
+            mode,
+            steps,
+            density,
+            opacity,
+        } => {
+            let (t0, t1) = slab(o, d, lo, hi)?;
+            let n = (*steps).max(64) as usize;
+            let dt = (t1 - t0) / n as f32;
+            let unit = dt / (2.0 * h.max_element());
+            let (nx, ny, nz) = (vol.nx as usize, vol.ny as usize, vol.nz as usize);
+            let sample = |w: Vec3| -> Option<f32> {
+                let q = w / h * 0.5 + Vec3::splat(0.5);
+                let idx =
+                    |f: f32, n: usize| ((f * n as f32) as isize).clamp(0, n as isize - 1) as usize;
+                let (i, j, k) = (idx(q.x, nx), idx(1.0 - q.z, ny), idx(q.y, nz));
+                let v = *vol.data.get((k * ny + j) * nx + i)?;
+                v.is_finite().then_some(v)
+            };
+            let mut alpha = 0.0f32;
+            let mut best: Option<(f32, Vec3)> = None;
+            for k in 0..n {
+                let w = o + d * (t0 + (k as f32 + 0.5) * dt);
+                let Some(v) = sample(w) else { continue };
+                let mut t = p.norm.apply(v as f64) as f32;
+                if p.reversed {
+                    t = 1.0 - t;
+                }
+                match mode {
+                    VolumeMode::Dvr => {
+                        let x = (t * 255.0).clamp(0.0, 255.0) as usize;
+                        let a = opacity.get(x).copied().unwrap_or(0.0).clamp(0.0, 0.999);
+                        let s = 1.0 - (1.0 - a).powf(density * unit * 100.0);
+                        alpha += (1.0 - alpha) * s;
+                        // Half-way to opaque: what the eye sees there.
+                        if alpha > 0.5 {
+                            return Some(w.into());
+                        }
+                    }
+                    VolumeMode::Mip | VolumeMode::Average => {
+                        if best.is_none_or(|b| t > b.0) {
+                            best = Some((t, w));
+                        }
+                    }
+                    VolumeMode::MinIp => {
+                        if best.is_none_or(|b| t < b.0) {
+                            best = Some((t, w));
+                        }
+                    }
+                }
+            }
+            best.map(|b| b.1.into())
+                .or_else(|| Some((o + d * (t0 + t1) / 2.0).into()))
+        }
+        SceneContent::Surface { grid } => {
+            let (t0, t1) = slab(o, d, lo, hi)?;
+            let (w, gh) = (grid.width as usize, grid.height as usize);
+            if w < 2 || gh < 2 {
+                return None;
+            }
+            let height = |p3: Vec3| -> Option<f32> {
+                let fi = (p3.x / (2.0 * h.x) + 0.5) * (w - 1) as f32;
+                let fj = (0.5 - p3.z / (2.0 * h.z)) * (gh - 1) as f32;
+                let (i, j) = (fi.round() as isize, fj.round() as isize);
+                if i < 0 || j < 0 || i >= w as isize || j >= gh as isize {
+                    return None;
+                }
+                let v = grid.data[j as usize * w + i as usize];
+                v.is_finite()
+                    .then(|| (p.norm.raw(v as f64).clamp(0.0, 1.0) as f32 - 0.5) * 2.0 * h.y)
+            };
+            let n = 512;
+            let dt = (t1 - t0) / n as f32;
+            let mut prev: Option<(Vec3, f32)> = None;
+            for k in 0..=n {
+                let q = o + d * (t0 + k as f32 * dt);
+                let Some(y) = height(q) else {
+                    prev = None;
+                    continue;
+                };
+                let above = q.y - y;
+                if above <= 0.0 {
+                    // Between the last point above and this one.
+                    let hit = match prev {
+                        Some((pq, pa)) if pa > 0.0 => pq + (q - pq) * (pa / (pa - above)),
+                        _ => q,
+                    };
+                    return Some(hit.into());
+                }
+                prev = Some((q, above));
+            }
+            None
+        }
+        SceneContent::Points { points, .. } => {
+            // The point closest to the ray (in front of the camera).
+            let mut best: Option<(f32, Vec3)> = None;
+            for pt in points.iter() {
+                let w = Vec3::new(pt[0], pt[1], pt[2]);
+                let t = (w - o).dot(d);
+                if t <= 0.0 || !pt[3].is_finite() {
+                    continue;
+                }
+                let dist = (o + d * t - w).length() / t;
+                if best.is_none_or(|b| dist < b.0) {
+                    best = Some((dist, w));
+                }
+            }
+            best.filter(|b| b.0 < 0.02).map(|b| b.1.into())
+        }
     }
 }
 
@@ -838,17 +1020,9 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
         };
         let eye = self.camera.eye();
         // Crop box in world space: x east, y up, z south (north is -z).
-        let h = self.half;
-        let c = |f: f32| f.clamp(0.0, 1.0);
-        let (ex, nx, ux) = (self.crop[0], self.crop[1], self.crop[2]);
-        let lo_x = (c(ex[0].min(ex[1])) - 0.5) * 2.0 * h[0];
-        let hi_x = (c(ex[0].max(ex[1])) - 0.5) * 2.0 * h[0];
-        let lo_y = (c(ux[0].min(ux[1])) - 0.5) * 2.0 * h[1];
-        let hi_y = (c(ux[0].max(ux[1])) - 0.5) * 2.0 * h[1];
-        let lo_z = (0.5 - c(nx[0].max(nx[1]))) * 2.0 * h[2];
-        let hi_z = (0.5 - c(nx[0].min(nx[1]))) * 2.0 * h[2];
-        let clip_lo = [lo_x, lo_y, lo_z, 0.0];
-        let clip_hi = [hi_x, hi_y, hi_z, 0.0];
+        let (lo, hi) = crop_box(self.half, self.crop);
+        let clip_lo = [lo.x, lo.y, lo.z, 0.0];
+        let clip_hi = [hi.x, hi.y, hi.z, 0.0];
         let u = Uniforms {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: inv.to_cols_array_2d(),
@@ -1027,6 +1201,62 @@ mod tests {
         assert_eq!(f32_to_f16(1e6), 0x7c00);
         assert!(f32_to_f16(f32::NAN) & 0x7c00 == 0x7c00 && f32_to_f16(f32::NAN) & 0x3ff != 0);
         assert_eq!(f32_to_f16(5.960_464_5e-8), 1); // smallest subnormal
+    }
+
+    #[test]
+    fn picks_the_brightest_voxel_and_turns_around_it() {
+        // A dark 8³ volume with one bright voxel off centre.
+        let n = 8usize;
+        let mut data = vec![0.0f32; n * n * n];
+        // Texture index (i east, j north-to-south row, k up).
+        let (i, j, k) = (5, 4, 4);
+        data[(k * n + j) * n + i] = 1.0;
+        let content = SceneContent::Volume {
+            vol: Volume3D {
+                nx: n as u32,
+                ny: n as u32,
+                nz: n as u32,
+                data: data.into(),
+                version: 1,
+            },
+            mode: VolumeMode::Mip,
+            steps: 256,
+            density: 1.0,
+            opacity: vec![1.0f32; 256].into(),
+        };
+        let half = [1.0, 1.0, 1.0];
+        // World position of that voxel's centre.
+        let q = |idx: usize| (idx as f32 + 0.5) / n as f32;
+        // As the shader samples: texture row = 1 - (z / 2h + 0.5).
+        let want = Vec3::new((q(i) - 0.5) * 2.0, (q(k) - 0.5) * 2.0, (0.5 - q(j)) * 2.0);
+        // Look straight at the voxel.
+        let camera = OrbitCamera {
+            target: want.into(),
+            ..Default::default()
+        };
+        let hit = pick(&PickInput {
+            camera,
+            aspect: 1.0,
+            ndc: [0.0, 0.0],
+            half,
+            crop: [[0.0, 1.0]; 3],
+            norm: crate::Norm::linear(0.0, 1.0),
+            reversed: false,
+            content: &content,
+        })
+        .expect("a hit");
+        // Inside that voxel (the ray meets it at its surface).
+        let d = (Vec3::from(hit) - want).abs();
+        assert!(
+            d.max_element() <= 1.0 / n as f32 + 1e-4,
+            "{hit:?} vs {want:?}"
+        );
+        // Turning keeps the target fixed in view.
+        let mut c2 = camera;
+        c2.target = hit;
+        c2.orbit(120.0, -40.0);
+        let p = c2.project(1.0, hit).unwrap();
+        assert!(p[0].abs() < 1e-4 && p[1].abs() < 1e-4);
     }
 
     #[test]
