@@ -74,6 +74,7 @@ pub fn show(app: &mut FirstLookApp, ctx: &egui::Context) {
                     ui.label("netCDF-C: © University Corporation for Atmospheric Research/Unidata, BSD-3-Clause.");
                     ui.label("HDF5: © The HDF Group, BSD-3-Clause.");
                     ui.label("zlib: © Jean-loup Gailly and Mark Adler, zlib license.");
+                    ui.label("libdeflate: © 2016 Eric Biggers, 2024 Google LLC, MIT license (through libdeflater, Apache-2.0).");
                     ui.label("egui_tiles (pane layout): © Rerun Technologies AB, MIT OR Apache-2.0.");
                     ui.label("Export: image (MIT OR Apache-2.0); svg2pdf, usvg and fontdb (MIT OR Apache-2.0); mp4 (MIT).");
                     ui.label("Figure fonts: Liberation Sans and Serif 2.1.5, © 2012 Red Hat, Inc. (SIL Open Font License 1.1); DejaVu Sans, as matplotlib ships it, © 2003 Bitstream, Inc. (Bitstream Vera license); CMU Serif (Computer Modern Unicode, after D. E. Knuth; SIL Open Font License 1.1).");

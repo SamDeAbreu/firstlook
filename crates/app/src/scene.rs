@@ -644,22 +644,27 @@ pub struct SceneStep {
 
 impl SceneStep {
     fn new(step: usize, data: SceneData, sample: &[f32]) -> SceneStep {
-        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
-        for v in sample.iter().filter(|v| v.is_finite()) {
-            lo = lo.min(*v);
-            hi = hi.max(*v);
-        }
+        SceneStep::with_range(step, data, sample, firstlook_render::scene::minmax(sample))
+    }
+
+    /// With the finite (min, max) of `sample` already known.
+    fn with_range(
+        step: usize,
+        data: SceneData,
+        sample: &[f32],
+        range: Option<(f32, f32)>,
+    ) -> SceneStep {
         SceneStep {
             step,
             data,
-            stats: (lo <= hi).then_some((lo, hi)),
+            stats: range,
             robust: firstlook_core::stats::quantile_range(sample, 0.02, 0.98, 1 << 18),
         }
     }
 
     pub fn bytes(&self) -> usize {
         match &self.data {
-            SceneData::Volume(v) => v.data.len() * 4,
+            SceneData::Volume(v) => v.bytes(),
             SceneData::Surface(g) => g.data.len() * 4,
             SceneData::Points { points, .. } => points.len() * 16,
         }
@@ -794,17 +799,22 @@ pub fn load(
                 }
                 None => (1, 0),
             };
-            let all = reorder(&arr.data, &counts, &order, &flips);
+            let all = arrange(arr.data, &counts, &order, &flips);
             let per = all.len() / steps.max(1);
             let n = |d: usize| counts[d] as u32;
             let mut out = Vec::with_capacity(steps);
-            for (j, data) in all.chunks(per.max(1)).enumerate() {
+            for j in 0..steps {
                 cancel.check().map_err(|e| e.to_string())?;
                 let step = match req.around {
                     Some(_) => first + j,
                     None => 0,
                 };
-                let data: Arc<[f32]> = data.into();
+                let data: Arc<[f32]> = if steps == 1 {
+                    all.clone()
+                } else {
+                    all[j * per..(j + 1) * per].into()
+                };
+                let range = firstlook_render::scene::minmax(&data);
                 let scene = match req.kind {
                     SceneKind::Surface => SceneData::Surface(Grid2D {
                         width: n(req.x_dim),
@@ -812,19 +822,87 @@ pub fn load(
                         data: data.clone(),
                         version: next_version(),
                     }),
-                    _ => SceneData::Volume(Volume3D::new(
+                    _ => SceneData::Volume(Volume3D::with_range(
                         n(req.x_dim),
                         n(req.y_dim),
                         n(req.z_dim.unwrap()),
                         data.clone(),
                         next_version(),
+                        range,
                     )),
                 };
-                out.push(SceneStep::new(step, scene, &data));
+                out.push(SceneStep::with_range(step, scene, &data, range));
             }
             Ok(out)
         }
     }
+}
+
+/// [`reorder`], without copying when the order is already right, and with
+/// whole rows copied in parallel when only flips are needed (the common
+/// cases: data stored as (z, y, x), maybe with depth or latitude reversed).
+pub fn arrange(data: Arc<[f32]>, counts: &[usize], order: &[usize], flips: &[bool]) -> Arc<[f32]> {
+    let in_order = order.windows(2).all(|w| w[0] < w[1])
+        && (0..counts.len()).all(|d| counts[d] == 1 || order.contains(&d));
+    if !in_order {
+        return reorder(&data, counts, order, flips).into();
+    }
+    if !flips.iter().any(|&f| f) {
+        return data;
+    }
+    // Rows along the last (innermost) dimension, each copied whole.
+    let dims: Vec<usize> = order.iter().map(|&d| counts[d]).collect();
+    let row = *dims.last().unwrap_or(&1);
+    let rows = data.len() / row.max(1);
+    let reverse_row = *flips.last().unwrap_or(&false);
+    let mut out = vec![0f32; data.len()];
+    // Output row r: its index along each outer dim, flipped where asked.
+    let source_row = |mut r: usize| -> usize {
+        let mut src = 0;
+        let mut scale = 1;
+        for k in (0..dims.len() - 1).rev() {
+            let i = r % dims[k];
+            r /= dims[k];
+            let i = if flips[k] { dims[k] - 1 - i } else { i };
+            src += i * scale;
+            scale *= dims[k];
+        }
+        src
+    };
+    let index: Vec<usize> = (0..rows).collect();
+    let parts: Vec<(usize, usize)> = firstlook_render::scene::par_map(&index, |c| (c[0], c.len()));
+    let mut chunks: Vec<&mut [f32]> = Vec::new();
+    let mut rest = out.as_mut_slice();
+    for &(_, len) in &parts {
+        let (a, b) = rest.split_at_mut(len * row);
+        chunks.push(a);
+        rest = b;
+    }
+    let data = &data;
+    std::thread::scope(|s| {
+        for ((first, _), dst) in parts.iter().copied().zip(chunks) {
+            let source_row = &source_row;
+            let mut work = move || {
+                for (k, out_row) in dst.chunks_mut(row).enumerate() {
+                    let src = source_row(first + k) * row;
+                    let from = &data[src..src + row];
+                    if reverse_row {
+                        for (o, v) in out_row.iter_mut().zip(from.iter().rev()) {
+                            *o = *v;
+                        }
+                    } else {
+                        out_row.copy_from_slice(from);
+                    }
+                }
+            };
+            if parts.len() == 1 {
+                work();
+            } else {
+                s.spawn(work);
+            }
+        }
+    });
+    out.into()
 }
 
 /// Transpose `data` (row-major over `counts`, unit counts elsewhere) so its
@@ -1030,6 +1108,34 @@ mod tests {
     }
 
     #[test]
+    fn arrange_matches_reorder() {
+        // (t, z, y, x) = (1, 3, 40, 2000): big enough for several threads.
+        let counts = [1usize, 3, 40, 2000];
+        let data: Vec<f32> = (0..3 * 40 * 2000).map(|i| i as f32).collect();
+        let shared: Arc<[f32]> = data.clone().into();
+        for mask in 0..8 {
+            let flips = [mask & 4 != 0, mask & 2 != 0, mask & 1 != 0];
+            let fast = arrange(shared.clone(), &counts, &[1, 2, 3], &flips);
+            assert_eq!(
+                &fast[..],
+                &reorder(&data, &counts, &[1, 2, 3], &flips)[..],
+                "flips {flips:?}"
+            );
+        }
+        // No flips: the same buffer, not a copy.
+        assert!(Arc::ptr_eq(
+            &arrange(shared.clone(), &counts, &[1, 2, 3], &[false; 3]),
+            &shared
+        ));
+        // A transpose falls back to reorder.
+        let t = arrange(shared.clone(), &counts, &[1, 3, 2], &[false; 3]);
+        assert_eq!(
+            &t[..],
+            &reorder(&data, &counts, &[1, 3, 2], &[false; 3])[..]
+        );
+    }
+
+    #[test]
     fn reads_around_whole_chunks_that_fit() {
         let src = volume_source();
         let mut var = src.metadata().variable("/v").unwrap().clone();
@@ -1098,5 +1204,53 @@ mod tests {
         let l = c.lut();
         assert_eq!(l.len(), 256);
         assert!(l[0].abs() < 1e-6 && (l[127] - 0.996).abs() < 0.01 && l[255].abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod timing {
+    use super::*;
+
+    /// `cargo test --release -p firstlook-app scene::timing -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn post_read_costs() {
+        let (nz, ny, nx) = (192usize, 250, 250);
+        let data: Vec<f32> = (0..nz * ny * nx)
+            .map(|i| ((i % 9973) as f32).sin() * 20.0)
+            .collect();
+        let data: Arc<[f32]> = data.into();
+        let counts = [1, nz, ny, nx];
+        let t = std::time::Instant::now();
+        let a = arrange(data.clone(), &counts, &[1, 2, 3], &[false; 3]);
+        println!(
+            "arrange (in order) {:6.1} ms",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        let t = std::time::Instant::now();
+        let _ = arrange(data.clone(), &counts, &[1, 2, 3], &[true, true, false]);
+        println!(
+            "arrange (2 flips)  {:6.1} ms",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        let t = std::time::Instant::now();
+        let range = firstlook_render::scene::minmax(&a);
+        println!(
+            "min/max            {:6.1} ms",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        let t = std::time::Instant::now();
+        let v = Volume3D::with_range(nx as u32, ny as u32, nz as u32, a.clone(), 1, range);
+        println!(
+            "texels             {:6.1} ms",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        let t = std::time::Instant::now();
+        let step = SceneStep::with_range(0, SceneData::Volume(v), &a, range);
+        println!(
+            "quantiles          {:6.1} ms",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        assert!(step.stats.is_some());
     }
 }

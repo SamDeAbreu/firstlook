@@ -22,6 +22,10 @@ Research/Unidata. BSD-3-Clause.
 HDF5 — Copyright 2006 by The HDF Group; Copyright 1998-2006 by The Board of
 Trustees of the University of Illinois. BSD-3-Clause-style license.
 zlib — Copyright (C) 1995-2024 Jean-loup Gailly and Mark Adler. zlib license.
+libdeflate (fast chunk inflation, through the libdeflater crate) — Copyright
+2016 Eric Biggers, 2024 Google LLC. MIT license. libdeflater and
+libdeflate-sys: Adam Kewley,
+Apache-2.0.
 OpenH264 (MP4 export) — Copyright (c) 2013, Cisco Systems. BSD-2-Clause.
   Built from source. Cisco's H.264 patent license covers only the binaries
   Cisco distributes, not builds from source; whether H.264 royalties apply

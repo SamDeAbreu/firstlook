@@ -293,8 +293,12 @@ impl H5File {
                     let data = if job.addr == ADDR_UNDEF {
                         None
                     } else {
-                        self.decode(ds, job, chunk_bytes, &mut raw, &mut buf, &mut tmp)?;
-                        Some(&buf[..])
+                        let shuffled =
+                            self.decode(ds, job, chunk_bytes, &mut raw, &mut buf, &mut tmp)?;
+                        Some(Bytes {
+                            bytes: &buf[..],
+                            shuffled: shuffled.then_some(buf.len() / ds.elem.size),
+                        })
                     };
                     scatter(
                         ds,
@@ -332,7 +336,10 @@ impl H5File {
         }
     }
 
-    /// Read and unfilter one chunk into `buf`.
+    /// Read and unfilter one chunk into `buf`. Returns whether `buf` is left
+    /// byte-shuffled: when shuffle is the last filter to undo, the selected
+    /// elements are gathered from the shuffled bytes instead (a read usually
+    /// takes a fraction of a chunk, so unshuffling all of it is wasted).
     fn decode(
         &self,
         ds: &Dataset,
@@ -341,7 +348,7 @@ impl H5File {
         raw: &mut Vec<u8>,
         buf: &mut Vec<u8>,
         tmp: &mut Vec<u8>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         raw.resize(job.size as usize, 0);
         read_at(&self.file, raw, job.addr)?;
         // Undo filters in reverse pipeline order; `cur` holds the bytes.
@@ -356,6 +363,16 @@ impl H5File {
                     buf.truncate(n);
                 }
                 FILTER_DEFLATE => {
+                    // Chunks inflate to a known size: one call of libdeflate.
+                    tmp.clear();
+                    tmp.resize(chunk_bytes, 0);
+                    if let Ok(n) = libdeflater::Decompressor::new().zlib_decompress(buf, tmp)
+                        && n == chunk_bytes
+                    {
+                        std::mem::swap(buf, tmp);
+                        continue;
+                    }
+                    // Otherwise (an unusual pipeline), stream it.
                     tmp.clear();
                     tmp.reserve(chunk_bytes);
                     let mut z = flate2::Decompress::new(true);
@@ -376,6 +393,12 @@ impl H5File {
                     std::mem::swap(buf, tmp);
                 }
                 FILTER_SHUFFLE => {
+                    if i == 0 && ds.elem.size > 1 && buf.len().is_multiple_of(ds.elem.size) {
+                        if buf.len() < chunk_bytes {
+                            return Err(Error::backend("HDF5", "chunk shorter than expected"));
+                        }
+                        return Ok(true);
+                    }
                     unshuffle(buf, tmp, ds.elem.size);
                     std::mem::swap(buf, tmp);
                 }
@@ -385,7 +408,30 @@ impl H5File {
         if buf.len() < chunk_bytes {
             return Err(Error::backend("HDF5", "chunk shorter than expected"));
         }
-        Ok(())
+        Ok(false)
+    }
+}
+
+/// A decoded chunk, possibly still byte-shuffled.
+struct Bytes<'a> {
+    bytes: &'a [u8],
+    /// `Some(n)`: shuffled, byte `k` of element `i` at `k * n + i`.
+    shuffled: Option<usize>,
+}
+
+impl Bytes<'_> {
+    #[inline]
+    fn element<T: OutElem>(&self, i: usize, el: Elem) -> T {
+        match self.shuffled {
+            None => T::decode(self.bytes, i * el.size, el),
+            Some(n) => {
+                let mut b = [0u8; 8];
+                for (k, v) in b.iter_mut().enumerate().take(el.size) {
+                    *v = self.bytes[k * n + i];
+                }
+                T::decode(&b, 0, el)
+            }
+        }
     }
 }
 
@@ -412,7 +458,7 @@ fn scatter<T: OutElem>(
     slab: &Hyperslab,
     per_dim: &[Vec<(usize, usize, usize)>],
     job: &Job,
-    data: Option<&[u8]>,
+    data: Option<Bytes>,
     fill: T,
     out_strides: &[usize],
     chunk_strides: &[usize],
@@ -437,8 +483,8 @@ fn scatter<T: OutElem>(
         }
         for kl in k0_l..k1_l {
             let local = dl.source_index(kl) - base_l;
-            let v = match data {
-                Some(bytes) => T::decode(bytes, (c + local) * el.size, el),
+            let v = match &data {
+                Some(b) => b.element(c + local, el),
                 None => fill,
             };
             // SAFETY: (o + kl) < out.len(): k is within the slab's counts.

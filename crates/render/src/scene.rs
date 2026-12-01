@@ -299,11 +299,34 @@ pub struct Volume3D {
     pub version: u64,
     /// (offset, half): the texture holds `(v − offset) / half`.
     pub xform: (f32, f32),
+    /// The texels (half-float bits), made off the UI thread.
+    pub texels: Arc<[u16]>,
 }
 
 impl Volume3D {
     pub fn new(nx: u32, ny: u32, nz: u32, data: Arc<[f32]>, version: u64) -> Volume3D {
-        let xform = texture_range(&data);
+        let range = minmax(&data);
+        Volume3D::with_range(nx, ny, nz, data, version, range)
+    }
+
+    /// As [`Volume3D::new`] with the finite (min, max) already known.
+    /// Converts to texels in parallel: call it on a background job.
+    pub fn with_range(
+        nx: u32,
+        ny: u32,
+        nz: u32,
+        data: Arc<[f32]>,
+        version: u64,
+        range: Option<(f32, f32)>,
+    ) -> Volume3D {
+        let xform = xform_of(range);
+        let (off, h) = xform;
+        let mut texels = vec![0u16; data.len()];
+        par_zip(&data, &mut texels, |src, dst| {
+            for (d, &v) in dst.iter_mut().zip(src) {
+                *d = f32_to_f16((v - off) / h);
+            }
+        });
         Volume3D {
             nx,
             ny,
@@ -311,7 +334,23 @@ impl Volume3D {
             data,
             version,
             xform,
+            texels: texels.into(),
         }
+    }
+
+    /// Bytes held: the values and the texels.
+    pub fn bytes(&self) -> usize {
+        self.data.len() * 4 + self.texels.len() * 2
+    }
+}
+
+fn xform_of(range: Option<(f32, f32)>) -> (f32, f32) {
+    match range {
+        Some((lo, hi)) => {
+            let half = (hi - lo) / 2.0;
+            (lo + half, if half > 0.0 { half } else { 1.0 })
+        }
+        None => (0.0, 1.0),
     }
 }
 
@@ -320,18 +359,74 @@ impl Volume3D {
 /// magnitude (raw half floats overflow above 65504 and lose small values
 /// such as mixing ratios). Returns (offset, half).
 pub fn texture_range(data: &[f32]) -> (f32, f32) {
-    {
+    xform_of(minmax(data))
+}
+
+/// Finite (min, max) of `data`, in parallel where threads exist.
+pub fn minmax(data: &[f32]) -> Option<(f32, f32)> {
+    let parts = par_map(data, |c| {
         let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-        for &v in data.iter().filter(|v| v.is_finite()) {
-            lo = lo.min(v);
-            hi = hi.max(v);
+        for &v in c {
+            if v.is_finite() {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
         }
-        if lo > hi {
-            return (0.0, 1.0);
-        }
-        let half = (hi - lo) / 2.0;
-        (lo + half, if half > 0.0 { half } else { 1.0 })
+        (lo, hi)
+    });
+    let (lo, hi) = parts
+        .into_iter()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), (c, d)| {
+            (a.min(c), b.max(d))
+        });
+    (lo <= hi).then_some((lo, hi))
+}
+
+/// Threads for data-parallel loops over `n` items (none in the browser,
+/// and none for small inputs).
+pub fn threads(n: usize) -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = n;
+        1
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let t = std::thread::available_parallelism()
+            .map(|t| t.get())
+            .unwrap_or(4);
+        t.min(n / (1 << 16)).max(1)
+    }
+}
+
+/// `f` over contiguous parts of `data`, in parallel; results in order.
+pub fn par_map<T: Sync, R: Send>(data: &[T], f: impl Fn(&[T]) -> R + Sync) -> Vec<R> {
+    let t = threads(data.len());
+    if t == 1 {
+        return vec![f(data)];
+    }
+    let size = data.len().div_ceil(t);
+    std::thread::scope(|s| {
+        let f = &f;
+        let hs: Vec<_> = data.chunks(size).map(|c| s.spawn(move || f(c))).collect();
+        hs.into_iter().map(|h| h.join().expect("worker")).collect()
+    })
+}
+
+/// `f` over matching contiguous parts of `src` and `dst`, in parallel.
+pub fn par_zip<A: Sync, B: Send>(src: &[A], dst: &mut [B], f: impl Fn(&[A], &mut [B]) + Sync) {
+    let t = threads(src.len());
+    if t == 1 {
+        f(src, dst);
+        return;
+    }
+    let size = src.len().div_ceil(t);
+    std::thread::scope(|s| {
+        let f = &f;
+        for (a, b) in src.chunks(size).zip(dst.chunks_mut(size)) {
+            s.spawn(move || f(a, b));
+        }
+    });
 }
 
 #[derive(Debug, Clone)]
@@ -906,15 +1001,9 @@ impl SceneRenderer {
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 });
-                let (off, h) = vol.xform;
-                let half: Vec<u16> = vol
-                    .data
-                    .iter()
-                    .map(|&v| f32_to_f16((v - off) / h))
-                    .collect();
                 queue.write_texture(
                     texture.as_image_copy(),
-                    bytemuck::cast_slice(&half),
+                    bytemuck::cast_slice(&vol.texels),
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(size.width * 2),

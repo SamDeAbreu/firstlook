@@ -36,6 +36,22 @@ cargo run --release -p firstlook-core --example volread FILE VAR [STEP] [STEPS]
 | Chunks 1 × 25 × 250 × 250, deflate | 0.37 s | 1.37 s | 0.34 s |
 | Chunks 4 × 10 × 250 × 250, deflate | 1.28 s | 1.34 s | 0.34 s |
 
+Since then, decoding a step has itself become faster:
+
+- Chunks are inflated with libdeflate, about 1.8× faster than zlib-rs on these chunks.
+- Shuffled chunks are no longer unshuffled whole. Only the elements a read needs are gathered, and a volume needs a sixteenth of each chunk here.
+- After the read, in-order data is used without a copy. The range and the GPU's half-float texels are computed in parallel off the UI thread.
+
+For the 1 × 1 × 1000 × 1000 layout:
+
+| | Before | After |
+|---|---|---|
+| Read, file in the page cache (decoding only) | 0.25 s | 0.15 s |
+| Read, cold | 0.26 s | 0.19 s |
+| Arranging, stats and texels after the read | 230 ms (50 ms on the UI thread) | 47 ms (none on the UI thread) |
+
+The other layouts' decoding gains in proportion to their deflate share. NetCDF-3 and contiguous files have nothing to inflate and are unchanged.
+
 What follows:
 
 - **Chunks that span time steps** cost a whole chunk's decompression for each step. FirstLook reads the chunk's steps together, so here four steps cost what one did: about a quarter of the time per step.
