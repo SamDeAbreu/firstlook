@@ -22,6 +22,12 @@ pub enum Item {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Drag {
+    /// The line between columns k and k + 1, or rows k and k + 1.
+    ColEdge(usize),
+    RowEdge(usize),
+    /// The page's right or bottom edge (its width or height).
+    PageRight,
+    PageBottom,
     InsetMove(usize),
     InsetSize(usize),
     Text(usize),
@@ -49,10 +55,17 @@ impl FigureEditor {
 /// The view a pane shows, per page point (zoom-independent).
 fn capture(pane: &Pane, z: f32) -> Option<PanelView> {
     match pane {
-        Pane::Map(m) if m.projection.is_none() && !m.auto_fit => m.view.map(|mut v| {
-            v.scale = [v.scale[0] * z as f64, v.scale[1] * z as f64];
-            PanelView::Grid(v)
-        }),
+        Pane::Map(m) if m.projection.is_none() && !m.auto_fit => {
+            let (v, r) = (m.view?, m.last_rect?);
+            let _ = z;
+            Some(PanelView::Extent {
+                center: v.center,
+                half: [
+                    v.scale[0] * r.width() as f64 / 2.0,
+                    v.scale[1] * r.height() as f64 / 2.0,
+                ],
+            })
+        }
         Pane::Map(m) if m.projection.is_some() => m.geo_view.map(|mut v| {
             v.scale *= z as f64;
             PanelView::Geo(v)
@@ -63,9 +76,35 @@ fn capture(pane: &Pane, z: f32) -> Option<PanelView> {
 
 /// Show a panel's saved view at zoom `z` in `rect`.
 fn restore(pane: &mut Pane, view: Option<PanelView>, z: f32, rect: Rect) {
+    // Limits typed in the controls win over the saved view (which is then
+    // captured from the map after it is drawn).
+    if let Pane::Map(m) = pane
+        && std::mem::take(&mut m.view_typed)
+    {
+        m.last_rect = Some(rect);
+        return;
+    }
     match (pane, view) {
         (Pane::Map(m), Some(PanelView::Grid(mut v))) if m.projection.is_none() => {
             v.scale = [v.scale[0] / z as f64, v.scale[1] / z as f64];
+            m.view = Some(v);
+            m.target_view = Some(v);
+            m.auto_fit = false;
+            m.needs_fit = false;
+            m.last_rect = Some(rect);
+        }
+        (Pane::Map(m), Some(PanelView::Extent { center, half })) if m.projection.is_none() => {
+            let (w, h) = (rect.width().max(1.0) as f64, rect.height().max(1.0) as f64);
+            // The extent fills the rectangle (shaped to it by `data_rect`).
+            let scale = if m.lock_aspect {
+                let ux = m.coords[m.x_dim].step().abs().max(1e-12);
+                let uy = m.coords[m.y_dim].step().abs().max(1e-12);
+                let k = (2.0 * half[0] * ux / w).max(2.0 * half[1] * uy / h);
+                [k / ux, k / uy]
+            } else {
+                [2.0 * half[0] / w, 2.0 * half[1] / h]
+            };
+            let v = crate::state::View { center, scale };
             m.view = Some(v);
             m.target_view = Some(v);
             m.auto_fit = false;
@@ -194,10 +233,115 @@ fn data_rect(
         .y
     };
     let [l, r, t, b] = margins(&fig.style, frame_of(pane), bar, title);
-    Rect::from_min_max(
+    let rect = Rect::from_min_max(
         prect.min + vec2(l, t) * map.z,
         prect.max - vec2(r, b) * map.z,
-    )
+    );
+    match map_aspect(pane, panel.view) {
+        Some(a) => fit_aspect(rect, a),
+        None => rect,
+    }
+}
+
+/// Width / height of what a grid map with a locked aspect shows: its saved
+/// extent, or the whole grid. `None` for other panes.
+fn map_aspect(pane: &Pane, view: Option<PanelView>) -> Option<f32> {
+    let Pane::Map(m) = pane else { return None };
+    if m.projection.is_some() || !m.lock_aspect || !m.coords_loaded {
+        return None;
+    }
+    let ux = m.coords[m.x_dim].step().abs().max(1e-12);
+    let uy = m.coords[m.y_dim].step().abs().max(1e-12);
+    let (hx, hy) = match view {
+        Some(PanelView::Extent { half, .. }) => (half[0], half[1]),
+        _ => {
+            let (nx, ny) = m.extent();
+            (nx.max(1) as f64 / 2.0, ny.max(1) as f64 / 2.0)
+        }
+    };
+    let a = (hx * ux) / (hy * uy).max(1e-30);
+    (a.is_finite() && a > 0.0).then_some(a as f32)
+}
+
+/// Resize panel `sel` so its map fills it at the current width: an inset's
+/// height changes; for a grid cell, its (last) row does and the page grows or
+/// shrinks by the same amount, so the other rows keep their sizes.
+fn fit_panel_to_map(app: &mut FirstLookApp, ui: &Ui, sel: usize) {
+    let f = &app.figure.figure;
+    let Some(panel) = f.panels.get(sel) else {
+        return;
+    };
+    let Some(pane) = app.panes.get(&panel.pane).map(|e| &e.pane) else {
+        return;
+    };
+    let Some(a) = map_aspect(pane, panel.view) else {
+        return;
+    };
+    // The data area without the aspect fitting, in page points.
+    let bar = if has_colorbar(pane) && panel.colorbar {
+        if panel.colorbar_below {
+            BarSpace::Below
+        } else {
+            BarSpace::Right
+        }
+    } else {
+        BarSpace::None
+    };
+    let prect = f.panel_rect(panel);
+    let title = if panel.title.is_empty() {
+        0.0
+    } else {
+        super::math::measure(
+            ui.painter(),
+            &panel.title,
+            f.style.font,
+            f.style.title_pt,
+            false,
+        )
+        .y
+    };
+    let [l, r, t, b] = margins(&f.style, frame_of(pane), bar, title);
+    let (w, h) = (prect.width() - l - r, prect.height() - t - b);
+    if w <= 1.0 || h <= 1.0 {
+        return;
+    }
+    let delta = w / a - h; // points
+    let f = &mut app.figure.figure;
+    match f.panels[sel].place {
+        Place::Inset { .. } => {
+            if let Place::Inset { h, .. } = &mut f.panels[sel].place {
+                *h = (*h + delta / PT_PER_CM).max(0.5);
+            }
+        }
+        Place::Cell { row, rows, .. } => {
+            let heights: Vec<f32> = (0..f.rows.len())
+                .map(|r| f.cell_rect(r, 0, 1, 1).height())
+                .collect();
+            let last = (row + rows.max(1) - 1).min(heights.len() - 1);
+            let mut heights = heights;
+            heights[last] = (heights[last] + delta).max(10.0);
+            let grown = heights.iter().sum::<f32>()
+                - (0..f.rows.len())
+                    .map(|r| f.cell_rect(r, 0, 1, 1).height())
+                    .sum::<f32>();
+            f.height_cm = (f.height_cm + grown / PT_PER_CM).clamp(2.0, 60.0);
+            f.rows = heights;
+        }
+    }
+}
+
+/// The largest rectangle of aspect `a` (width / height) centred in `r`.
+fn fit_aspect(r: Rect, a: f32) -> Rect {
+    let (w, h) = (r.width(), r.height());
+    if w <= 0.0 || h <= 0.0 {
+        return r;
+    }
+    let size = if w / h > a {
+        vec2(h * a, h)
+    } else {
+        vec2(w, w / a)
+    };
+    Rect::from_center_size(r.center(), size)
 }
 
 /// Where things were drawn, for the editor's interaction.
@@ -768,6 +912,7 @@ fn legend(
 
 /// The central area in Figure mode.
 pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
+    super::tabs::strip(app, ui);
     toolbar(app, ui);
     let avail = ui.available_rect_before_wrap();
     let page = app.figure.figure.page();
@@ -796,6 +941,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
             let drawn = draw_page(app, ui, map, true);
             interact(app, ui, map, &drawn);
             grid_overlay(app, ui, map);
+            layout_handles(app, ui, map);
         });
 }
 
@@ -849,7 +995,15 @@ fn interact(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, drawn: &PageOut) 
     // A press selects what is on top: arrows, text, insets, cells.
     let ptr = ui.input(|i| i.pointer.interact_pos());
     let pressed = ui.input(|i| i.pointer.primary_pressed());
-    if pressed && let Some(p) = ptr {
+    let on_handle = ptr.is_some_and(|p| {
+        handle_list(&app.figure.figure)
+            .iter()
+            .any(|(_, a, b, _, v)| handle_hit(map, *a, *b, *v).contains(p))
+    });
+    if pressed
+        && !on_handle
+        && let Some(p) = ptr
+    {
         let near_arrow = drawn
             .arrows
             .iter()
@@ -958,6 +1112,29 @@ fn drag(app: &mut FirstLookApp, resp: &egui::Response, what: Drag, map: PageMap)
         let d = resp.drag_delta() / map.z / PT_PER_CM;
         let f = &mut app.figure.figure;
         match what {
+            Drag::ColEdge(k) | Drag::RowEdge(k) => {
+                let col = matches!(what, Drag::ColEdge(_));
+                let page = f.page();
+                let m = f.margin_cm * PT_PER_CM;
+                let (n, gap, length, moved) = if col {
+                    (f.cols.len(), f.hgap_cm, page.x, d.x)
+                } else {
+                    (f.rows.len(), f.vgap_cm, page.y, d.y)
+                };
+                let free = (length - 2.0 * m - gap * PT_PER_CM * (n as f32 - 1.0)).max(1.0);
+                let sizes = if col { &mut f.cols } else { &mut f.rows };
+                if k + 1 < sizes.len() {
+                    let sum: f32 = sizes.iter().map(|v| v.max(0.01)).sum();
+                    let shift = moved * PT_PER_CM / free * sum;
+                    let min = 0.05 * sum;
+                    let pair = sizes[k] + sizes[k + 1];
+                    let a = (sizes[k] + shift).clamp(min, pair - min);
+                    sizes[k] = a;
+                    sizes[k + 1] = pair - a;
+                }
+            }
+            Drag::PageRight => f.width_cm = (f.width_cm + d.x).clamp(2.0, 60.0),
+            Drag::PageBottom => f.height_cm = (f.height_cm + d.y).clamp(2.0, 60.0),
             Drag::InsetMove(i) | Drag::InsetSize(i) => {
                 if let Some(Place::Inset { x, y, w, h }) = f.panels.get_mut(i).map(|p| &mut p.place)
                 {
@@ -991,6 +1168,120 @@ fn drag(app: &mut FirstLookApp, resp: &egui::Response, what: Drag, map: PageMap)
     }
     if resp.drag_stopped() {
         app.figure.drag = None;
+    }
+}
+
+/// Draggable lines between grid columns and rows, and the page's right and
+/// bottom edges: highlighted with arrows on hover, together with the panels
+/// they resize.
+/// The layout handles: (handle, line from, line to (page points), cells it
+/// resizes, vertical line?).
+type Handle = (Drag, Pos2, Pos2, Vec<Rect>, bool);
+
+fn handle_list(f: &Figure) -> Vec<Handle> {
+    let page = f.page();
+    let m = f.margin_cm * PT_PER_CM;
+    let (nc, nr) = (f.cols.len(), f.rows.len());
+    let mut handles: Vec<Handle> = Vec::new();
+    for k in 0..nc.saturating_sub(1) {
+        let a = f.cell_rect(0, k, nr.max(1), 1);
+        let b = f.cell_rect(0, k + 1, nr.max(1), 1);
+        let x = (a.right() + b.left()) / 2.0;
+        handles.push((
+            Drag::ColEdge(k),
+            pos2(x, m),
+            pos2(x, page.y - m),
+            vec![a, b],
+            true,
+        ));
+    }
+    for k in 0..nr.saturating_sub(1) {
+        let a = f.cell_rect(k, 0, 1, nc.max(1));
+        let b = f.cell_rect(k + 1, 0, 1, nc.max(1));
+        let y = (a.bottom() + b.top()) / 2.0;
+        handles.push((
+            Drag::RowEdge(k),
+            pos2(m, y),
+            pos2(page.x - m, y),
+            vec![a, b],
+            false,
+        ));
+    }
+    let whole = Rect::from_min_size(Pos2::ZERO, page);
+    handles.push((
+        Drag::PageRight,
+        pos2(page.x, 0.0),
+        pos2(page.x, page.y),
+        vec![whole],
+        true,
+    ));
+    handles.push((
+        Drag::PageBottom,
+        pos2(0.0, page.y),
+        pos2(page.x, page.y),
+        vec![whole],
+        false,
+    ));
+    handles
+}
+
+/// A handle's hit area on screen.
+fn handle_hit(map: PageMap, a: Pos2, b: Pos2, vertical: bool) -> Rect {
+    Rect::from_two_pos(map.pos(a), map.pos(b)).expand2(if vertical {
+        vec2(5.0, 0.0)
+    } else {
+        vec2(0.0, 5.0)
+    })
+}
+
+fn layout_handles(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap) {
+    let accent = crate::theme::ACCENT;
+    let handles = handle_list(&app.figure.figure);
+    for (what, a, b, cells, vertical) in handles {
+        let (sa, sb) = (map.pos(a), map.pos(b));
+        let hit = handle_hit(map, a, b, vertical);
+        let id = ui
+            .scope_id()
+            .with(("fig_layout_handle", format!("{what:?}")));
+        let resp = ui.interact(hit, id, Sense::drag());
+        let active = resp.hovered() || resp.dragged();
+        if active {
+            ui.ctx().set_cursor_icon(if vertical {
+                egui::CursorIcon::ResizeHorizontal
+            } else {
+                egui::CursorIcon::ResizeVertical
+            });
+            for c in &cells {
+                let r = map.rect(*c);
+                ui.painter()
+                    .rect_filled(r, 0.0, accent.gamma_multiply(0.08));
+                ui.painter().rect_stroke(
+                    r,
+                    0.0,
+                    Stroke::new(1.0, accent.gamma_multiply(0.6)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            ui.painter()
+                .line_segment([sa, sb], Stroke::new(2.0, accent));
+            let mid = sa + (sb - sa) / 2.0;
+            ui.painter().circle_filled(mid, 9.0, accent);
+            ui.painter().text(
+                mid,
+                Align2::CENTER_CENTER,
+                if vertical { "↔" } else { "↕" },
+                FontId::proportional(12.0),
+                Color32::WHITE,
+            );
+            let tip = match what {
+                Drag::PageRight => "Drag to change the page width",
+                Drag::PageBottom => "Drag to change the page height",
+                Drag::ColEdge(_) => "Drag to resize these columns",
+                _ => "Drag to resize these rows",
+            };
+            resp.clone().on_hover_text(tip);
+        }
+        drag(app, &resp, what, map);
     }
 }
 
@@ -1141,46 +1432,6 @@ fn toolbar(app: &mut FirstLookApp, ui: &mut Ui) {
             .clicked()
         {
             app.figure.zoom = Some(1.0);
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            ui.separator();
-            if ui
-                .button("Save…")
-                .on_hover_text("Save the figure (layout, styles, and the data it shows by file location) to open it again later")
-                .clicked()
-            {
-                app.save_dialog(
-                    crate::SaveKind::FigureFile,
-                    "Save figure",
-                    &format!("figure.{}", super::file::FIGURE_EXTENSION),
-                    &[("FirstLook figure", &[super::file::FIGURE_EXTENSION])],
-                );
-            }
-            if ui
-                .button("Open…")
-                .on_hover_text("Open a saved figure (.firstlook-figure)")
-                .clicked()
-            {
-                app.open_dialog(ui.ctx());
-            }
-        }
-        if ui
-            .button("New")
-            .on_hover_text("Start an empty figure (keeps the style)")
-            .clicked()
-        {
-            for p in std::mem::take(&mut app.figure.figure.panels) {
-                if let Some(e) = app.panes.remove(&p.pane) {
-                    crate::cancel_pane(&e.pane);
-                }
-            }
-            let f = &mut app.figure.figure;
-            f.bars.clear();
-            f.texts.clear();
-            f.arrows.clear();
-            app.figure.selected = None;
-            app.figure.item = None;
         }
     });
     ui.add_space(2.0);
@@ -1734,6 +1985,19 @@ fn panel_section(app: &mut FirstLookApp, ui: &mut Ui, sel: usize) {
     if f.panels[sel].view.is_some() && ui.small_button("Reset zoom").clicked() {
         reset = true;
     }
+    let mut fit = false;
+    if map_aspect(
+        app.panes.get(&pane_id).map(|e| &e.pane).unwrap_or(&Pane::Empty),
+        f.panels[sel].view,
+    )
+    .is_some()
+        && ui
+            .small_button("Fit panel to map")
+            .on_hover_text("Make the panel just tall enough for the map at its width, so no space is left around it (the page grows or shrinks to match)")
+            .clicked()
+    {
+        fit = true;
+    }
     if ui.button("Remove panel").clicked() {
         remove = true;
     }
@@ -1770,6 +2034,9 @@ fn panel_section(app: &mut FirstLookApp, ui: &mut Ui, sel: usize) {
             m.needs_fit = true;
             m.auto_fit = true;
         }
+    }
+    if fit {
+        fit_panel_to_map(app, ui, sel);
     }
     if remove {
         let p = app.figure.figure.remove_panel(sel);
@@ -1900,10 +2167,15 @@ impl FirstLookApp {
             },
         ));
         self.figure.selected = Some(self.figure.figure.panels.len() - 1);
+        let name = self
+            .figure_tabs
+            .get(self.figure_tab)
+            .map(|t| t.name.clone())
+            .unwrap_or_default();
         self.notify(
             crate::NoticeKind::Info,
             format!(
-                "Added to the figure as panel {} (Figure mode, top bar).",
+                "Added to {name} as panel {} (Figure mode, top bar).",
                 self.figure.figure.panels.len()
             ),
         );

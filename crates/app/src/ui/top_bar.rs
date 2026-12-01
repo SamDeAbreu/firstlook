@@ -1,4 +1,5 @@
-//! Top bar: brand, the File menu and the View / Figure switch on the left;
+//! Top bar: brand, the File menu (View ▸ and Figure ▸) and the View /
+//! Figure switch on the left;
 //! the path field, theme, cache and About on the right.
 
 use crate::FirstLookApp;
@@ -99,61 +100,105 @@ pub fn show(app: &mut FirstLookApp, root: &mut Ui) {
         });
 }
 
-/// File: open local or remote data, recent files, share the session, export.
+/// File: View ▸ (open data, recent files, share the session, export the
+/// view) and Figure ▸ (new, open, save, export the figure).
 fn file_menu(app: &mut FirstLookApp, ui: &mut Ui) {
     let resp = icons::button(
         ui,
         Icon::Open,
         Some("File"),
         false,
-        "Open data, share this session, export",
+        "Open data, share this session, export; new, open and save figures",
     );
     egui::Popup::menu(&resp).show(|ui| {
-        ui.set_min_width(240.0);
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if ui
-                .add(egui::Button::new("Open local…").shortcut_text("Ctrl+O"))
-                .on_hover_text("Open NetCDF/HDF5 files, saved sessions or figures. You can also drop files on the window.")
-                .clicked()
-            {
-                app.open_dialog(ui.ctx());
-                ui.close();
-            }
-            if ui
-                .button("Open remote…")
-                .on_hover_text("Browse and open files on a remote machine (e.g. Bouchet)")
-                .clicked()
-            {
-                super::remote_ui::open_remote(app);
-                ui.close();
-            }
-        }
-        ui.menu_button("Recent", |ui| recent_items(app, ui));
-        ui.separator();
-        ui.menu_button("Share session", |ui| share_items(app, ui));
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            ui.separator();
-            if ui
-                .add(egui::Button::new("Export view…").shortcut_text("Ctrl+E"))
-                .on_hover_text("An image (PNG, JPEG, WebP, SVG, PDF) or animation of a pane or the whole view, or its data")
-                .clicked()
-            {
-                super::export_ui::open(app);
-                ui.close();
-            }
-            if ui
-                .button("Export figure…")
-                .on_hover_text("The figure as PDF, SVG, PNG or TIFF at print size, or as a Python (matplotlib) script")
-                .clicked()
-            {
-                app.mode = crate::Mode::Figure;
-                crate::figure::render::open_dialog(app);
-                ui.close();
-            }
-        }
+        ui.set_min_width(200.0);
+        ui.menu_button("View", |ui| view_items(app, ui));
+        ui.menu_button("Figure", |ui| figure_items(app, ui));
     });
+}
+
+fn view_items(app: &mut FirstLookApp, ui: &mut Ui) {
+    ui.set_min_width(240.0);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if ui
+            .add(egui::Button::new("Open local…").shortcut_text("Ctrl+O"))
+            .on_hover_text("Open NetCDF/HDF5 files, saved sessions or figures. You can also drop files on the window.")
+            .clicked()
+        {
+            app.open_dialog(ui.ctx());
+            ui.close();
+        }
+        if ui
+            .button("Open remote…")
+            .on_hover_text("Browse and open files on a remote machine (e.g. Bouchet)")
+            .clicked()
+        {
+            super::remote_ui::open_remote(app);
+            ui.close();
+        }
+    }
+    ui.menu_button("Recent", |ui| recent_items(app, ui));
+    ui.separator();
+    ui.menu_button("Share session", |ui| share_items(app, ui));
+    #[cfg(not(target_arch = "wasm32"))]
+    if ui
+        .add(egui::Button::new("Export view…").shortcut_text("Ctrl+E"))
+        .on_hover_text("An image (PNG, JPEG, WebP, SVG, PDF) or animation of a pane or the whole view, or its data")
+        .clicked()
+    {
+        app.mode = crate::Mode::View;
+        super::export_ui::open(app);
+        ui.close();
+    }
+}
+
+fn figure_items(app: &mut FirstLookApp, ui: &mut Ui) {
+    ui.set_min_width(240.0);
+    if ui
+        .button("New figure")
+        .on_hover_text("An empty figure in a new tab, with the current style")
+        .clicked()
+    {
+        app.figure_tab_new();
+        app.mode = crate::Mode::Figure;
+        ui.close();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if ui
+            .button("Open figure…")
+            .on_hover_text("Open a saved figure (.firstlook-figure); it opens in a new tab unless this one is empty")
+            .clicked()
+        {
+            app.open_dialog(ui.ctx());
+            ui.close();
+        }
+        if ui
+            .button("Save figure…")
+            .on_hover_text("Save the current figure (layout, styles, and the data it shows by file location) to open it again later")
+            .clicked()
+        {
+            app.mode = crate::Mode::Figure;
+            app.save_dialog(
+                crate::SaveKind::FigureFile,
+                "Save figure",
+                &format!("figure.{}", crate::figure::file::FIGURE_EXTENSION),
+                &[("FirstLook figure", &[crate::figure::file::FIGURE_EXTENSION])],
+            );
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .button("Export figure…")
+            .on_hover_text("The current figure as PDF, SVG, PNG or TIFF at print size, or as a Python (matplotlib) script")
+            .clicked()
+        {
+            app.mode = crate::Mode::Figure;
+            crate::figure::render::open_dialog(app);
+            ui.close();
+        }
+    }
 }
 
 fn recent_items(app: &mut FirstLookApp, ui: &mut Ui) {

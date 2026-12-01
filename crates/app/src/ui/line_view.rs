@@ -11,6 +11,14 @@ use firstlook_core::cf::CfTime;
 use firstlook_core::coords::{format_data_value, format_number};
 
 /// The time units labels are decoded with, if the first series is in time.
+/// The dimension name along the x axis (of the first visible series).
+pub fn axis_dim(p: &LinePane) -> Option<String> {
+    p.series
+        .iter()
+        .find(|s| s.visible)
+        .map(|s| s.x_coord().dim.dim.clone())
+}
+
 pub fn axis_time(p: &LinePane) -> Option<CfTime> {
     p.series
         .iter()
@@ -425,6 +433,7 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
             pane: ctx.id,
             x: c,
             time: tx,
+            along: axis_dim(p),
         });
     }
 
@@ -489,6 +498,7 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
                 pane: ctx.id,
                 x: xv,
                 time: tx,
+                along: axis_dim(p),
             });
         }
     }

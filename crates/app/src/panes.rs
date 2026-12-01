@@ -17,6 +17,9 @@ pub struct PaneEntry {
     pub pane: Pane,
     /// Steps (time, level) follow other linked panes.
     pub linked: bool,
+    /// The date shown when this pane's variable was opened: it moves there
+    /// once its coordinates have loaded.
+    pub adopt_time: Option<firstlook_core::cf::CalDateTime>,
 }
 
 pub enum Pane {
@@ -87,6 +90,9 @@ pub struct MapPane {
     pub auto_fit: bool,
     /// Keep the view when the coordinates arrive (a pane rebuilt by undo).
     pub keep_view: bool,
+    /// The view was just set by typed limits (a figure keeps it instead of
+    /// restoring the panel's saved view).
+    pub view_typed: bool,
     /// The grid is rotated-pole: its "longitude/latitude" are not true ones.
     pub rotated_grid: bool,
     pub last_rect: Option<egui::Rect>,
@@ -236,6 +242,7 @@ impl MapPane {
             needs_fit: true,
             auto_fit: true,
             keep_view: false,
+            view_typed: false,
             rotated_grid,
             last_rect: None,
             range: (0.0, 1.0),

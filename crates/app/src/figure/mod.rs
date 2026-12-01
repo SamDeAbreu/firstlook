@@ -18,6 +18,7 @@ pub mod math;
 pub mod python;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod render;
+pub mod tabs;
 pub mod ui;
 
 use crate::panes::{Pane, PaneId};
@@ -140,8 +141,16 @@ impl Panel {
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum PanelView {
+    /// A zoom per page point (older figures): the extent grows with the
+    /// panel. Turned into `Extent` once shown.
     Grid(crate::state::View),
     Geo(crate::panes::GeoView),
+    /// The part of the grid shown, in index units (center and half sizes):
+    /// the panel's size does not change it.
+    Extent {
+        center: [f64; 2],
+        half: [f64; 2],
+    },
 }
 
 /// One colorbar for several panels: their colors follow the first one.

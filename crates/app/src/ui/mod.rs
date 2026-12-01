@@ -86,6 +86,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
                     empty::show(app, ui);
                 } else {
                     let time_cursor = app.time_cursor();
+                    let figure_tabs = app.figure_tab_names();
                     let mut shell = layout::Shell {
                         panes: &mut app.panes,
                         store: &mut app.store,
@@ -110,6 +111,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
                             .map(|d| d.id)
                             .collect(),
                         time_cursor,
+                        figure_tabs,
                     };
                     app.tree.ui(&mut shell, ui);
                 }

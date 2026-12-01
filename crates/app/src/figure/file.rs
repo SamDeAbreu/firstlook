@@ -113,7 +113,11 @@ impl FirstLookApp {
         panes: Vec<PaneState>,
         ids: &[crate::state::DatasetId],
     ) {
-        // The figure replaces the one being edited.
+        // The figure opens in the current tab if it is empty, else in a new
+        // one.
+        if !self.figure_is_empty() {
+            self.figure_tab_new();
+        }
         for p in std::mem::take(&mut self.figure.figure.panels) {
             if let Some(e) = self.panes.remove(&p.pane) {
                 crate::cancel_pane(&e.pane);

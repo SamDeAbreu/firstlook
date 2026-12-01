@@ -69,6 +69,8 @@ pub struct Shell<'a> {
     pub remote: std::collections::HashSet<crate::state::DatasetId>,
     /// The time the linked panes show.
     pub time_cursor: Option<firstlook_core::cf::CalDateTime>,
+    /// Figure tab names and the active one (for "Send to figure").
+    pub figure_tabs: (Vec<String>, usize),
 }
 
 impl Shell<'_> {
@@ -222,15 +224,32 @@ impl Behavior<PaneId> for Shell<'_> {
         if icons::small(ui, icon, tip).clicked() {
             self.actions.push(Action::Maximize(active));
         }
-        if icons::small(
+        let send = icons::small(
             ui,
             icons::Icon::Figure,
-            "Send to figure: add a copy of this pane to the figure (Figure mode, in the top bar)",
-        )
-        .clicked()
-        {
-            self.actions.push(Action::SendToFigure(active));
-        }
+            "Send to figure: add a copy of this pane to a figure (Figure mode, in the top bar)",
+        );
+        egui::Popup::menu(&send).show(|ui| {
+            ui.set_min_width(180.0);
+            ui.label(egui::RichText::new("Add a copy to").weak().small());
+            let (names, current) = &self.figure_tabs;
+            for (i, name) in names.iter().enumerate() {
+                let label = if i == *current {
+                    format!("{name} (current)")
+                } else {
+                    name.clone()
+                };
+                if ui.button(label).clicked() {
+                    self.actions.push(Action::SendToFigure(active, Some(i)));
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.button("New figure").clicked() {
+                self.actions.push(Action::SendToFigure(active, None));
+                ui.close();
+            }
+        });
         if icons::small(ui, icons::Icon::SplitDown, "Split: new pane below").clicked() {
             self.actions.push(Action::Split {
                 pane: active,

@@ -1651,6 +1651,7 @@ fn map_limits(m: &mut MapPane, ui: &mut Ui) {
             }
         });
     let Some((k, v)) = new else { return };
+    m.view_typed = true;
     let Some((a, b)) = v else {
         m.needs_fit = true;
         return;

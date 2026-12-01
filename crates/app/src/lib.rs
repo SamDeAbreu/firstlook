@@ -283,6 +283,9 @@ pub enum Action {
         pane: PaneId,
         x: f64,
         time: Option<CfTime>,
+        /// The dimension along the line plot's x axis (e.g. a level), which
+        /// a non-time jump moves in the linked panes that have it.
+        along: Option<String>,
     },
     SetIndex {
         pane: PaneId,
@@ -310,7 +313,8 @@ pub enum Action {
     /// Show only this pane (or restore the layout if it already is).
     Maximize(PaneId),
     /// Copy a pane into the figure.
-    SendToFigure(PaneId),
+    /// Copy a pane into a figure tab (`None`: a new tab).
+    SendToFigure(PaneId, Option<usize>),
     /// Add an annotation (drawn with the pen tool).
     AddAnnotation(annotations::Shape),
     RemoveSeries {
@@ -360,6 +364,9 @@ pub struct FirstLookApp {
     /// Undo histories of View and Figure mode, and when they were checked.
     pub(crate) view_history: undo::History<view::ViewState>,
     pub(crate) figure_history: undo::History<figure::file::FigureFile>,
+    /// Figure tabs; the active one is `figure` (index `figure_tab`).
+    pub(crate) figure_tabs: Vec<figure::tabs::FigureTab>,
+    pub(crate) figure_tab: usize,
     pub(crate) history_checked: f64,
     /// Where panes and the canvas were drawn last frame (for export).
     pub(crate) pane_rects: ui::layout::PaneRects,
@@ -374,6 +381,8 @@ pub struct FirstLookApp {
     pub(crate) last_export: export::ExportDialog,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) anim_capture: Option<export::AnimCapture>,
+    /// The mode of the last frame (to notice switches).
+    last_mode: Mode,
     /// Recently read 3-D steps (and steps read ahead), for every 3-D pane.
     pub(crate) scene_cache: scene::SceneCache,
     /// 3-D reads in flight.
@@ -517,6 +526,8 @@ impl FirstLookApp {
             pending_view: None,
             view_history: Default::default(),
             figure_history: Default::default(),
+            figure_tabs: vec![figure::tabs::FigureTab::new("Figure 1".into())],
+            figure_tab: 0,
             history_checked: f64::NEG_INFINITY,
             pane_rects: Default::default(),
             canvas_rect: None,
@@ -529,6 +540,7 @@ impl FirstLookApp {
             last_export: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             anim_capture: None,
+            last_mode: Mode::View,
             scene_cache: scene::SceneCache::new(scene_cache_bytes(settings.cache_mb)),
             scene_jobs: Vec::new(),
             mesh_steps: scene::StepCache::new(scene_cache_bytes(settings.cache_mb) / 4),
@@ -625,7 +637,14 @@ impl FirstLookApp {
         self.unmaximize();
         let id = self.next_pane;
         self.next_pane += 1;
-        self.panes.insert(id, PaneEntry { pane, linked: true });
+        self.panes.insert(
+            id,
+            PaneEntry {
+                pane,
+                linked: true,
+                adopt_time: None,
+            },
+        );
         id
     }
 
@@ -850,15 +869,23 @@ impl FirstLookApp {
             }
             Some(Pane::Map(Box::new(m)))
         };
+        // The date on screen now: the new pane opens there.
+        let now = self.time_cursor();
         match (pane, target) {
             (Some(p), Target::Focused) => {
                 let id = self.replace_focused(p);
+                if let Some(e) = self.panes.get_mut(&id) {
+                    e.adopt_time = now;
+                }
                 self.load_map_coords(id);
             }
             (Some(p), Target::NewPane(dir)) => {
                 let id = self.add_pane(p);
                 self.split_beside_focused(id, dir);
                 self.focused = Some(id);
+                if let Some(e) = self.panes.get_mut(&id) {
+                    e.adopt_time = now;
+                }
                 self.load_map_coords(id);
             }
             (_, t) => {
@@ -1903,6 +1930,7 @@ impl FirstLookApp {
                         Some(Pane::Scene(s)) if s.var.path == var => s.coords = coords,
                         _ => {}
                     }
+                    self.adopt_time(pane);
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 Msg::Dir { conn, result } => self.on_dir(conn, result),
@@ -1986,7 +2014,12 @@ impl FirstLookApp {
                 Action::Area { pane, x, y } => self.area(pane, x, y, None),
                 Action::AreaPolygon { pane, poly } => self.area_polygon(pane, poly),
                 Action::Transect { pane, a, b } => self.transect(pane, a, b),
-                Action::JumpTo { pane, x, time } => self.jump_to(pane, x, time),
+                Action::JumpTo {
+                    pane,
+                    x,
+                    time,
+                    along,
+                } => self.jump_to(pane, x, time, along),
                 Action::SetIndex { pane, dim, index } => self.set_index(pane, dim, index),
                 Action::Split { pane, dir } => {
                     let id = self.add_pane(Pane::Empty);
@@ -2007,7 +2040,15 @@ impl FirstLookApp {
                     }
                 }
                 Action::Maximize(p) => self.toggle_maximize(p),
-                Action::SendToFigure(p) => self.send_to_figure(p),
+                Action::SendToFigure(p, tab) => {
+                    match tab {
+                        Some(t) => self.figure_tab_switch(t),
+                        None => {
+                            self.figure_tab_new();
+                        }
+                    }
+                    self.send_to_figure(p)
+                }
                 Action::AddAnnotation(shape) => {
                     let n = self.annotations.len();
                     self.annotations
@@ -2580,9 +2621,31 @@ impl FirstLookApp {
         })
     }
 
+    /// Move a newly opened pane to the date that was on screen when it was
+    /// opened (the nearest step of its own time axis).
+    fn adopt_time(&mut self, pane: PaneId) {
+        let Some(date) = self.panes.get_mut(&pane).and_then(|e| e.adopt_time.take()) else {
+            return;
+        };
+        let Some((coords, free)) = self.pane_dims(pane) else {
+            return;
+        };
+        let Some(d) = free.into_iter().find(|&d| coords[d].dim.time.is_some()) else {
+            return;
+        };
+        let c = &coords[d];
+        let Some(v) = c.dim.time.as_ref().map(|t| t.encode(&date)) else {
+            return;
+        };
+        if let Some(i) = c.index_of(v) {
+            let i = (i.round().max(0.0) as usize).min(c.len().saturating_sub(1));
+            self.set_pane_index(pane, d, i);
+        }
+    }
+
     /// A click or drag on a line pane at `x`: move linked panes to that
     /// time (or coordinate value).
-    fn jump_to(&mut self, pane: PaneId, x: f64, time: Option<CfTime>) {
+    fn jump_to(&mut self, pane: PaneId, x: f64, time: Option<CfTime>, along: Option<String>) {
         if !self.panes.get(&pane).is_some_and(|e| e.linked) {
             return;
         }
@@ -2606,9 +2669,12 @@ impl FirstLookApp {
                 Some(Pane::Mesh(m)) => m.cf.dims.get(d).map(|c| c.kind),
                 _ => None,
             };
+            // A time axis moves time; any other axis only the dimension of
+            // the same name (a profile's level), never an unrelated one
+            // (a section's distance is in no other pane).
             let dim = free.into_iter().find(|&d| match &time {
                 Some(_) => cf_kind(d) == Some(AxisKind::Time),
-                None => coords[d].len() > 1,
+                None => coords[d].len() > 1 && along.as_deref() == Some(coords[d].dim.dim.as_str()),
             });
             let Some(d) = dim else { continue };
             let c = &coords[d];
@@ -3351,6 +3417,17 @@ impl FirstLookApp {
                 &[("FirstLook session", &["firstlook"])],
             );
         }
+        // Delete (or Backspace) removes the selected figure panel, text or
+        // arrow, unless a text field is being edited.
+        if self.mode == Mode::Figure
+            && !ctx.text_edit_focused()
+            && ctx.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, Key::Delete)
+                    || i.consume_key(Modifiers::NONE, Key::Backspace)
+            })
+        {
+            self.figure_delete_selected();
+        }
         // Undo / redo (text fields keep their own while editing).
         if !ctx.text_edit_focused() {
             let redo = ctx.input_mut(|i| {
@@ -3552,6 +3629,7 @@ impl eframe::App for FirstLookApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let started = Instant::now();
+        self.check_mode_focus();
         self.handle_messages();
         self.poll_view();
         self.handle_dropped_files(&ctx);
@@ -3597,6 +3675,60 @@ impl eframe::App for FirstLookApp {
 }
 
 impl FirstLookApp {
+    /// Selection belongs to a mode. Switching mode (by any route) clears the
+    /// figure selection; in View, focus is always a pane of the View layout,
+    /// so the Data panel never replaces a figure panel's pane.
+    fn check_mode_focus(&mut self) {
+        if self.mode != self.last_mode {
+            self.last_mode = self.mode;
+            self.figure.selected = None;
+            self.figure.item = None;
+            if self.mode == Mode::Figure {
+                self.focused = None;
+            }
+        }
+        if self.mode == Mode::View && self.focused.is_some_and(|f| !self.in_view_layout(f)) {
+            self.focused = self.tree.tiles.iter().find_map(|(_, t)| match t {
+                egui_tiles::Tile::Pane(p) => Some(*p),
+                _ => None,
+            });
+        }
+    }
+
+    fn in_view_layout(&self, pane: PaneId) -> bool {
+        self.tree
+            .tiles
+            .iter()
+            .any(|(_, t)| matches!(t, egui_tiles::Tile::Pane(p) if *p == pane))
+    }
+
+    /// Remove what is selected in the figure (a panel and its pane, a text
+    /// or an arrow).
+    fn figure_delete_selected(&mut self) {
+        if let Some(i) = self
+            .figure
+            .selected
+            .filter(|&i| i < self.figure.figure.panels.len())
+        {
+            let p = self.figure.figure.remove_panel(i);
+            self.figure.selected = None;
+            self.focused = None;
+            if let Some(e) = self.panes.remove(&p.pane) {
+                cancel_pane(&e.pane);
+            }
+            return;
+        }
+        match self.figure.item.take() {
+            Some(figure::ui::Item::Text(t)) if t < self.figure.figure.texts.len() => {
+                self.figure.figure.texts.remove(t);
+            }
+            Some(figure::ui::Item::Arrow(a)) if a < self.figure.figure.arrows.len() => {
+                self.figure.figure.arrows.remove(a);
+            }
+            _ => {}
+        }
+    }
+
     fn sync_title(&mut self, ctx: &egui::Context) {
         let title = match self.focused_pane().map(|e| &e.pane) {
             Some(Pane::Map(m)) => {
