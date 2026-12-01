@@ -266,16 +266,19 @@ fn cache_menu(app: &mut FirstLookApp, ui: &mut Ui) {
         ui.label(RichText::new("Tile cache").strong());
         ui.label(format!("{:.0} MB in {tn} tiles · {:.0} ms per tile on average", tb as f64 / 1048576.0, app.store.mean_tile_ms()));
         ui.add_space(4.0);
-        ui.label(RichText::new("3-D steps").strong());
+        ui.label(RichText::new("Time steps of 3-D and mesh views").strong());
         ui.label(format!(
-            "{:.0} MB of {:.0} MB, including steps read ahead",
+            "{:.0} MB of {:.0} MB (3-D), {:.0} MB of {:.0} MB (meshes), including steps read ahead",
             app.scene_cache.bytes() as f64 / 1048576.0,
-            app.scene_cache.cap() as f64 / 1048576.0
+            app.scene_cache.cap() as f64 / 1048576.0,
+            app.mesh_steps.bytes() as f64 / 1048576.0,
+            app.mesh_steps.cap() as f64 / 1048576.0
         ));
         ui.add_space(6.0);
         if ui.button("Clear caches").on_hover_text("Free all cached data; visible tiles are read again").clicked() {
             app.store.clear();
             app.scene_cache.clear();
+            app.mesh_steps.clear();
         }
     });
 }

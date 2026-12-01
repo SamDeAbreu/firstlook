@@ -192,7 +192,7 @@ pub enum Msg {
     MeshValues {
         pane: PaneId,
         key: String,
-        result: Result<Vec<f32>, String>,
+        result: Result<mesh_pane::MeshStep, String>,
     },
     /// Data for a 3-D pane.
     Scene {
@@ -378,6 +378,10 @@ pub struct FirstLookApp {
     pub(crate) scene_cache: scene::SceneCache,
     /// 3-D reads in flight.
     scene_jobs: Vec<scene::SceneJob>,
+    /// Recently read mesh planes (and planes read ahead).
+    pub(crate) mesh_steps: scene::StepCache<mesh_pane::MeshStep>,
+    /// Mesh value reads in flight.
+    mesh_jobs: Vec<scene::SceneJob>,
     /// In the browser: the server the page came from.
     #[cfg(target_arch = "wasm32")]
     pub(crate) web: Option<web_server::WebServer>,
@@ -527,6 +531,8 @@ impl FirstLookApp {
             anim_capture: None,
             scene_cache: scene::SceneCache::new(scene_cache_bytes(settings.cache_mb)),
             scene_jobs: Vec::new(),
+            mesh_steps: scene::StepCache::new(scene_cache_bytes(settings.cache_mb) / 4),
+            mesh_jobs: Vec::new(),
             #[cfg(target_arch = "wasm32")]
             web: None,
             mode: Mode::View,
@@ -1035,9 +1041,30 @@ impl FirstLookApp {
                 continue;
             }
             let key = m.values_key();
-            if m.values_key.as_ref() != Some(&key) && m.loading.as_ref() != Some(&key) {
-                m.loading = Some(key.clone());
-                values.push((*id, m.dataset, key));
+            if m.values_key.as_ref() == Some(&key) {
+                continue;
+            }
+            if let Some(step) = self.mesh_steps.get(&key) {
+                m.values = Some(step.values);
+                m.stats = step.stats;
+                m.robust = step.robust;
+                m.values_key = Some(key);
+                m.loading = None;
+                m.error = None;
+            } else if self
+                .mesh_jobs
+                .iter()
+                .any(|j| j.pane == *id && j.keys.contains(&key))
+            {
+                m.loading = Some(key);
+            } else {
+                // Nothing in flight helps: stop this pane's reads.
+                for j in self.mesh_jobs.iter().filter(|j| j.pane == *id) {
+                    j.cancel.cancel();
+                }
+                self.mesh_jobs.retain(|j| j.pane != *id);
+                m.loading = Some(key);
+                values.push((*id, m.indices.clone()));
             }
         }
         for (dataset, spec, key) in geoms {
@@ -1054,25 +1081,123 @@ impl FirstLookApp {
                 })
             });
         }
-        for (id, dataset, key) in values {
-            let Some(ds) = self.dataset(dataset) else {
+        for (id, indices) in values {
+            self.start_mesh_read(id, indices);
+        }
+        self.mesh_read_ahead();
+    }
+
+    /// Read the plane of mesh pane `id` at `indices`.
+    fn start_mesh_read(&mut self, id: PaneId, indices: Vec<usize>) {
+        let Some(Pane::Mesh(m)) = self.panes.get(&id).map(|e| &e.pane) else {
+            return;
+        };
+        let Some(ds) = self.dataset(m.dataset) else {
+            return;
+        };
+        let src = ds.source.clone();
+        let (var, spec) = (m.var.clone(), m.spec.clone());
+        let Some(g) = m.geom.clone() else { return };
+        let key = m.key_at(&indices);
+        let cancel = CancelToken::new();
+        self.mesh_jobs.push(scene::SceneJob {
+            pane: id,
+            keys: vec![key.clone()],
+            cancel: cancel.clone(),
+        });
+        self.jobs.spawn(move || {
+            let t0 = Instant::now();
+            let result =
+                mesh_pane::load_values(src.as_ref(), &var, &spec, &g.geometry, &indices, &cancel);
+            if result.is_ok() {
+                log::info!(
+                    "mesh read of {} at {:?} in {:.2} s",
+                    var.path,
+                    indices,
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+            Some(Msg::MeshValues {
+                pane: id,
+                key: key.clone(),
+                result,
+            })
+        });
+    }
+
+    /// Once a mesh pane shows its plane, read the next ones along time, one
+    /// read at a time per pane (as for 3-D panes).
+    fn mesh_read_ahead(&mut self) {
+        let playing = self.playback.as_ref().map(|p| (p.pane, p.dim));
+        let mut reads = Vec::new();
+        for (id, e) in &self.panes {
+            let Pane::Mesh(m) = &e.pane else { continue };
+            if m.geom.is_none()
+                || m.loading.is_some()
+                || m.error.is_some()
+                || m.values_key.as_deref() != Some(m.values_key().as_str())
+                || self.mesh_jobs.iter().any(|j| j.pane == *id)
+            {
                 continue;
-            };
-            let src = ds.source.clone();
-            let Some(Pane::Mesh(m)) = self.panes.get(&id).map(|e| &e.pane) else {
-                continue;
-            };
-            let (var, spec, indices) = (m.var.clone(), m.spec.clone(), m.indices.clone());
-            let Some(g) = m.geom.clone() else { continue };
-            self.jobs.spawn(move || {
-                let result =
-                    mesh_pane::load_values(src.as_ref(), &var, &spec, &g.geometry, &indices);
-                Some(Msg::MeshValues {
-                    pane: id,
-                    key: key.clone(),
-                    result,
+            }
+            let dim = match playing {
+                Some((p, d)) if p == *id || e.linked => {
+                    Some(d).filter(|&d| m.free_dims().contains(&d))
+                }
+                _ => None,
+            }
+            .or_else(|| m.animation_dim());
+            let Some(dim) = dim else { continue };
+            let n = m.var.dims[dim].len;
+            let step_bytes = m
+                .values
+                .as_ref()
+                .map(|v| v.data.len() * 4)
+                .unwrap_or(1)
+                .max(1);
+            let ahead = if playing.is_some() {
+                if self
+                    .dataset(m.dataset)
+                    .is_some_and(|d| d.source.is_remote())
+                {
+                    PREFETCH_REMOTE
+                } else {
+                    PREFETCH_LOCAL
+                }
+            } else {
+                SCENE_AHEAD
+            }
+            .min(self.mesh_steps.cap() / 2 / step_bytes)
+            .max(1);
+            let here = m.indices[dim];
+            let wrap = playing.is_some() && self.settings.play_loop;
+            let mut candidates: Vec<usize> = (1..=ahead)
+                .filter_map(|k| {
+                    let i = here + k;
+                    if i < n {
+                        Some(i)
+                    } else if wrap {
+                        Some(i % n)
+                    } else {
+                        None
+                    }
                 })
-            });
+                .collect();
+            if here > 0 && playing.is_none() {
+                candidates.push(here - 1);
+            }
+            if let Some(i) = candidates.into_iter().find(|&i| {
+                let mut idx = m.indices.clone();
+                idx[dim] = i;
+                !self.mesh_steps.contains(&m.key_at(&idx))
+            }) {
+                let mut idx = m.indices.clone();
+                idx[dim] = i;
+                reads.push((*id, idx));
+            }
+        }
+        for (id, idx) in reads {
+            self.start_mesh_read(id, idx);
         }
     }
 
@@ -1098,31 +1223,40 @@ impl FirstLookApp {
         }
     }
 
-    fn on_mesh_values(&mut self, pane: PaneId, key: String, result: Result<Vec<f32>, String>) {
-        let Some(Pane::Mesh(m)) = self.panes.get_mut(&pane).map(|e| &mut e.pane) else {
-            return;
+    fn on_mesh_values(
+        &mut self,
+        pane: PaneId,
+        key: String,
+        result: Result<mesh_pane::MeshStep, String>,
+    ) {
+        let Some(pos) = self
+            .mesh_jobs
+            .iter()
+            .position(|j| j.pane == pane && j.keys.first() == Some(&key))
+        else {
+            return; // cancelled and forgotten
         };
-        if m.loading.as_ref() != Some(&key) {
+        let job = self.mesh_jobs.remove(pos);
+        if job.cancel.is_cancelled() {
             return;
         }
-        m.loading = None;
         match result {
-            Ok(v) => {
-                let (mut lo, mut hi) = (f32::MAX, f32::MIN);
-                for x in v.iter().filter(|x| x.is_finite()) {
-                    lo = lo.min(*x);
-                    hi = hi.max(*x);
-                }
-                m.stats = (lo <= hi).then_some((lo, hi));
-                m.robust = firstlook_core::stats::quantile_range(&v, 0.02, 0.98, 1 << 18);
-                m.values = Some(mesh_pane::values(v));
-                m.values_key = Some(key);
+            Ok(step) => {
+                let bytes = step.bytes();
+                self.mesh_steps.insert(key, step, bytes);
+                // The wanted plane is installed by the next pump.
             }
             Err(e) => {
-                m.error = Some(e);
-                m.values_key = Some(key);
+                if let Some(Pane::Mesh(m)) = self.panes.get_mut(&pane).map(|e| &mut e.pane)
+                    && m.values_key() == key
+                {
+                    m.loading = None;
+                    m.error = Some(e);
+                    m.values_key = Some(key);
+                }
             }
         }
+        self.egui_ctx.request_repaint();
     }
 
     /// Time series at a clicked cell of a mesh pane.
@@ -1386,7 +1520,8 @@ impl FirstLookApp {
         match result {
             Ok(steps) => {
                 for (key, step) in keys.into_iter().zip(steps) {
-                    self.scene_cache.insert(key, step);
+                    let (v, bytes) = step.cached();
+                    self.scene_cache.insert(key, v, bytes);
                 }
                 // The wanted step is installed by the next pump.
             }

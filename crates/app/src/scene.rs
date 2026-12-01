@@ -540,25 +540,42 @@ pub struct SceneRequest {
     pub around: Option<(usize, usize, usize)>,
 }
 
-/// Recently read scene steps, shared by every 3-D pane, least recently used
-/// out first. Steps read ahead (and the other steps of a chunk) wait here.
-pub struct SceneCache {
-    entries: std::collections::VecDeque<(String, CachedStep)>,
+/// Recently read steps (of 3-D or mesh panes), least recently used out
+/// first. Steps read ahead (and the other steps of a chunk) wait here.
+pub struct StepCache<V> {
+    entries: std::collections::VecDeque<(String, V, usize)>,
     bytes: usize,
     cap: usize,
 }
+
+/// The 3-D steps.
+pub type SceneCache = StepCache<CachedStep>;
 
 #[derive(Clone)]
 pub struct CachedStep {
     pub data: SceneData,
     pub stats: Option<(f32, f32)>,
     pub robust: Option<(f64, f64)>,
-    bytes: usize,
 }
 
-impl SceneCache {
-    pub fn new(cap: usize) -> SceneCache {
-        SceneCache {
+impl SceneStep {
+    /// What the cache keeps, and its size.
+    pub fn cached(self) -> (CachedStep, usize) {
+        let bytes = self.bytes();
+        (
+            CachedStep {
+                data: self.data,
+                stats: self.stats,
+                robust: self.robust,
+            },
+            bytes,
+        )
+    }
+}
+
+impl<V: Clone> StepCache<V> {
+    pub fn new(cap: usize) -> StepCache<V> {
+        StepCache {
             entries: Default::default(),
             bytes: 0,
             cap,
@@ -566,38 +583,33 @@ impl SceneCache {
     }
 
     pub fn contains(&self, key: &str) -> bool {
-        self.entries.iter().any(|(k, _)| k == key)
+        self.entries.iter().any(|(k, _, _)| k == key)
     }
 
     /// The step under `key`, now the most recently used.
-    pub fn get(&mut self, key: &str) -> Option<CachedStep> {
-        let i = self.entries.iter().position(|(k, _)| k == key)?;
+    pub fn get(&mut self, key: &str) -> Option<V> {
+        let i = self.entries.iter().position(|(k, _, _)| k == key)?;
         let e = self.entries.remove(i)?;
-        let step = e.1.clone();
+        let v = e.1.clone();
         self.entries.push_back(e);
-        Some(step)
+        Some(v)
     }
 
-    pub fn insert(&mut self, key: String, step: SceneStep) {
-        if let Some(i) = self.entries.iter().position(|(k, _)| *k == key)
-            && let Some((_, old)) = self.entries.remove(i)
+    pub fn insert(&mut self, key: String, value: V, bytes: usize) {
+        if let Some(i) = self.entries.iter().position(|(k, _, _)| *k == key)
+            && let Some((_, _, old)) = self.entries.remove(i)
         {
-            self.bytes -= old.bytes;
+            self.bytes -= old;
         }
-        let bytes = step.bytes();
         self.bytes += bytes;
-        self.entries.push_back((
-            key,
-            CachedStep {
-                data: step.data,
-                stats: step.stats,
-                robust: step.robust,
-                bytes,
-            },
-        ));
+        self.entries.push_back((key, value, bytes));
+        self.shrink();
+    }
+
+    fn shrink(&mut self) {
         while self.bytes > self.cap && self.entries.len() > 1 {
-            if let Some((_, old)) = self.entries.pop_front() {
-                self.bytes -= old.bytes;
+            if let Some((_, _, old)) = self.entries.pop_front() {
+                self.bytes -= old;
             }
         }
     }
@@ -612,11 +624,7 @@ impl SceneCache {
 
     pub fn set_cap(&mut self, cap: usize) {
         self.cap = cap;
-        while self.bytes > self.cap && self.entries.len() > 1 {
-            if let Some((_, old)) = self.entries.pop_front() {
-                self.bytes -= old.bytes;
-            }
-        }
+        self.shrink();
     }
 
     pub fn clear(&mut self) {
@@ -1168,11 +1176,14 @@ mod tests {
         .unwrap();
         let bytes = steps[0].bytes();
         let mut cache = SceneCache::new(2 * bytes);
-        let mut it = steps.into_iter();
-        cache.insert("a".into(), it.next().unwrap());
-        cache.insert("b".into(), it.next().unwrap());
+        let mut it = steps.into_iter().map(SceneStep::cached);
+        let (v, b) = it.next().unwrap();
+        cache.insert("a".into(), v, b);
+        let (v, b) = it.next().unwrap();
+        cache.insert("b".into(), v, b);
         assert!(cache.get("a").is_some()); // a is now the most recent
-        cache.insert("c".into(), it.next().unwrap());
+        let (v, b) = it.next().unwrap();
+        cache.insert("c".into(), v, b);
         assert!(cache.contains("a") && cache.contains("c") && !cache.contains("b"));
         assert_eq!(cache.bytes(), 2 * bytes);
     }

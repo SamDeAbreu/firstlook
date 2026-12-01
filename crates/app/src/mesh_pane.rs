@@ -117,11 +117,16 @@ impl MeshPane {
 
     /// Identifies the plane of values shown.
     pub fn values_key(&self) -> String {
+        self.key_at(&self.indices)
+    }
+
+    /// The key of the plane at other indices (another time step).
+    pub fn key_at(&self, indices: &[usize]) -> String {
         let fixed: Vec<usize> = (0..self.var.ndim())
             .filter(|d| !self.spec.dims.contains(d))
-            .map(|d| self.indices[d])
+            .map(|d| indices[d])
             .collect();
-        format!("{}|{:?}", self.var.path, fixed)
+        format!("{}|{}|{:?}", self.dataset, self.var.path, fixed)
     }
 
     pub fn free_dims(&self) -> Vec<usize> {
@@ -198,6 +203,20 @@ pub fn load_geom(
     })
 }
 
+/// One plane of values with its statistics, read on a background job.
+#[derive(Clone)]
+pub struct MeshStep {
+    pub values: MeshValues,
+    pub stats: Option<(f32, f32)>,
+    pub robust: Option<(f64, f64)>,
+}
+
+impl MeshStep {
+    pub fn bytes(&self) -> usize {
+        self.values.data.len() * 4
+    }
+}
+
 /// Read one plane of values (cells in geometry order).
 pub fn load_values(
     src: &dyn firstlook_core::DataSource,
@@ -205,18 +224,20 @@ pub fn load_values(
     spec: &MeshSpec,
     geom: &MeshGeometry,
     indices: &[usize],
-) -> Result<Vec<f32>, String> {
+    cancel: &firstlook_core::CancelToken,
+) -> Result<MeshStep, String> {
     let slab = geom.slab(spec, var, indices);
-    let a = firstlook_core::coords::read_decoded_f32(
-        src,
-        var,
-        &slab,
-        &firstlook_core::CancelToken::new(),
-    )
-    .map_err(|e| e.to_string())?;
+    let a = firstlook_core::coords::read_decoded_f32(src, var, &slab, cancel)
+        .map_err(|e| e.to_string())?;
     let mut v = a.data.to_vec();
     v.resize(geom.ncells, f32::NAN);
-    Ok(v)
+    let stats = firstlook_render::scene::minmax(&v);
+    let robust = firstlook_core::stats::quantile_range(&v, 0.02, 0.98, 1 << 18);
+    Ok(MeshStep {
+        values: values(v),
+        stats,
+        robust,
+    })
 }
 
 pub fn values(data: Vec<f32>) -> MeshValues {
