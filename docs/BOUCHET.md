@@ -2,7 +2,7 @@
 
 The steps are the same from a Mac, with two differences: your SSH key and config live in `~/.ssh/` (make the key with the same `ssh-keygen` command in Terminal, and run `ssh-add --apple-use-keychain ~/.ssh/id_ed25519` to keep its passphrase in the keychain), and you install `FirstLook.app` instead of the Windows installer (see [Install](INSTALL.md)).
 
-FirstLook runs on your laptop and the data stays on Bouchet. The app opens one SSH connection to the login node and starts `firstlook agent` on a compute node through Slurm. The agent reads the files next to the data and sends back only the tiles and series you look at. Nothing is copied to your laptop unless you export it (**File → Export view… → Data**).
+FirstLook runs on your laptop and the data stays on Bouchet. The app opens one SSH connection to the login node and starts `firstlook agent` on a compute node through Slurm. The agent reads the files next to the data and sends back only the tiles and series you look at. Nothing is copied to your laptop unless you export it (**File → View → Export view… → Data**).
 
 Bouchet facts below come from YCRC's documentation ([Bouchet](https://docs.ycrc.yale.edu/clusters/bouchet/), [SSH](https://docs.ycrc.yale.edu/clusters-at-yale/access/ssh/), [MFA](https://docs.ycrc.yale.edu/clusters-at-yale/access/mfa/), [VPN](https://docs.ycrc.yale.edu/clusters-at-yale/access/vpn/)). Check those pages if something has changed. Values in `CAPITALS` are yours to fill in.
 
@@ -33,7 +33,7 @@ Bouchet facts below come from YCRC's documentation ([Bouchet](https://docs.ycrc.
 ## Each session
 
 1. **Off campus, connect to the Yale VPN** first (Cisco AnyConnect/Secure Client to `access.yale.edu`). Without it the connection times out, and FirstLook says so.
-2. **Start FirstLook** and click **File → Open remote…**. The connection's state shows in the bottom-right corner of the status bar; click it to browse, reconnect or disconnect.
+2. **Start FirstLook** and click **File → View → Open remote…**. The connection's state shows in the bottom-right corner of the status bar; click it to browse, reconnect or disconnect.
 3. **Host**: choose `bouchet` from the list.
 4. **Where should the agent run?** Keep *On a compute node: start a Slurm job now*. YCRC allows interactive jobs only in the `devel` partition, which is FirstLook's default. Its limits are 6 hours, 4 CPUs, 60 GB of memory and 2 jobs per user. The defaults (4 hours, 4 CPUs, 16G) fit these. Fill in **Account** only if your group asks you to.
 5. Click **Connect** and answer the prompts in the app:

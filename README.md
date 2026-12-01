@@ -49,7 +49,7 @@ Every picture below is the FirstLook window or one of its exports. The text besi
       <b>In FirstLook:</b><br>
       • The <b>volume pane</b> ray-marches the 3-D grid on the GPU, through an editable opacity curve. You see the eyewall and the spiral rainbands.<br>
       • Linked panes: a map at 2.6 km height, and a vertical slice through the eye.<br>
-      • The turn was recorded with <i>File → Export view → Animation → Orbit the camera</i>.
+      • The turn was recorded with <i>File → View → Export view → Animation → Orbit the camera</i>.
     </td>
   </tr>
   <tr>
@@ -111,10 +111,10 @@ Get them from the [releases](https://github.com/SamDeAbreu/nc-dataview/releases)
 
 ## Quick start
 
-1. **Open a file:** **File → Open local…**, drag it onto the window, or `firstlook path/to/file.nc`.
+1. **Open a file:** **File → View → Open local…**, drag it onto the window, or `firstlook path/to/file.nc`.
 2. **Click a variable** to map it. Click the map for a time series; the arrow keys step through time, Space plays.
-3. **Explore:** pick **Globe**, **Volume** or a projection under *Plot type*, split panes from their tab bars, and **File → Share session** to save or send the whole view.
-4. **On a cluster:** **File → Open remote…**, choose your host, and browse the files where they are. For Yale's Bouchet, follow [docs/BOUCHET.md](docs/BOUCHET.md).
+3. **Explore:** pick **Globe**, **Volume** or a projection under *Plot type*, split panes from their tab bars, and **File → View → Share session** to save or send the whole view.
+4. **On a cluster:** **File → View → Open remote…**, choose your host, and browse the files where they are. For Yale's Bouchet, follow [docs/BOUCHET.md](docs/BOUCHET.md).
 
 ## Documentation
 

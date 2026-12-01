@@ -1596,7 +1596,10 @@ impl FirstLookApp {
     fn split_beside_focused(&mut self, id: PaneId, dir: LinearDir) {
         // A plot made from a figure panel (a section, a time series) becomes
         // a new panel of that figure.
-        if self.focused.is_some_and(|f| self.figure.panel_of(f).is_some()) {
+        if self
+            .focused
+            .is_some_and(|f| self.figure.panel_of(f).is_some())
+        {
             self.add_figure_panel(id);
             return;
         }

@@ -152,6 +152,9 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
             };
             a.paint(&painter, &map);
         }
+        if !ctx.print {
+            orientation(&painter, rect, s, dark);
+        }
         // Compact colorbar.
         if !ctx.print
             && let Some(i) = ctx.colormaps.index_of(&s.color.cmap)
@@ -216,4 +219,61 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
     resp.on_hover_text(
         RichText::new("Drag to orbit, scroll to zoom, double-click to reset").small(),
     );
+}
+
+/// Axes in the bottom-left corner that turn with the camera: east, north and
+/// up, named after the data's dimensions, so several 3-D panes can be
+/// compared at a glance.
+fn orientation(painter: &egui::Painter, rect: Rect, s: &ScenePane, dark: bool) {
+    let r = 32.0;
+    let center = pos2(rect.left() + 54.0, rect.bottom() - 54.0);
+    // World: x east, y up, z south.
+    let axes = [
+        (
+            [1.0, 0.0, 0.0],
+            s.axis_name(0),
+            egui::Color32::from_rgb(220, 70, 60),
+        ),
+        (
+            [0.0, 0.0, -1.0],
+            s.axis_name(1),
+            egui::Color32::from_rgb(70, 170, 80),
+        ),
+        (
+            [0.0, 1.0, 0.0],
+            s.axis_name(2),
+            egui::Color32::from_rgb(70, 120, 230),
+        ),
+    ];
+    let mut drawn: Vec<([f32; 3], String, egui::Color32)> = axes
+        .into_iter()
+        .map(|(d, name, c)| (s.camera.view_dir(d), name, c))
+        .collect();
+    // Farthest first, so nearer axes draw over them.
+    drawn.sort_by(|a, b| a.0[2].total_cmp(&b.0[2]));
+    painter.circle_filled(
+        center,
+        r + 16.0,
+        crate::theme::card_fill(dark).gamma_multiply(0.85),
+    );
+    for (v, name, color) in drawn {
+        let tip = center + vec2(v[0], -v[1]) * r;
+        // Axes pointing away from the viewer are drawn fainter.
+        let c = if v[2] < -0.2 {
+            color.gamma_multiply(0.55)
+        } else {
+            color
+        };
+        painter.line_segment([center, tip], egui::Stroke::new(2.0, c));
+        painter.circle_filled(tip, 2.5, c);
+        let label_at = center + vec2(v[0], -v[1]) * (r + 9.0);
+        let short: String = name.chars().take(6).collect();
+        painter.text(
+            label_at,
+            egui::Align2::CENTER_CENTER,
+            short,
+            egui::FontId::proportional(11.0),
+            c,
+        );
+    }
 }

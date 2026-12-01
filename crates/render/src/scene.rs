@@ -55,6 +55,14 @@ impl OrbitCamera {
         (vp, vp.inverse())
     }
 
+    /// A world direction as seen by the camera: (right, up, toward the
+    /// viewer), for an orientation gizmo.
+    pub fn view_dir(&self, d: [f32; 3]) -> [f32; 3] {
+        let view = Mat4::look_at_rh(self.eye(), Vec3::from(self.target), Vec3::Y);
+        let v = view.transform_vector3(Vec3::from(d));
+        [v.x, v.y, v.z]
+    }
+
     /// Where world point `p` lands in normalized device coordinates (x
     /// right, y up, both −1…1), or `None` behind the camera.
     pub fn project(&self, aspect: f32, p: [f32; 3]) -> Option<[f32; 2]> {

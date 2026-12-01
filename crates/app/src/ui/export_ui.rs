@@ -35,6 +35,22 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
         focused.and_then(|p| app.panes.get(&p)).map(|e| &e.pane),
         Some(Pane::Map(_) | Pane::Line(_) | Pane::Mesh(_))
     );
+    // The animation's frame size: the pane (or view) as drawn on screen.
+    let ppp = ctx.pixels_per_point();
+    let frame_px = |whole: bool| -> Option<(u32, u32)> {
+        let r = if whole {
+            app.canvas_rect.map(|(r, _)| r)
+        } else {
+            focused
+                .and_then(|p| app.pane_rects.get(&p))
+                .map(|(r, _)| *r)
+        }?;
+        Some((
+            (r.width() * ppp) as u32 & !1,
+            (r.height() * ppp) as u32 & !1,
+        ))
+    };
+    let sizes = (frame_px(false), frame_px(true));
     egui::Window::new("Export")
         .open(&mut open)
         .collapsible(false)
@@ -83,6 +99,15 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                             ui.radio_value(&mut d.anim, f, f.label());
                         }
                     });
+                    if let Some((w, h)) = if d.whole_view { sizes.1 } else { sizes.0 } {
+                        ui.label(
+                            RichText::new(format!(
+                                "Frames of {w} × {h} pixels, as on screen: maximize the pane (Ctrl+M) or enlarge the window for more. MP4 keeps colors closest; GIF has 256 colors per frame."
+                            ))
+                            .weak()
+                            .small(),
+                        );
+                    }
                     if scene.is_some() {
                         ui.horizontal(|ui| {
                             ui.add_enabled_ui(anim.is_some(), |ui| {

@@ -16,8 +16,8 @@ impl AnimFormat {
 
     pub fn label(self) -> &'static str {
         match self {
-            AnimFormat::Gif => "GIF (loops; large)",
-            AnimFormat::Mp4 => "MP4 (H.264)",
+            AnimFormat::Gif => "GIF (loops; 256 colors, large)",
+            AnimFormat::Mp4 => "MP4 (H.264, best quality)",
         }
     }
 
@@ -116,7 +116,8 @@ fn nal_units(data: &[u8]) -> Vec<&[u8]> {
 
 fn encode_mp4(path: &Path, fps: f32, rx: mpsc::Receiver<ColorImage>) -> Result<(), String> {
     use openh264::encoder::{
-        BitRate, Encoder as H264, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode,
+        BitRate, Complexity, Encoder as H264, EncoderConfig, FrameRate, IntraFramePeriod, QpRange,
+        RateControlMode, VuiConfig,
     };
     use openh264::formats::{RgbSliceU8, YUVBuffer};
     let fps = fps.clamp(1.0, 60.0);
@@ -143,13 +144,19 @@ fn encode_mp4(path: &Path, fps: f32, rx: mpsc::Receiver<ColorImage>) -> Result<(
         }
         let yuv = YUVBuffer::from_rgb8_source(RgbSliceU8::new(&rgb, (w, h)));
         if enc.is_none() {
-            // About 0.25 bits per pixel per frame: crisp for colormapped
-            // fields, a few MB per minute at 1080p.
-            let bps = ((w * h) as f32 * fps * 0.25).clamp(500_000.0, 40_000_000.0) as u32;
+            // Colormapped fields are full of fine detail: allow about one
+            // bit per pixel per frame, and cap the quantizer so the encoder
+            // never trades sharpness away (QP 24 and finer is close to
+            // visually lossless). The colors are BT.601 limited range, as
+            // converted here, and signalled so players decode them so.
+            let bps = ((w * h) as f32 * fps * 1.0).clamp(1_000_000.0, 80_000_000.0) as u32;
             let config = EncoderConfig::new()
                 .bitrate(BitRate::from_bps(bps))
                 .max_frame_rate(FrameRate::from_hz(fps))
                 .rate_control_mode(RateControlMode::Quality)
+                .qp(QpRange::new(8, 24))
+                .complexity(Complexity::High)
+                .vui(VuiConfig::bt601())
                 .skip_frames(false)
                 .intra_frame_period(IntraFramePeriod::from_num_frames((fps * 2.0) as u32));
             enc = Some(
@@ -284,5 +291,46 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod quality {
+    /// Encode the PNG frames in `FIRSTLOOK_ANIM_FRAMES` to MP4 and GIF in
+    /// `FIRSTLOOK_ANIM_OUT` (for checking quality by eye or with ffmpeg):
+    /// `cargo test --release -p firstlook-app anim_quality -- --ignored`
+    #[test]
+    #[ignore]
+    fn anim_quality() {
+        let dir = std::env::var("FIRSTLOOK_ANIM_FRAMES").expect("frames dir");
+        let out = std::path::PathBuf::from(std::env::var("FIRSTLOOK_ANIM_OUT").expect("out dir"));
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "png"))
+            .collect();
+        files.sort();
+        files.truncate(24);
+        for (fmt, name) in [
+            (super::AnimFormat::Mp4, "q.mp4"),
+            (super::AnimFormat::Gif, "q.gif"),
+        ] {
+            let t = std::time::Instant::now();
+            let enc = super::Encoder::start(fmt, out.join(name), 8.0);
+            for f in &files {
+                let img = image::open(f).unwrap().to_rgba8();
+                let (w, h) = img.dimensions();
+                enc.push(egui::ColorImage::from_rgba_unmultiplied(
+                    [w as usize, h as usize],
+                    &img,
+                ));
+            }
+            enc.finish().unwrap();
+            println!(
+                "{name}: {:.1} s, {} bytes",
+                t.elapsed().as_secs_f64(),
+                std::fs::metadata(out.join(name)).unwrap().len()
+            );
+        }
     }
 }
