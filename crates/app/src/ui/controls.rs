@@ -509,6 +509,14 @@ fn scene_controls(
     }
     crop_controls(ui, id, s, actions);
     section(ui, "View", true, |ui| {
+        if ui
+            .checkbox(&mut s.link_view, "Link view")
+            .on_hover_text("Share the camera (angle, zoom, the point turned around or flown to) with the other 3-D panes that have Link view on, e.g. two variables on the same grid. Steps (time) link with the link button in the tab bar.")
+            .changed()
+            && s.link_view
+        {
+            actions.push(Action::AdoptView(id));
+        }
         ui.checkbox(&mut s.show_box, "Bounding box");
         ui.label(RichText::new("Turn around").strong())
             .on_hover_text("The point the camera orbits and zooms toward, in data coordinates. Double-click the view to pick a point on the data.");

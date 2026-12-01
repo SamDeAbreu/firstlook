@@ -313,6 +313,11 @@ pub enum Action {
     /// Show only this pane (or restore the layout if it already is).
     Maximize(PaneId),
     /// Copy a pane into the figure.
+    /// A 3-D pane with "Link view" on moved its camera: the others follow.
+    SyncCamera(PaneId),
+    /// "Link view" was just turned on: take the view of a pane already
+    /// linked, if there is one.
+    AdoptView(PaneId),
     /// Copy a pane into a figure tab (`None`: a new tab).
     SendToFigure(PaneId, Option<usize>),
     /// Add an annotation (drawn with the pen tool).
@@ -2067,6 +2072,17 @@ impl FirstLookApp {
                     }
                 }
                 Action::Maximize(p) => self.toggle_maximize(p),
+                Action::SyncCamera(p) => self.sync_camera(p),
+                Action::AdoptView(p) => {
+                    let other = self.panes.iter().find_map(|(id, e)| match &e.pane {
+                        Pane::Scene(s) if *id != p && s.link_view => Some(*id),
+                        _ => None,
+                    });
+                    match other {
+                        Some(o) => self.sync_camera(o),
+                        None => self.sync_camera(p),
+                    }
+                }
                 Action::SendToFigure(p, tab) => {
                     match tab {
                         Some(t) => self.figure_tab_switch(t),
@@ -2646,6 +2662,49 @@ impl FirstLookApp {
             ids.sort();
             ids.into_iter().find_map(of)
         })
+    }
+
+    /// Give every other 3-D pane with "Link view" on the camera of pane
+    /// `from`: the same angle, distance and field of view, turning around
+    /// the same point in data coordinates (longitude, latitude, level),
+    /// so different variables on the same grid line up exactly.
+    pub(crate) fn sync_camera(&mut self, from: PaneId) {
+        let Some(Pane::Scene(lead)) = self.panes.get(&from).map(|e| &e.pane) else {
+            return;
+        };
+        if !lead.link_view {
+            return;
+        }
+        let cam = lead.camera;
+        let at = lead.target_coords();
+        // Where the target sits in the box (fractions), for panes whose
+        // coordinates cannot place it.
+        let h = lead.half();
+        let frac = [
+            cam.target[0] / h[0].max(1e-6),
+            cam.target[1] / h[1].max(1e-6),
+            cam.target[2] / h[2].max(1e-6),
+        ];
+        for (id, e) in self.panes.iter_mut() {
+            if *id == from {
+                continue;
+            }
+            let Pane::Scene(s) = &mut e.pane else {
+                continue;
+            };
+            if !s.link_view {
+                continue;
+            }
+            let target = match at {
+                [Some(x), Some(y), z] => s.world_of(x, y, z),
+                _ => None,
+            }
+            .unwrap_or_else(|| {
+                let h = s.half();
+                [frac[0] * h[0], frac[1] * h[1], frac[2] * h[2]]
+            });
+            s.camera = firstlook_render::OrbitCamera { target, ..cam };
+        }
     }
 
     /// Move a newly opened pane to the date that was on screen when it was

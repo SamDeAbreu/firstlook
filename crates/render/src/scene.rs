@@ -77,6 +77,26 @@ impl OrbitCamera {
         self.pitch = (self.pitch + dy * 0.008).clamp(-1.55, 1.55);
     }
 
+    /// Look around from where the camera is (a drag of (dx, dy) points):
+    /// the eye stays put and the point it looks at moves.
+    pub fn look(&mut self, dx: f32, dy: f32) {
+        let eye = self.eye();
+        self.yaw -= dx * 0.004;
+        self.pitch = (self.pitch + dy * 0.004).clamp(-1.55, 1.55);
+        let (cp, sp) = (self.pitch.cos(), self.pitch.sin());
+        let dir = Vec3::new(self.yaw.sin() * cp, sp, self.yaw.cos() * cp);
+        self.target = (eye - dir * self.distance).into();
+    }
+
+    /// Fly: move the camera (and the point it looks at) by `forward` along
+    /// the view, `right` sideways and `up` vertically, in world units.
+    pub fn fly(&mut self, forward: f32, right: f32, up: f32) {
+        let f = (Vec3::from(self.target) - self.eye()).normalize_or_zero();
+        let r = f.cross(Vec3::Y).normalize_or_zero();
+        let m = f * forward + r * right + Vec3::Y * up;
+        self.target = (Vec3::from(self.target) + m).into();
+    }
+
     pub fn zoom(&mut self, factor: f32) {
         self.distance = (self.distance * factor).clamp(0.05, 20.0);
     }
@@ -1371,6 +1391,34 @@ mod tests {
             31 => f32::NAN,
             _ => s * (1.0 + m / 1024.0) * 2f32.powi(e - 15),
         }
+    }
+
+    #[test]
+    fn fly_moves_the_eye_and_look_keeps_it() {
+        let mut c = OrbitCamera::default();
+        let e0 = c.eye();
+        let f = (Vec3::from(c.target) - e0).normalize();
+        c.fly(0.5, 0.0, 0.0);
+        assert!(
+            (c.eye() - (e0 + f * 0.5)).length() < 1e-5,
+            "W moves along the view"
+        );
+        let e1 = c.eye();
+        c.fly(0.0, 0.3, 0.2);
+        let d = c.eye() - e1;
+        // Sideways is level and across the view; up is straight up.
+        let side = d - Vec3::Y * 0.2;
+        assert!(
+            side.dot(f).abs() < 1e-5 && side.y.abs() < 1e-5 && (side.length() - 0.3).abs() < 1e-5,
+            "A/D sideways, Q/E up"
+        );
+        let e2 = c.eye();
+        c.look(40.0, -25.0);
+        assert!(
+            (c.eye() - e2).length() < 1e-4,
+            "looking around keeps the eye"
+        );
+        assert!(((Vec3::from(c.target) - c.eye()).length() - c.distance).abs() < 1e-4);
     }
 
     #[test]

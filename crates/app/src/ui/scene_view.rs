@@ -12,12 +12,46 @@ use firstlook_render::{HeatmapStyle, Norm, SceneContent, ScenePaint};
 pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
     let rect = ui.available_rect_before_wrap();
     let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+    let camera_before = s.camera;
     if resp.clicked() || resp.drag_started() {
         ctx.actions.push(Action::Focus(ctx.id));
     }
     if resp.dragged() {
         let d = resp.drag_delta();
-        s.camera.orbit(d.x, d.y);
+        let alt = ui.input(|i| i.modifiers.alt);
+        // Right-drag (or Alt-drag) looks around from where the camera is;
+        // a plain drag orbits.
+        if resp.dragged_by(egui::PointerButton::Secondary) || alt {
+            s.camera.look(d.x, d.y);
+        } else {
+            s.camera.orbit(d.x, d.y);
+        }
+    }
+    // WASD flies the focused 3-D pane: W/S forward and back along the view,
+    // A/D sideways, Q/E down and up; Shift goes three times faster.
+    if ctx.focused && !ctx.print && !ui.ctx().text_edit_focused() {
+        use egui::Key;
+        let (k, shift, dt) = ui.input(|i| {
+            // Not while Ctrl/Cmd is held (Ctrl+S saves, Ctrl+E exports).
+            let plain = !i.modifiers.command && !i.modifiers.ctrl;
+            (
+                // Held, or pressed and released within this frame.
+                [Key::W, Key::S, Key::A, Key::D, Key::Q, Key::E]
+                    .map(|k| plain && (i.key_down(k) || i.key_pressed(k))),
+                i.modifiers.shift,
+                // The time since the last frame (stable_dt is a prediction).
+                i.unstable_dt.clamp(1.0 / 240.0, 0.1),
+            )
+        });
+        let axis = |plus: bool, minus: bool| plus as i32 as f32 - minus as i32 as f32;
+        let (fwd, right, up) = (axis(k[0], k[1]), axis(k[3], k[2]), axis(k[5], k[4]));
+        if fwd != 0.0 || right != 0.0 || up != 0.0 {
+            // About a third of the box per second.
+            let h = s.half();
+            let v = 0.7 * h[0].max(h[1]).max(h[2]) * if shift { 3.0 } else { 1.0 } * dt;
+            s.camera.fly(fwd * v, right * v, up * v);
+            ui.ctx().request_repaint();
+        }
     }
     if resp.hovered() {
         let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
@@ -216,8 +250,14 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
             c,
         );
     }
+    if s.link_view && s.camera != camera_before {
+        ctx.actions.push(Action::SyncCamera(ctx.id));
+    }
     resp.on_hover_text(
-        RichText::new("Drag to orbit, scroll to zoom, double-click to reset").small(),
+        RichText::new(
+            "Drag to orbit, right-drag (or Alt-drag) to look around, scroll to zoom, WASD to fly (Q/E down/up, Shift faster), double-click to turn around a point",
+        )
+        .small(),
     );
 }
 

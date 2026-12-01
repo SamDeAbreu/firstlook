@@ -142,6 +142,8 @@ pub struct ScenePane {
     pub loading: Option<String>,
     pub error: Option<String>,
     pub show_box: bool,
+    /// Share the camera with the other 3-D panes that have this on.
+    pub link_view: bool,
     /// Part of the box shown, as fractions (0–1) along east, north and up.
     pub crop: [[f32; 2]; 3],
     /// Draw the crop's cut faces of a volume as solid slices.
@@ -216,13 +218,19 @@ impl ScenePane {
             loading: None,
             error: None,
             show_box: true,
+            link_view: false,
             crop: FULL_CROP,
             solid_cuts: true,
         }
     }
 
     pub fn title(&self) -> String {
-        format!("{} · {}", self.var.display_name(), self.kind.label())
+        let link = if self.link_view {
+            " · view linked"
+        } else {
+            ""
+        };
+        format!("{} · {}{link}", self.var.display_name(), self.kind.label())
     }
 
     /// Identifies the data this view needs; a change means a new read.

@@ -114,6 +114,8 @@ pub enum PaneState {
         solid_cuts: bool,
         show_box: bool,
         linked: bool,
+        #[serde(default)]
+        link_view: bool,
     },
     Mesh {
         dataset: usize,
@@ -334,6 +336,7 @@ impl FirstLookApp {
                 solid_cuts: s.solid_cuts,
                 show_box: s.show_box,
                 linked: e.linked,
+                link_view: s.link_view,
             }),
             Pane::Mesh(m) => ds(m.dataset).map(|dataset| PaneState::Mesh {
                 dataset,
@@ -652,6 +655,7 @@ impl FirstLookApp {
                 solid_cuts,
                 show_box,
                 linked,
+                link_view,
             } => {
                 let Some((id, uid, meta, v)) = lookup(*dataset, var) else {
                     return (Pane::Empty, *linked);
@@ -681,6 +685,7 @@ impl FirstLookApp {
                 s.crop = *crop;
                 s.solid_cuts = *solid_cuts;
                 s.show_box = *show_box;
+                s.link_view = *link_view;
                 (Pane::Scene(Box::new(s)), *linked)
             }
             PaneState::Mesh {
