@@ -468,7 +468,12 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
         }
         None => {}
     }
-    let strip = if ctx.exporting {
+    // A figure panel not selected for editing only pans and zooms.
+    if ctx.print && !ctx.tools && m.tool != super::tools::Tool::Pan {
+        m.tool = super::tools::Tool::Pan;
+        m.draft = Default::default();
+    }
+    let strip = if ctx.exporting && !ctx.tools {
         egui::Rect::NOTHING
     } else {
         super::tools::toolbar(
@@ -481,9 +486,10 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
     };
     let at = resp.interact_pointer_pos().map(|p| mp.to_index(p));
     cell_menu(ctx, m, &resp, at, nx, ny);
-    // In a figure (print) a click selects the panel and nothing else.
+    // In a figure, a click on a panel not selected yet only selects it;
+    // once selected, its tools work as in View.
     if resp.clicked()
-        && !ctx.print
+        && (!ctx.print || ctx.tools)
         && !shift
         && m.tool == super::tools::Tool::Pan
         && ctx.focused

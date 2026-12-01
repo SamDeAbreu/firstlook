@@ -42,6 +42,9 @@ pub struct PaneCtx<'a> {
     pub linked: bool,
     /// The time the linked panes show, for the marker on time series.
     pub time_cursor: Option<firstlook_core::cf::CalDateTime>,
+    /// In a figure: the panel is selected for editing, so its tools (line,
+    /// box, polygon, a click for a time series) work.
+    pub tools: bool,
 }
 
 /// Where each pane was drawn this frame (and on which layer), for export.
@@ -118,6 +121,7 @@ impl Behavior<PaneId> for Shell<'_> {
             line_scale: 1.0,
             linked,
             time_cursor: self.time_cursor,
+            tools: false,
         };
         self.rects.insert(id, (ui.max_rect(), ui.layer_id()));
         let bg = crate::theme::canvas_bg(ui.visuals().dark_mode);

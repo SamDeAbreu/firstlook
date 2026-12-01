@@ -383,6 +383,8 @@ pub struct FirstLookApp {
     pub(crate) anim_capture: Option<export::AnimCapture>,
     /// The mode of the last frame (to notice switches).
     last_mode: Mode,
+    /// For a figure map panel, the line panel its time series go to.
+    figure_lines: HashMap<PaneId, PaneId>,
     /// Recently read 3-D steps (and steps read ahead), for every 3-D pane.
     pub(crate) scene_cache: scene::SceneCache,
     /// 3-D reads in flight.
@@ -541,6 +543,7 @@ impl FirstLookApp {
             #[cfg(not(target_arch = "wasm32"))]
             anim_capture: None,
             last_mode: Mode::View,
+            figure_lines: HashMap::new(),
             scene_cache: scene::SceneCache::new(scene_cache_bytes(settings.cache_mb)),
             scene_jobs: Vec::new(),
             mesh_steps: scene::StepCache::new(scene_cache_bytes(settings.cache_mb) / 4),
@@ -1591,6 +1594,12 @@ impl FirstLookApp {
 
     /// Place a new pane next to the focused one (or as the root if none).
     fn split_beside_focused(&mut self, id: PaneId, dir: LinearDir) {
+        // A plot made from a figure panel (a section, a time series) becomes
+        // a new panel of that figure.
+        if self.focused.is_some_and(|f| self.figure.panel_of(f).is_some()) {
+            self.add_figure_panel(id);
+            return;
+        }
         let anchor = self
             .focused
             .filter(|a| *a != id && self.tree.tiles.find_pane(a).is_some());
@@ -1627,10 +1636,25 @@ impl FirstLookApp {
         {
             return n;
         }
+        // From a figure panel: the line panel made for it before, else a new
+        // panel in the figure.
+        if let Some(n) = near.filter(|n| self.figure.panel_of(*n).is_some()) {
+            if let Some(&l) = self.figure_lines.get(&n)
+                && self.figure.panel_of(l).is_some()
+                && matches!(self.panes.get(&l).map(|e| &e.pane), Some(Pane::Line(_)))
+            {
+                return l;
+            }
+            let id = self.add_pane(Pane::Line(Box::default()));
+            self.add_figure_panel(id);
+            self.figure_lines.insert(n, id);
+            return id;
+        }
+        // In View: a line pane of the View layout (never one in a figure).
         if let Some(id) = self
             .panes
             .iter()
-            .filter(|(_, e)| matches!(e.pane, Pane::Line(_)))
+            .filter(|(id, e)| matches!(e.pane, Pane::Line(_)) && self.in_view_layout(**id))
             .map(|(id, _)| *id)
             .max()
         {
@@ -3700,6 +3724,25 @@ impl FirstLookApp {
             .tiles
             .iter()
             .any(|(_, t)| matches!(t, egui_tiles::Tile::Pane(p) if *p == pane))
+    }
+
+    /// Put pane `id` into the current figure as a new panel (in the first
+    /// free cell, adding a row when full), selected, not linked.
+    pub(crate) fn add_figure_panel(&mut self, id: PaneId) {
+        if let Some(e) = self.panes.get_mut(&id) {
+            e.linked = false;
+        }
+        let (row, col) = self.figure.figure.free_cell();
+        self.figure.figure.panels.push(figure::Panel::at(
+            id,
+            figure::Place::Cell {
+                row,
+                col,
+                rows: 1,
+                cols: 1,
+            },
+        ));
+        self.figure.selected = Some(self.figure.figure.panels.len() - 1);
     }
 
     /// Remove what is selected in the figure (a panel and its pane, a text
