@@ -2694,8 +2694,8 @@ impl FirstLookApp {
 
     /// The time shown by the focused pane, or else by the first linked
     /// pane with a time dimension: where time series draw their marker.
-    pub(crate) fn time_cursor(&self) -> Option<firstlook_core::cf::CalDateTime> {
-        let of = |id: &PaneId| -> Option<firstlook_core::cf::CalDateTime> {
+    pub(crate) fn time_cursor(&self) -> Option<panes::TimeCursor> {
+        let of = |id: &PaneId| -> Option<panes::TimeCursor> {
             let (coords, cf, indices) = match &self.panes.get(id)?.pane {
                 Pane::Map(m) => (&m.coords, &m.cf, &m.indices),
                 Pane::Scene(s) => (&s.coords, &s.cf, &s.indices),
@@ -2703,22 +2703,38 @@ impl FirstLookApp {
                 _ => return None,
             };
             let d = (0..coords.len()).find(|&d| {
-                cf.dims.get(d).is_some_and(|c| c.kind == AxisKind::Time)
-                    && coords[d].dim.time.is_some()
+                cf.dims.get(d).is_some_and(|c| c.kind == AxisKind::Time) && coords[d].len() > 1
             })?;
             let c = &coords[d];
-            c.dim.time.as_ref()?.decode(c.value(*indices.get(d)?))
+            let index = *indices.get(d)?;
+            Some(panes::TimeCursor {
+                date: c.dim.time.as_ref().and_then(|t| t.decode(c.value(index))),
+                dim: c.dim.dim.clone(),
+                index,
+                len: c.len(),
+            })
         };
-        self.focused.as_ref().and_then(of).or_else(|| {
-            let mut ids: Vec<&PaneId> = self
-                .panes
-                .iter()
-                .filter(|(_, e)| e.linked)
-                .map(|(id, _)| id)
-                .collect();
-            ids.sort();
-            ids.into_iter().find_map(of)
-        })
+        // The focused pane; in a figure, the selected panel and then the
+        // figure's other panels; then the linked panes of the View.
+        let figure: Vec<PaneId> = if self.mode == Mode::Figure {
+            self.figure.figure.panels.iter().map(|p| p.pane).collect()
+        } else {
+            Vec::new()
+        };
+        self.focused
+            .as_ref()
+            .and_then(of)
+            .or_else(|| figure.iter().find_map(of))
+            .or_else(|| {
+                let mut ids: Vec<&PaneId> = self
+                    .panes
+                    .iter()
+                    .filter(|(_, e)| e.linked)
+                    .map(|(id, _)| id)
+                    .collect();
+                ids.sort();
+                ids.into_iter().find_map(of)
+            })
     }
 
     /// Give every other 3-D pane with "Link view" on the camera of pane
@@ -2767,23 +2783,37 @@ impl FirstLookApp {
     /// Move a newly opened pane to the date that was on screen when it was
     /// opened (the nearest step of its own time axis).
     fn adopt_time(&mut self, pane: PaneId) {
-        let Some(date) = self.panes.get_mut(&pane).and_then(|e| e.adopt_time.take()) else {
+        let Some(at) = self.panes.get_mut(&pane).and_then(|e| e.adopt_time.take()) else {
             return;
         };
         let Some((coords, free)) = self.pane_dims(pane) else {
             return;
         };
-        let Some(d) = free.into_iter().find(|&d| coords[d].dim.time.is_some()) else {
+        let kind = |d: usize| match self.panes.get(&pane).map(|e| &e.pane) {
+            Some(Pane::Map(m)) => m.cf.dims.get(d).map(|c| c.kind),
+            Some(Pane::Scene(s)) => s.cf.dims.get(d).map(|c| c.kind),
+            Some(Pane::Mesh(m)) => m.cf.dims.get(d).map(|c| c.kind),
+            _ => None,
+        };
+        let Some(d) = free
+            .into_iter()
+            .find(|&d| kind(d) == Some(AxisKind::Time) || coords[d].dim.dim == at.dim)
+        else {
             return;
         };
         let c = &coords[d];
-        let Some(v) = c.dim.time.as_ref().map(|t| t.encode(&date)) else {
-            return;
+        // By date when both axes have dates; otherwise the same step of the
+        // same time dimension.
+        let by_date = match (&at.date, &c.dim.time) {
+            (Some(date), Some(t)) => c.index_of(t.encode(date)),
+            _ => None,
         };
-        if let Some(i) = c.index_of(v) {
-            let i = (i.round().max(0.0) as usize).min(c.len().saturating_sub(1));
-            self.set_pane_index(pane, d, i);
-        }
+        let i = match by_date {
+            Some(i) => i.round().max(0.0) as usize,
+            None if c.dim.dim == at.dim && c.len() == at.len => at.index,
+            None => return,
+        };
+        self.set_pane_index(pane, d, i.min(c.len().saturating_sub(1)));
     }
 
     /// A click or drag on a line pane at `x`: move linked panes to that

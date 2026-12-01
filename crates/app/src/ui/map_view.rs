@@ -341,14 +341,20 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
         }
     }
 
-    // ---- Markers for picked points and areas. ----
-    for mk in &m.markers {
+    // ---- Markers for picked points and areas, and section lines. ----
+    let no_marks = (Vec::new(), Vec::new(), Vec::new());
+    let (markers, areas, transects) = if m.show_marks {
+        (&m.markers, &m.areas, &m.transects)
+    } else {
+        (&no_marks.0, &no_marks.1, &no_marks.2)
+    };
+    for mk in markers {
         let c = mp.to_screen([mk.ix as f64 + 0.5, mk.iy as f64 + 0.5]);
         if rect.contains(c) {
             painter.circle(c, 5.5, mk.color, Stroke::new(2.0, Color32::WHITE));
         }
     }
-    for a in &m.areas {
+    for a in areas {
         if let Some(poly) = &a.poly {
             let pts: Vec<egui::Pos2> = poly.iter().map(|q| mp.to_screen(*q)).collect();
             let mut closed = pts.clone();
@@ -364,7 +370,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
         painter.rect_filled(r, 0.0, a.color.gamma_multiply(0.12));
     }
 
-    for t in &m.transects {
+    for t in transects {
         super::tools::paint_transect(
             &painter,
             &[mp.to_screen(t.ends[0]), mp.to_screen(t.ends[1])],

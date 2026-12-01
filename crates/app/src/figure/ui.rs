@@ -74,6 +74,26 @@ fn capture(pane: &Pane, z: f32) -> Option<PanelView> {
     }
 }
 
+/// Whether two saved views differ only by rounding. Storing the view read
+/// back from the map every frame would let it drift by rounding, and the
+/// axis ticks at its edges would flicker.
+fn same_view(a: Option<PanelView>, b: Option<PanelView>) -> bool {
+    let close = |x: f64, y: f64, size: f64| (x - y).abs() <= 1e-6 * size.abs().max(1e-12);
+    match (a, b) {
+        (
+            Some(PanelView::Extent {
+                center: c0,
+                half: h0,
+            }),
+            Some(PanelView::Extent {
+                center: c1,
+                half: h1,
+            }),
+        ) => (0..2).all(|k| close(c0[k], c1[k], h0[k]) && close(h0[k], h1[k], h0[k])),
+        (a, b) => a == b,
+    }
+}
+
 /// Show a panel's saved view at zoom `z` in `rect`.
 fn restore(pane: &mut Pane, view: Option<PanelView>, z: f32, rect: Rect) {
     // Limits typed in the controls win over the saved view (which is then
@@ -469,7 +489,9 @@ pub fn draw_page(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, editing: boo
         }
         if editing {
             let v = capture(&entry.pane, z);
-            if let Some(p) = figure.figure.panels.get_mut(i) {
+            if let Some(p) = figure.figure.panels.get_mut(i)
+                && !same_view(p.view, v)
+            {
                 p.view = v;
             }
         }
@@ -655,13 +677,14 @@ fn map_ticks(
     match step {
         Some(st) if coord.dim.time.is_none() => {
             let (s0, s1) = (s.0.min(s.1), s.0.max(s.1));
-            let c0 = coord.value_at(s0 - 0.5);
-            let c1 = coord.value_at(s1 - 0.5);
+            let tol = crate::ui::axes::edge_slack(s0, s1, to);
+            let c0 = coord.value_at(s0 - tol - 0.5);
+            let c1 = coord.value_at(s1 + tol - 0.5);
             step_ticks(c0, c1, st)
                 .into_iter()
                 .filter_map(|v| {
                     let i = coord.index_of(v).unwrap_or(v) + 0.5;
-                    (i >= s0 - 1e-6 && i <= s1 + 1e-6)
+                    (i >= s0 - tol && i <= s1 + tol)
                         .then(|| (to(i), crate::ui::axes::format_coord(coord, v, false)))
                 })
                 .collect()

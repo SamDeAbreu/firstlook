@@ -55,6 +55,8 @@ pub struct MeshPane {
     pub coastlines: bool,
     pub graticule: bool,
     pub markers: Vec<CellMarker>,
+    /// Draw the markers (where series were taken).
+    pub show_marks: bool,
     pub error: Option<String>,
 }
 
@@ -96,6 +98,7 @@ impl MeshPane {
             needs_fit: true,
             last_size: None,
             coastlines: true,
+            show_marks: true,
             graticule: true,
             markers: vec![],
             error: None,

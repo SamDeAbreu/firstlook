@@ -227,6 +227,18 @@ pub fn format_ticks(ticks: &[f64]) -> Vec<String> {
         .collect()
 }
 
+/// Half a screen pixel, in source index units, between `s0` and `s1`: a
+/// tick at an end of the axis is kept when it is that close, so rounding
+/// cannot make it come and go from frame to frame.
+pub(crate) fn edge_slack(s0: f64, s1: f64, to_screen: impl Fn(f64) -> f32) -> f64 {
+    let px = (to_screen(s1) - to_screen(s0)).abs() as f64;
+    if px > 0.0 && s1 > s0 {
+        (0.5 * (s1 - s0) / px).min(0.5)
+    } else {
+        1e-6
+    }
+}
+
 /// Ticks along one axis: returns (screen position, label).
 pub(crate) fn axis_ticks(
     coord: &Coord,
@@ -236,15 +248,15 @@ pub(crate) fn axis_ticks(
     to_screen: impl Fn(f64) -> f32,
 ) -> Vec<(f32, String)> {
     let (s0, s1) = (s0.min(s1), s0.max(s1));
-    let c0 = coord.value_at(s0 - 0.5);
-    let c1 = coord.value_at(s1 - 0.5);
+    let tol = edge_slack(s0, s1, &to_screen);
+    let c0 = coord.value_at(s0 - tol - 0.5);
+    let c1 = coord.value_at(s1 + tol - 0.5);
     let (lo, hi) = (c0.min(c1), c0.max(c1));
     coord_ticks(coord, lo, hi, n)
         .into_iter()
         .filter_map(|v| {
             let s = coord.index_of(v).unwrap_or(v) + 0.5;
-            (s >= s0 - 1e-6 && s <= s1 + 1e-6)
-                .then(|| (to_screen(s), format_coord(coord, v, false)))
+            (s >= s0 - tol && s <= s1 + tol).then(|| (to_screen(s), format_coord(coord, v, false)))
         })
         .collect()
 }
@@ -418,6 +430,34 @@ mod tests {
         let ticks = time_ticks(&d, 0.0, 365.0 * 3.0, 6);
         let first = d.decode(ticks[0]).unwrap();
         assert_eq!((first.month, first.day), (1, 1));
+    }
+
+    #[test]
+    fn end_ticks_survive_rounding() {
+        // An axis whose edges sit exactly on ticks (0 and 10): rounding in
+        // the view moves an edge by far less than a pixel, and the end tick
+        // must stay (it used to come and go, so it flickered).
+        let c = Coord {
+            dim: firstlook_core::cf::DimCoord {
+                dim: "x".into(),
+                len: 11,
+                var: None,
+                kind: AxisKind::Other,
+                units: None,
+                long_name: None,
+                time: None,
+                bounds: None,
+            },
+            values: Some((0..11).map(f64::from).collect::<Vec<_>>().into()),
+            labels: None,
+        };
+        let px = |s: f64| (s * 40.0) as f32;
+        for e in [-1e-5, 0.0, 1e-5] {
+            let t = axis_ticks(&c, 0.5 - e, 10.5 + e, 5, px);
+            let labels: Vec<&str> = t.iter().map(|(_, l)| l.as_str()).collect();
+            assert_eq!(labels.first(), Some(&"0"), "{e}");
+            assert_eq!(labels.last(), Some(&"10"), "{e}");
+        }
     }
 
     #[test]

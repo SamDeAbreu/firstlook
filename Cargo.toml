@@ -36,7 +36,7 @@ log = "0.4"
 parking_lot = "0.12"
 bytemuck = { version = "1.25", features = ["derive"] }
 egui = "0.37.0"
-eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "wgpu", "persistence", "x11", "wayland", "accesskit"] }
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "wgpu", "persistence", "x11", "wayland", "accesskit", "clipboard", "links"] }
 egui-wgpu = "0.37.0"
 wgpu = { version = "30.0.1" }
 netcdf-sys = { version = "0.9.2", features = ["static"] }

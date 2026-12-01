@@ -92,6 +92,8 @@ pub enum PaneState {
         y_range: Option<(f64, f64)>,
         #[serde(default)]
         swap: bool,
+        #[serde(default)]
+        hide_legend: bool,
     },
     Scene {
         dataset: usize,
@@ -314,6 +316,7 @@ impl FirstLookApp {
                 x_range: l.x_range,
                 y_range: l.y_range,
                 swap: l.swap,
+                hide_legend: !l.legend,
             }),
             Pane::Scene(s) => ds(s.dataset).map(|dataset| PaneState::Scene {
                 dataset,
@@ -630,12 +633,14 @@ impl FirstLookApp {
                 x_range,
                 y_range,
                 swap,
+                hide_legend,
                 ..
             } => {
                 let mut l = crate::panes::LinePane::new();
                 l.x_range = *x_range;
                 l.y_range = *y_range;
                 l.swap = *swap;
+                l.legend = !*hide_legend;
                 (Pane::Line(Box::new(l)), *linked)
             }
             PaneState::Scene {

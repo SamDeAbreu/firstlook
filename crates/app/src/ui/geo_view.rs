@@ -387,7 +387,13 @@ pub fn show(
             m.coords[m.y_dim].value_at(iy - 0.5),
         ])
     };
-    for mk in &m.markers {
+    let no_marks = (Vec::new(), Vec::new(), Vec::new());
+    let (markers, areas, transects) = if m.show_marks {
+        (&m.markers, &m.areas, &m.transects)
+    } else {
+        (&no_marks.0, &no_marks.1, &no_marks.2)
+    };
+    for mk in markers {
         if let Some([lon, lat]) = cell_lonlat(mk.ix as f64 + 0.5, mk.iy as f64 + 0.5)
             && let Some(q) = params.forward(lon, lat)
         {
@@ -438,7 +444,7 @@ pub fn show(
             .map(|r| r.into_iter().map(to_screen).collect())
             .collect()
     };
-    for a in &m.areas {
+    for a in areas {
         let runs = match &a.poly {
             Some(p) => idx_path(p, true),
             None => box_outline((a.x.0 as f64, a.x.1 as f64), (a.y.0 as f64, a.y.1 as f64)),
@@ -448,7 +454,7 @@ pub fn show(
         }
     }
 
-    for t in &m.transects {
+    for t in transects {
         for run in idx_path(&t.ends[..], false) {
             super::tools::paint_transect(&painter, &run);
         }

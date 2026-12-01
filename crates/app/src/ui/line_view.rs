@@ -437,7 +437,7 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
         });
     }
 
-    if !ctx.print {
+    if !ctx.print && p.legend {
         legend(&painter, plot, p, text, weak, dark);
     }
 

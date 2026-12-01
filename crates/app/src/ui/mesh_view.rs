@@ -203,7 +203,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MeshPane, ui: &mut Ui) {
             Stroke::new(1.2 * ctx.line_scale, ui.visuals().weak_text_color()),
         ));
     }
-    if let Some(g) = &m.geom {
+    if let Some(g) = m.geom.as_ref().filter(|_| m.show_marks) {
         for mk in &m.markers {
             let [lon, lat] = g.geometry.centers[mk.cell];
             if let Some(q) = params.forward(lon, lat) {

@@ -253,6 +253,10 @@ fn mesh_controls(
             ui.checkbox(&mut m.coastlines, "Coastlines");
             ui.checkbox(&mut m.graticule, "Graticule");
         });
+        if !m.markers.is_empty() {
+            ui.checkbox(&mut m.show_marks, "Show markers")
+                .on_hover_text("Mark the cells whose time series are plotted");
+        }
         ui.label(RichText::new("Click a cell for its time series. Drag to pan (or turn the globe), scroll to zoom.").weak().small());
     });
     let names: Vec<String> = m.cf.dims.iter().map(|d| d.dim.clone()).collect();
@@ -1022,6 +1026,12 @@ fn map_projection(m: &mut MapPane, ui: &mut Ui) {
                 ui.checkbox(&mut m.graticule, "Graticule");
             }
         });
+        if !m.markers.is_empty() || !m.areas.is_empty() || !m.transects.is_empty() {
+            ui.checkbox(&mut m.show_marks, "Show slice lines and markers")
+                .on_hover_text(
+                    "Draw where slices, sections, time series and area means were taken",
+                );
+        }
         if m.projection.is_some_and(|p| p.proj.rotates()) {
             ui.label(
                 RichText::new("Drag to turn the globe, scroll to zoom, double-click to reset.")
@@ -1587,6 +1597,8 @@ fn line_axes(ui: &mut Ui, id: PaneId, l: &mut LinePane) {
         {
             l.x_range = None;
         }
+        ui.checkbox(&mut l.legend, "Legend")
+            .on_hover_text("Show the names of the series on the plot");
         let time = super::line_view::axis_time(l);
         // What is on screen now (the last frame's ranges).
         let coord = l.shown.map(|s| s.0).unwrap_or((0.0, 1.0));

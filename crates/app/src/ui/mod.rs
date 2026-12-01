@@ -85,7 +85,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
                 if app.datasets.is_empty() && all_empty && app.panes.len() <= 1 {
                     empty::show(app, ui);
                 } else {
-                    let time_cursor = app.time_cursor();
+                    let time_cursor = app.time_cursor().and_then(|c| c.date);
                     let figure_tabs = app.figure_tab_names();
                     let mut shell = layout::Shell {
                         panes: &mut app.panes,

@@ -17,9 +17,19 @@ pub struct PaneEntry {
     pub pane: Pane,
     /// Steps (time, level) follow other linked panes.
     pub linked: bool,
-    /// The date shown when this pane's variable was opened: it moves there
-    /// once its coordinates have loaded.
-    pub adopt_time: Option<firstlook_core::cf::CalDateTime>,
+    /// The time step shown when this pane's variable was opened: it moves
+    /// there once its coordinates have loaded.
+    pub adopt_time: Option<TimeCursor>,
+}
+
+/// The time step on screen: its date when the time axis has one, and its
+/// dimension and index either way (for time axes without dates).
+#[derive(Clone, Debug)]
+pub struct TimeCursor {
+    pub date: Option<firstlook_core::cf::CalDateTime>,
+    pub dim: String,
+    pub index: usize,
+    pub len: usize,
 }
 
 pub enum Pane {
@@ -114,6 +124,9 @@ pub struct MapPane {
     pub draft: crate::ui::tools::Draft,
     /// Lines drawn for sections (source index space).
     pub transects: Vec<Transect>,
+    /// Draw the markers, areas and section lines above (where series and
+    /// slices were taken).
+    pub show_marks: bool,
     /// Cell under the last right-click (for its menu).
     pub menu_at: Option<(usize, usize)>,
     /// Detail level drawn last frame and the overview level.
@@ -265,6 +278,7 @@ impl MapPane {
             geo_target: None,
             lut: None,
             lut_dims: (usize::MAX, usize::MAX),
+            show_marks: true,
             coastlines: geographic,
             graticule: true,
             ready_ahead: 0,
@@ -710,6 +724,8 @@ pub struct LinePane {
     /// The coordinate runs up the vertical axis and the values across
     /// (e.g. for vertical profiles).
     pub swap: bool,
+    /// Show the legend (the series names) on the plot.
+    pub legend: bool,
     /// The coordinate and value ranges drawn last frame (for the controls).
     pub shown: Option<((f64, f64), (f64, f64))>,
 }
@@ -735,6 +751,7 @@ impl LinePane {
             next_color: 0,
             drawn: None,
             swap: false,
+            legend: true,
             shown: None,
         }
     }
