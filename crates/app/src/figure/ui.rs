@@ -305,12 +305,23 @@ fn fit_panel_to_map(app: &mut FirstLookApp, ui: &Ui, sel: usize) {
     if w <= 1.0 || h <= 1.0 {
         return;
     }
-    let delta = w / a - h; // points
+    // Never shorter than the vertical texts beside the map (the y label and
+    // a colorbar label on the right), which would otherwise overflow.
+    let info = pane_info(Some(pane));
+    let measure =
+        |t: &str| super::math::measure(ui.painter(), t, f.style.font, f.style.label_pt, false).x;
+    let ylab = panel.y_label.clone().unwrap_or(info.auto_y);
+    let mut tallest = measure(&ylab);
+    if matches!(bar, BarSpace::Right) {
+        let bl = panel.colorbar_label.clone().unwrap_or(info.auto_bar);
+        tallest = tallest.max(measure(&bl));
+    }
+    let delta = (w / a).max(tallest + 4.0) - h; // points
     let f = &mut app.figure.figure;
     match f.panels[sel].place {
         Place::Inset { .. } => {
             if let Place::Inset { h, .. } = &mut f.panels[sel].place {
-                *h = (*h + delta / PT_PER_CM).max(0.5);
+                *h = (((*h + delta / PT_PER_CM) * 100.0).round() / 100.0).max(0.5);
             }
         }
         Place::Cell { row, rows, .. } => {
@@ -324,7 +335,8 @@ fn fit_panel_to_map(app: &mut FirstLookApp, ui: &Ui, sel: usize) {
                 - (0..f.rows.len())
                     .map(|r| f.cell_rect(r, 0, 1, 1).height())
                     .sum::<f32>();
-            f.height_cm = (f.height_cm + grown / PT_PER_CM).clamp(2.0, 60.0);
+            f.height_cm = ((f.height_cm + grown / PT_PER_CM) * 100.0).round() / 100.0;
+            f.height_cm = f.height_cm.clamp(2.0, 60.0);
             f.rows = heights;
         }
     }
@@ -2155,6 +2167,10 @@ impl FirstLookApp {
         let new = self.instantiate_pane(&state, &ids);
         if let Some(e) = self.panes.get_mut(&new) {
             e.linked = false;
+            // A figure panel keeps its own camera.
+            if let Pane::Scene(s) = &mut e.pane {
+                s.link_view = false;
+            }
         }
         self.load_map_coords(new);
         let (row, col) = self.figure.figure.free_cell();

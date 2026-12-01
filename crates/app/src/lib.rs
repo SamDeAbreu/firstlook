@@ -1599,11 +1599,12 @@ impl FirstLookApp {
 
     /// Place a new pane next to the focused one (or as the root if none).
     fn split_beside_focused(&mut self, id: PaneId, dir: LinearDir) {
-        // A plot made from a figure panel (a section, a time series) becomes
-        // a new panel of that figure.
-        if self
-            .focused
-            .is_some_and(|f| self.figure.panel_of(f).is_some())
+        // A plot made from a figure panel (a section, a time series), or any
+        // new pane while the figure is shown, becomes a new figure panel.
+        if self.mode == Mode::Figure
+            || self
+                .focused
+                .is_some_and(|f| self.figure.panel_of(f).is_some())
         {
             self.add_figure_panel(id);
             return;
@@ -1616,6 +1617,18 @@ impl FirstLookApp {
 
     /// Replace the focused pane's content, keeping its place and link state.
     fn replace_focused(&mut self, pane: Pane) -> PaneId {
+        // In Figure mode with no panel selected, the pane becomes a new
+        // panel of the figure (not a hidden pane of the View).
+        if self.mode == Mode::Figure
+            && !self
+                .focused
+                .is_some_and(|f| self.figure.panel_of(f).is_some())
+        {
+            let id = self.add_pane(pane);
+            self.add_figure_panel(id);
+            self.focused = Some(id);
+            return id;
+        }
         let id = match self.focused.filter(|f| self.panes.contains_key(f)) {
             Some(f) => f,
             None => {
@@ -2158,6 +2171,50 @@ impl FirstLookApp {
             l.series.retain(|s| s.id != series);
         }
         self.forget_markers(&[series]);
+    }
+
+    /// Drop map and mesh markers (points, area boxes) whose series no longer
+    /// exists in any line plot, and section lines whose section no pane
+    /// shows, whichever way they went (closed, undone).
+    fn prune_markers(&mut self) {
+        let has_any = self.panes.values().any(|e| match &e.pane {
+            Pane::Map(m) => !m.markers.is_empty() || !m.areas.is_empty() || !m.transects.is_empty(),
+            Pane::Mesh(m) => !m.markers.is_empty(),
+            _ => false,
+        });
+        if !has_any {
+            return;
+        }
+        let live: std::collections::HashSet<u64> = self
+            .panes
+            .values()
+            .filter_map(|e| match &e.pane {
+                Pane::Line(l) => Some(l.series.iter().map(|s| s.id)),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let shown: std::collections::HashSet<String> = self
+            .panes
+            .values()
+            .flat_map(|e| match &e.pane {
+                Pane::Map(m) => vec![m.var.path.clone()],
+                Pane::Line(l) => l.series.iter().map(|s| s.var.path.clone()).collect(),
+                _ => vec![],
+            })
+            .collect();
+        for e in self.panes.values_mut() {
+            match &mut e.pane {
+                Pane::Map(m) => {
+                    m.markers.retain(|mk| live.contains(&mk.series));
+                    m.areas.retain(|a| live.contains(&a.series));
+                    m.transects
+                        .retain(|t| t.var.as_ref().is_none_or(|v| shown.contains(v)));
+                }
+                Pane::Mesh(m) => m.markers.retain(|mk| live.contains(&mk.series)),
+                _ => {}
+            }
+        }
     }
 
     fn forget_markers(&mut self, series: &[u64]) {
@@ -3273,6 +3330,8 @@ impl FirstLookApp {
         if let Some(Pane::Scene(s)) = self.panes.get_mut(&pane).map(|e| &mut e.pane) {
             s.camera.yaw = yaw;
         }
+        // Linked views turn with it (they show in a whole-view export).
+        self.sync_camera(pane);
     }
 
     /// Drive an animation capture: step, wait until drawn, screenshot,
@@ -3739,6 +3798,7 @@ impl eframe::App for FirstLookApp {
         #[cfg(target_arch = "wasm32")]
         let _ = frame;
         self.apply_actions();
+        self.prune_markers();
         self.observe_history(&ctx);
         self.request_series();
         self.pump_tiles();

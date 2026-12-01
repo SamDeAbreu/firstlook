@@ -326,6 +326,22 @@ fn scene_controls(
     meta: Option<&firstlook_core::DatasetMeta>,
     actions: &mut Vec<Action>,
 ) {
+    let camera_before = s.camera;
+    scene_controls_inner(ui, id, s, registry, meta, actions);
+    // Reset, Centre or typed turn-around values move linked views too.
+    if s.link_view && s.camera != camera_before {
+        actions.push(Action::SyncCamera(id));
+    }
+}
+
+fn scene_controls_inner(
+    ui: &mut Ui,
+    id: PaneId,
+    s: &mut ScenePane,
+    registry: &ColormapRegistry,
+    meta: Option<&firstlook_core::DatasetMeta>,
+    actions: &mut Vec<Action>,
+) {
     ui.label(RichText::new(s.var.display_name()).strong().size(14.5));
     ui.label(RichText::new(&s.var.path).weak().small());
     ui.add_space(4.0);

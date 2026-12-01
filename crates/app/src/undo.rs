@@ -182,7 +182,21 @@ fn carry_navigation(from: &Pane, to: &mut Pane) {
             b.geo_view = a.geo_view;
             b.geo_target = a.geo_target;
         }
-        (Pane::Line(a), Pane::Line(b)) => b.x_range = a.x_range,
+        (Pane::Line(a), Pane::Line(b)) => {
+            b.x_range = a.x_range;
+            // Series that are still there keep their ids, so the points and
+            // boxes marking them on maps stay.
+            let mut taken = vec![false; a.series.len()];
+            for s in &mut b.series {
+                let key = s.key();
+                if let Some(j) =
+                    (0..a.series.len()).find(|&j| !taken[j] && a.series[j].key() == key)
+                {
+                    taken[j] = true;
+                    s.id = a.series[j].id;
+                }
+            }
+        }
         _ => {}
     }
 }

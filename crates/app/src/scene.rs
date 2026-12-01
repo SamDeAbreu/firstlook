@@ -639,6 +639,19 @@ impl<V: Clone> StepCache<V> {
         self.entries.clear();
         self.bytes = 0;
     }
+
+    /// Drop the steps whose key matches.
+    pub fn remove_where(&mut self, drop: impl Fn(&str) -> bool) {
+        let mut freed = 0;
+        self.entries.retain(|(k, _, b)| {
+            let d = drop(k);
+            if d {
+                freed += *b;
+            }
+            !d
+        });
+        self.bytes -= freed;
+    }
 }
 
 /// A scene read in flight.
@@ -1194,6 +1207,10 @@ mod tests {
         cache.insert("c".into(), v, b);
         assert!(cache.contains("a") && cache.contains("c") && !cache.contains("b"));
         assert_eq!(cache.bytes(), 2 * bytes);
+        // A redefined variable's steps go, the rest stay.
+        cache.remove_where(|k| k == "a");
+        assert!(!cache.contains("a") && cache.contains("c"));
+        assert_eq!(cache.bytes(), bytes);
     }
 
     #[test]

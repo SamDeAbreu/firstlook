@@ -124,6 +124,18 @@ impl FirstLookApp {
         self.figure.item = None;
     }
 
+    /// The panes shown by figure panels, in every tab.
+    pub(crate) fn figure_pane_ids(&self) -> std::collections::HashSet<crate::panes::PaneId> {
+        let mut ids: std::collections::HashSet<_> =
+            self.figure.figure.panels.iter().map(|p| p.pane).collect();
+        for t in &self.figure_tabs {
+            if let Some(f) = t.figure() {
+                ids.extend(f.panels.iter().map(|p| p.pane));
+            }
+        }
+        ids
+    }
+
     /// Whether the active figure has nothing on it.
     pub(crate) fn figure_is_empty(&self) -> bool {
         let f = &self.figure.figure;
@@ -190,8 +202,54 @@ pub fn strip(app: &mut FirstLookApp, ui: &mut Ui) {
     if let Some(i) = switch {
         app.figure_tab_switch(i);
     }
+    // Closing a figure with something on it asks first: its panels are
+    // dropped, and closing cannot be undone.
+    let confirm_id = ui.scope_id().with("figure_tab_close_confirm");
     if let Some(i) = close {
-        app.figure_tab_close(i);
+        let has_content = if i == app.figure_tab {
+            !app.figure_is_empty()
+        } else {
+            app.figure_tabs[i].figure().is_some_and(|f| {
+                !f.panels.is_empty() || !f.texts.is_empty() || !f.arrows.is_empty()
+            })
+        };
+        if has_content {
+            ui.data_mut(|d| d.insert_temp(confirm_id, i));
+        } else {
+            app.figure_tab_close(i);
+        }
+    }
+    if let Some(i) = ui.data(|d| d.get_temp::<usize>(confirm_id)) {
+        let name = app
+            .figure_tabs
+            .get(i)
+            .map(|t| t.name.clone())
+            .unwrap_or_default();
+        let mut decided = None;
+        egui::Window::new("Close figure")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 120.0])
+            .show(ui.ctx(), |ui| {
+                ui.label(format!(
+                    "Close {name}? Its panels, text and arrows are removed, and this cannot be undone. Save it first (File → Figure → Save figure…) to keep it."
+                ));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("Close figure").strong()).clicked() {
+                        decided = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        decided = Some(false);
+                    }
+                });
+            });
+        if let Some(yes) = decided {
+            ui.data_mut(|d| d.remove::<usize>(confirm_id));
+            if yes {
+                app.figure_tab_close(i);
+            }
+        }
     }
     if new {
         app.figure_tab_new();

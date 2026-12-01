@@ -501,6 +501,11 @@ impl FirstLookApp {
         if let Some(ds) = self.datasets.iter_mut().find(|d| d.id == dataset) {
             ds.meta = ds.source.metadata();
         }
+        // A variable may have been redefined under the same name: cached 3-D
+        // and mesh steps of this file may be stale.
+        let prefix = format!("{dataset}|");
+        self.scene_cache.remove_where(|k| k.starts_with(&prefix));
+        self.mesh_steps.remove_where(|k| k.starts_with(&prefix));
     }
 }
 

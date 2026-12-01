@@ -543,11 +543,15 @@ impl FirstLookApp {
             return;
         }
         let state = p.state;
-        // Replace the current panes.
-        for e in self.panes.values() {
-            crate::cancel_pane(&e.pane);
-        }
-        self.panes.clear();
+        // Replace the View's panes; the figures (in every tab) keep theirs.
+        let keep = self.figure_pane_ids();
+        self.panes.retain(|id, e| {
+            let k = keep.contains(id);
+            if !k {
+                crate::cancel_pane(&e.pane);
+            }
+            k
+        });
         self.maximized = None;
         let mut pane_ids = Vec::with_capacity(state.panes.len());
         for ps in &state.panes {
