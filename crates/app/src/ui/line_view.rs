@@ -448,7 +448,16 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
         && !ctx.exporting
     {
         let xv = f.coord_at(ptr);
-        let [h0, h1] = f.across(xv);
+        // The readout names the sample it reports (of the first visible
+        // series), not the pointer's in-between coordinate.
+        let shown_x = p
+            .series
+            .iter()
+            .zip(&xs_cache)
+            .filter(|(s, _)| s.visible && s.values().is_some())
+            .find_map(|(_, xs)| nearest(xs, xv).map(|i| xs[i]))
+            .unwrap_or(xv);
+        let [h0, h1] = f.across(shown_x);
         painter.line_segment([h0, h1], Stroke::new(1.0, weak));
         let mut lines: Vec<(Color32, String)> = Vec::new();
         let mut readout = HoverReadout::default();
@@ -480,7 +489,7 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
                 readout.value_text = vt;
             }
         }
-        let head = format_x(tx.as_ref(), xv, step / 4.0);
+        let head = format_x(tx.as_ref(), shown_x, step / 4.0);
         readout.coords.push(("x".into(), head.clone()));
         hover_box(
             &painter,

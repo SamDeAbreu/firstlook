@@ -2891,7 +2891,14 @@ impl FirstLookApp {
         if self.playback.take().is_some() {
             return;
         }
-        let Some(pane) = self.focused.or_else(|| self.panes.keys().next().copied()) else {
+        // With nothing focused, play a View pane, and only in View: in
+        // Figure mode it would animate a pane that is not on screen.
+        let fallback = || {
+            (self.mode == Mode::View)
+                .then(|| self.view_pane_ids().into_iter().min())
+                .flatten()
+        };
+        let Some(pane) = self.focused.or_else(fallback) else {
             return;
         };
         let dim = match self.panes.get(&pane).map(|e| &e.pane) {

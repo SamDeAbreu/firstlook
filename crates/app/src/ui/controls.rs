@@ -32,6 +32,8 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
         Some(Pane::Scene(s)) => app.dataset(s.dataset).map(|d| d.meta.clone()),
         _ => None,
     };
+    // A figure panel's legend is set on the page ("Legend" under the panel).
+    let in_figure = app.figure.panel_of(id).is_some();
     let annotations = &mut app.annotations;
     let Some(entry) = app.panes.get_mut(&id) else {
         return;
@@ -53,7 +55,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
             view(m, &mut app.settings, ui);
             map_info(m, ui);
         }
-        Pane::Line(l) => line_controls(ui, id, l, &mut actions),
+        Pane::Line(l) => line_controls(ui, id, l, in_figure, &mut actions),
         Pane::Scene(s) => scene_controls(ui, id, s, &registry, meta.as_deref(), &mut actions),
         Pane::Mesh(m) => mesh_controls(ui, id, m, &registry, &mut actions),
         Pane::Empty => {
@@ -1418,10 +1420,16 @@ fn map_info(m: &MapPane, ui: &mut Ui) {
     });
 }
 
-fn line_controls(ui: &mut Ui, id: PaneId, l: &mut LinePane, actions: &mut Vec<Action>) {
+fn line_controls(
+    ui: &mut Ui,
+    id: PaneId,
+    l: &mut LinePane,
+    in_figure: bool,
+    actions: &mut Vec<Action>,
+) {
     ui.label(RichText::new("Line plot").strong().size(14.5));
     ui.add_space(4.0);
-    line_axes(ui, id, l);
+    line_axes(ui, id, l, in_figure);
     section(ui, "Series", true, |ui| {
         if l.series.is_empty() {
             ui.label(RichText::new("Click a map to add the time series at a point, use the box or polygon tool for an area mean, right-click a map point for a profile, or right-click a variable → Add as a line series.").weak());
@@ -1588,7 +1596,7 @@ pub(crate) fn range_fields(
 }
 
 /// Swap the axes and type the limits of a line plot.
-fn line_axes(ui: &mut Ui, id: PaneId, l: &mut LinePane) {
+fn line_axes(ui: &mut Ui, id: PaneId, l: &mut LinePane, in_figure: bool) {
     section(ui, "Axes", true, |ui| {
         if ui
             .checkbox(&mut l.swap, "Swap axes")
@@ -1597,8 +1605,10 @@ fn line_axes(ui: &mut Ui, id: PaneId, l: &mut LinePane) {
         {
             l.x_range = None;
         }
-        ui.checkbox(&mut l.legend, "Legend")
-            .on_hover_text("Show the names of the series on the plot");
+        if !in_figure {
+            ui.checkbox(&mut l.legend, "Legend")
+                .on_hover_text("Show the names of the series on the plot");
+        }
         let time = super::line_view::axis_time(l);
         // What is on screen now (the last frame's ranges).
         let coord = l.shown.map(|s| s.0).unwrap_or((0.0, 1.0));

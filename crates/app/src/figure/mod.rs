@@ -605,8 +605,59 @@ impl Figure {
         (self.rows.len() - 1, 0)
     }
 
-    /// Keep cell panels inside the grid after rows or columns are removed.
+    /// Put panel `i`, moved or resized from `old`, where it now says. A
+    /// panel already there trades places with it; when trading cannot work
+    /// (several panels in the way, or the two spots overlap) it stays at
+    /// `old`. Cell panels never overlap.
+    pub fn settle_cell(&mut self, i: usize, old: Place) {
+        let new = self.panels[i].place;
+        if new == old {
+            return;
+        }
+        let hits: Vec<usize> = (0..self.panels.len())
+            .filter(|&j| j != i && cells_overlap(&self.panels[j].place, &new))
+            .collect();
+        match hits.as_slice() {
+            [] => {}
+            [j] if !cells_overlap(&old, &new) => self.panels[*j].place = old,
+            _ => self.panels[i].place = old,
+        }
+    }
+
+    /// Keep cell panels inside the grid after rows or columns are removed;
+    /// one pushed onto another's cell moves to a free cell (rows are added
+    /// when needed).
     pub fn clamp_places(&mut self) {
+        let before: Vec<Place> = self.panels.iter().map(|p| p.place).collect();
+        self.clamp_into_grid();
+        // Panels that did not move keep their cells; moved ones give way.
+        let moved: Vec<usize> = (0..self.panels.len())
+            .filter(|&i| self.panels[i].place != before[i])
+            .collect();
+        for i in moved {
+            let place = self.panels[i].place;
+            let clash = (0..self.panels.len())
+                .any(|j| j != i && cells_overlap(&self.panels[j].place, &place));
+            if clash {
+                // Out of the way while looking for a free cell.
+                self.panels[i].place = Place::Inset {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 1.0,
+                };
+                let (row, col) = self.free_cell();
+                self.panels[i].place = Place::Cell {
+                    row,
+                    col,
+                    rows: 1,
+                    cols: 1,
+                };
+            }
+        }
+    }
+
+    fn clamp_into_grid(&mut self) {
         let (nr, nc) = (self.rows.len().max(1), self.cols.len().max(1));
         for p in &mut self.panels {
             if let Place::Cell {
@@ -1085,6 +1136,27 @@ pub fn draw_arrow(
     }
 }
 
+/// Whether two cell places share a cell (insets never do).
+fn cells_overlap(a: &Place, b: &Place) -> bool {
+    match (*a, *b) {
+        (
+            Place::Cell {
+                row: r0,
+                col: c0,
+                rows: h0,
+                cols: w0,
+            },
+            Place::Cell {
+                row: r1,
+                col: c1,
+                rows: h1,
+                cols: w1,
+            },
+        ) => r0 < r1 + h1 && r1 < r0 + h0 && c0 < c1 + w1 && c1 < c0 + w0,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1145,6 +1217,39 @@ mod tests {
         assert_eq!(f.free_cell(), (1, 0));
         assert_eq!(f.rows.len(), 2);
         assert!((f.height_cm - 2.0 * h).abs() < 1e-4);
+    }
+
+    fn cell(row: usize, col: usize, rows: usize, cols: usize) -> Place {
+        Place::Cell {
+            row,
+            col,
+            rows,
+            cols,
+        }
+    }
+
+    #[test]
+    fn cell_panels_never_overlap() {
+        let mut f = Figure {
+            cols: vec![1.0, 1.0],
+            ..Default::default()
+        };
+        f.panels.push(Panel::at(1, cell(0, 0, 1, 1)));
+        f.panels.push(Panel::at(2, cell(0, 1, 1, 1)));
+        // Typed onto the other panel's cell: they trade places.
+        f.panels[0].place = cell(0, 1, 1, 1);
+        f.settle_cell(0, cell(0, 0, 1, 1));
+        assert_eq!(f.panels[1].place, cell(0, 0, 1, 1));
+        // Spanning over the other (the spots overlap): refused.
+        f.panels[1].place = cell(0, 0, 1, 2);
+        f.settle_cell(1, cell(0, 0, 1, 1));
+        assert_eq!(f.panels[1].place, cell(0, 0, 1, 1));
+        // One column fewer: the panel pushed onto the other gets a new row.
+        f.cols.pop();
+        f.clamp_places();
+        assert_eq!(f.panels[1].place, cell(0, 0, 1, 1));
+        assert_eq!(f.panels[0].place, cell(1, 0, 1, 1));
+        assert_eq!(f.rows.len(), 2);
     }
 
     #[test]

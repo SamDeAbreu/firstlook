@@ -1871,6 +1871,7 @@ fn panel_section(app: &mut FirstLookApp, ui: &mut Ui, sel: usize) {
     let mut share: Option<usize> = None;
     let f = &mut app.figure.figure;
     ui.label(RichText::new(format!("Panel {letter}")).strong());
+    let old_place = f.panels[sel].place;
     let p = &mut f.panels[sel];
     match &mut p.place {
         Place::Cell {
@@ -2041,6 +2042,13 @@ fn panel_section(app: &mut FirstLookApp, ui: &mut Ui, sel: usize) {
         && let Some(Pane::Line(l)) = app.panes.get_mut(&pane_id).map(|e| &mut e.pane)
     {
         series_controls(ui, l);
+    }
+    // A typed row/column/span onto another panel trades places with it.
+    let f = &mut app.figure.figure;
+    if matches!(old_place, Place::Cell { .. })
+        && matches!(f.panels.get(sel).map(|p| p.place), Some(Place::Cell { .. }))
+    {
+        f.settle_cell(sel, old_place);
     }
     if to_inset {
         let f = &mut app.figure.figure;
