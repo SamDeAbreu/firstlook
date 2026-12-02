@@ -199,6 +199,21 @@ impl FirstLookApp {
 
     /// Each frame: open files queued for connections that just came up.
     pub(crate) fn remote_tick(&mut self) {
+        // A connection that came back: read again what failed while it was
+        // down (and clear the "agent closed connection" messages).
+        let up: std::collections::HashSet<u64> = self
+            .remotes
+            .iter()
+            .filter(|c| matches!(c.state(), ConnState::Connected))
+            .map(|c| c.id)
+            .collect();
+        let back = up
+            .iter()
+            .any(|id| !self.connected.contains(id) && self.browsed.contains(id));
+        self.connected = up;
+        if back {
+            self.retry_failed_reads();
+        }
         if let Some((target, path)) = self.pending_remote_open.clone()
             && let Some(c) = self.remotes.iter().find(|c| c.profile.target == target)
         {

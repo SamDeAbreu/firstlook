@@ -461,6 +461,9 @@ pub struct FirstLookApp {
     pub(crate) pending_remote_open: Option<(String, String)>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) browsed: Vec<u64>,
+    /// Connections that were up last frame (to see them come back).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) connected: std::collections::HashSet<u64>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) egui_ctx: egui::Context,
     window_title: String,
@@ -611,6 +614,8 @@ impl FirstLookApp {
             pending_remote_open: None,
             #[cfg(not(target_arch = "wasm32"))]
             browsed: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            connected: Default::default(),
             egui_ctx: cc.egui_ctx.clone(),
             window_title: String::new(),
         };
@@ -1980,7 +1985,18 @@ impl FirstLookApp {
                 #[cfg(not(target_arch = "wasm32"))]
                 Msg::Dir { conn, result } => self.on_dir(conn, result),
                 Msg::Tile { key, result } => match result {
-                    Ok((tile, ms)) => self.store.insert(tile, ms),
+                    Ok((tile, ms)) => {
+                        // The slice reads again (e.g. after a reconnect):
+                        // drop the old failure message.
+                        for en in self.panes.values_mut() {
+                            if let Pane::Map(m) = &mut en.pane
+                                && m.plane() == tile.key.plane
+                            {
+                                m.error = None;
+                            }
+                        }
+                        self.store.insert(tile, ms)
+                    }
                     Err(e) => {
                         self.store.failed(&key);
                         for en in self.panes.values_mut() {
@@ -3892,6 +3908,35 @@ impl FirstLookApp {
                 _ => None,
             });
         }
+    }
+
+    /// Forget failed reads so they are tried again (a connection is back).
+    /// Maps retry their tiles by themselves; the rest wait for this.
+    pub(crate) fn retry_failed_reads(&mut self) {
+        for e in self.panes.values_mut() {
+            match &mut e.pane {
+                Pane::Map(m) => m.error = None,
+                Pane::Scene(s) if s.error.is_some() => {
+                    s.error = None;
+                    s.data_key = None;
+                    s.loading = None;
+                }
+                Pane::Mesh(m) if m.error.is_some() => {
+                    m.error = None;
+                    m.values_key = None;
+                    m.loading = None;
+                }
+                Pane::Line(l) => {
+                    for s in &mut l.series {
+                        if matches!(s.state, Some(SeriesState::Failed { .. })) {
+                            s.state = None;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.egui_ctx.request_repaint();
     }
 
     /// The panes in the View layout (not those only on a figure).
