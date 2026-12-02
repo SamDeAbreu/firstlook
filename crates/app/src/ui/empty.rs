@@ -88,6 +88,16 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
     }
 }
 
+/// A card's border: stronger in light mode, where the cards are close to
+/// the background.
+fn card_border(v: &egui::Visuals) -> Stroke {
+    if v.dark_mode {
+        Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color)
+    } else {
+        Stroke::new(1.2, Color32::from_gray(178))
+    }
+}
+
 /// A large clickable card with an icon, a title and a line or two of text.
 fn card(
     ui: &mut Ui,
@@ -113,7 +123,7 @@ fn card(
     let stroke = if hot {
         Stroke::new(1.5, accent)
     } else {
-        Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color)
+        card_border(&v)
     };
     let p = ui.painter();
     p.rect(rect, 10.0, fill, stroke, egui::StrokeKind::Inside);
@@ -205,7 +215,7 @@ fn recent(ui: &mut Ui, recent: &[String]) -> Option<String> {
         rect,
         10.0,
         v.widgets.inactive.weak_bg_fill,
-        Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color),
+        card_border(&v),
         egui::StrokeKind::Inside,
     );
     for (i, p) in rows.iter().enumerate() {
