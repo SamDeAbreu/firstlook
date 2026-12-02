@@ -101,7 +101,7 @@ fn time_coordinates_decode() {
     assert_eq!(coord.format_index(0, true), "2000-01-01");
     assert_eq!(coord.format_index(2, true), "2000-03-04"); // day 62 in noleap
     let lat = read_coord(src.as_ref(), &meta, &cf.dims[1]).unwrap();
-    assert_eq!(lat.format_index(0, true), "-85 °N");
+    assert_eq!(lat.format_index(0, true), "85 °S");
 }
 
 #[test]

@@ -115,6 +115,15 @@ impl Coord {
         }
         let s = format_number(x, self.step().abs());
         match (&self.dim.units, with_units) {
+            // South and west of zero: 85 °S, not -85 °N.
+            (Some(u), true) if x < 0.0 && matches!(short_units(u), "°N" | "°E") => {
+                let hemi = if short_units(u) == "°N" {
+                    "°S"
+                } else {
+                    "°W"
+                };
+                format!("{} {hemi}", format_number(-x, self.step().abs()))
+            }
             (Some(u), true) => format!("{s} {}", short_units(u)),
             _ => s,
         }
@@ -352,6 +361,8 @@ mod tests {
         assert_eq!(format_data_value(f64::NAN), "missing");
         assert_eq!(format_data_value(1.5e-7), "1.5000e-7");
         let c = coord(vec![-10.0, 0.0, 10.0]);
-        assert_eq!(c.format_index(0, true), "-10 °N");
+        assert_eq!(c.format_index(0, true), "10 °S");
+        assert_eq!(c.format_index(2, true), "10 °N");
+        assert_eq!(c.format_index(0, false), "-10");
     }
 }
