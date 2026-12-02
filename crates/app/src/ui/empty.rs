@@ -123,7 +123,7 @@ fn card(
     let stroke = if hot {
         Stroke::new(1.5, accent)
     } else {
-        card_border(&v)
+        card_border(v)
     };
     let p = ui.painter();
     p.rect(rect, 10.0, fill, stroke, egui::StrokeKind::Inside);
