@@ -93,7 +93,7 @@ Everything FirstLook does, and how. For installing it see [INSTALL.md](INSTALL.m
   - If the cluster has no FirstLook, or an older version, the app offers to upload its Linux build to `~/.local/bin` (no root needed). Client and agent check each other's protocol version.
   - A remote file browser opens on your home directory. Remote files carry a host badge in the Data panel. Open `ssh://host/path/file.nc` from the path bar, or reopen from **File → View → Recent**.
   - Only tiles and series cross the network, compressed (LZ4 with float byte-shuffling, typically half the raw size). The agent builds tiles with its own block cache next to the data, and the data is never copied to your machine.
-  - The bottom bar shows the host and round-trip time; the **Remote** menu shows the compute node and Slurm job. The app pings every 5 s and reconnects automatically (with backoff) after a dropped connection or a restarted job. Open files re-attach, and a job that hit its time limit or was preempted is reported as such.
+  - The bottom bar shows what the connection is doing (logging in, waiting in the Slurm queue, installing, reconnecting, or why it failed), then the host and round-trip time once connected; the **Remote** menu shows the compute node and Slurm job. The app pings every 5 s and reconnects automatically (with backoff) after a dropped connection or a restarted job. Open files re-attach, and a job that hit its time limit or was preempted is reported as such.
 - **Derived variables** (right-click a variable → **Derive from …**, or **+ Derive** at the top of the Data panel):
 
   ![The Derive dialog](screenshots/m4-derive-dialog.png)
@@ -188,4 +188,4 @@ firstlook serve ~/data/run1 ~/data/obs.nc # show these in a web browser (prints 
 | New, open or save a figure | **File → Figure → New figure / Open figure… / Save figure…**; tabs above the figure toolbar |
 | Delete a figure panel, text or arrow | Select it and press Delete (or Backspace) |
 | Connect to a cluster | **Remote** in the top bar → **Connect to remote…** |
-| Browse remote files | **File → View → Open remote…**, or click the connection in the status bar → **Browse files** (opens by itself after connecting) |
+| Browse remote files | **Open remote** on the start page, **File → View → Open remote…**, or click the connection in the status bar → **Browse files** (opens by itself after connecting) |

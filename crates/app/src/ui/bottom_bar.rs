@@ -52,12 +52,14 @@ fn timeline(app: &mut FirstLookApp, ui: &mut Ui) {
         _ => None,
     };
     let Some((d, idx, coord)) = info else {
-        let title = app
-            .panes
-            .get(&id)
-            .map(|e| e.pane.title())
-            .unwrap_or_default();
-        ui.label(RichText::new(title).weak());
+        // No steps: the pane's name (nothing for an empty pane).
+        let title = match app.panes.get(&id).map(|e| &e.pane) {
+            Some(Pane::Empty) | None => String::new(),
+            Some(p) => p.title(),
+        };
+        if !title.is_empty() {
+            ui.label(RichText::new(title).weak());
+        }
         return;
     };
     let n = coord.len();

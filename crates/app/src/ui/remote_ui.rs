@@ -125,7 +125,16 @@ pub fn status(app: &mut FirstLookApp, ui: &mut Ui) {
                         t
                     })
                     .unwrap_or_else(|| c.label()),
-                _ => format!("{} …", c.label()),
+                // What it is doing now (logging in, the Slurm queue,
+                // installing, reconnecting), cut to fit the bar.
+                _ => {
+                    let t = format!("{}: {text}", c.label());
+                    if t.chars().count() > 72 {
+                        format!("{}…", t.chars().take(71).collect::<String>())
+                    } else {
+                        t
+                    }
+                }
             };
             if app.remotes.len() > 1 {
                 short.push_str(&format!(" +{}", app.remotes.len() - 1));
@@ -138,6 +147,18 @@ pub fn status(app: &mut FirstLookApp, ui: &mut Ui) {
         .add(egui::Button::new(RichText::new(short).small()).frame(false))
         .on_hover_text(format!("{long}\nClick for connection options"));
     dot(ui, col);
+    let busy = app.remotes.first().is_some_and(|c| {
+        matches!(
+            c.state(),
+            ConnState::Working(_)
+                | ConnState::Uploading(_)
+                | ConnState::Slurm(_)
+                | ConnState::Reconnecting { .. }
+        )
+    });
+    if busy {
+        ui.add(egui::Spinner::new().size(12.0));
+    }
     if app.remotes.is_empty() {
         if resp.clicked() {
             app.show_connect = true;
