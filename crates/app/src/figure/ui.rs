@@ -264,9 +264,16 @@ fn data_rect(
 }
 
 /// Width / height of what a map shows: a grid map with a locked aspect,
-/// its saved extent or the whole grid; a projected map, the whole map's
-/// outline (so the colorbar matches its height). `None` for other panes.
+/// its saved extent or the whole grid; a projected map, a globe or a mesh,
+/// the whole map's outline (so the colorbar matches its height). `None`
+/// for other panes.
 fn map_aspect(pane: &Pane, view: Option<PanelView>) -> Option<f32> {
+    if let Pane::Mesh(m) = pane {
+        m.geom.as_ref()?;
+        let [x0, y0, x1, y1] = m.bounds();
+        let a = (x1 - x0) / (y1 - y0).max(1e-30);
+        return (a.is_finite() && a > 0.0).then_some(a as f32);
+    }
     let Pane::Map(m) = pane else { return None };
     if !m.coords_loaded {
         return None;
@@ -306,16 +313,12 @@ fn fit_panel_to_map(app: &mut FirstLookApp, ui: &Ui, sel: usize) {
     let Some(a) = map_aspect(pane, panel.view) else {
         return;
     };
-    // The data area without the aspect fitting, in page points.
-    let bar = if has_colorbar(pane) && panel.colorbar {
-        if panel.colorbar_below {
-            BarSpace::Below
-        } else {
-            BarSpace::Right
-        }
-    } else {
-        BarSpace::None
-    };
+    // The data area without the aspect fitting, in page points (with the
+    // room kept for its own or a shared colorbar, as when drawn).
+    let bar = bar_spaces_for(app, f)
+        .get(sel)
+        .copied()
+        .unwrap_or(BarSpace::None);
     let prect = f.panel_rect(panel);
     let title = if panel.title.is_empty() {
         0.0
@@ -341,7 +344,8 @@ fn fit_panel_to_map(app: &mut FirstLookApp, ui: &Ui, sel: usize) {
         |t: &str| super::math::measure(ui.painter(), t, f.style.font, f.style.label_pt, false).x;
     let ylab = panel.y_label.clone().unwrap_or(info.auto_y);
     let mut tallest = measure(&ylab);
-    if matches!(bar, BarSpace::Right) {
+    // (A shared bar spans its group, so one panel need not hold its label.)
+    if matches!(bar, BarSpace::Right) && f.bar_of(sel).is_none() {
         let bl = panel.colorbar_label.clone().unwrap_or(info.auto_bar);
         tallest = tallest.max(measure(&bl));
     }
@@ -1934,6 +1938,13 @@ fn panel_section(app: &mut FirstLookApp, ui: &mut Ui, sel: usize) {
         .map(|k| fmt.apply(k))
         .unwrap_or_default();
     let bar = app.figure.figure.bar_of(sel);
+    // A shared bar is labelled after the group's first panel.
+    let shared_auto = bar
+        .and_then(|b| app.figure.figure.bars[b].panels.first())
+        .and_then(|&i| app.figure.figure.panels.get(i))
+        .and_then(|p| app.panes.get(&p.pane))
+        .map(|e| bar_label(&e.pane))
+        .unwrap_or_default();
     let mut remove = false;
     let mut to_inset = false;
     let mut reset = false;
@@ -2049,7 +2060,7 @@ fn panel_section(app: &mut FirstLookApp, ui: &mut Ui, sel: usize) {
                     ui.radio_value(&mut sb.below, true, "Below");
                 });
                 egui::Grid::new("fig_sbar").num_columns(2).show(ui, |ui| {
-                    label_field(ui, "Label", &mut sb.label, &info.auto_bar);
+                    label_field(ui, "Label", &mut sb.label, &shared_auto);
                 });
                 ui.label(
                     RichText::new("Colors and limits follow the first panel of the group.")

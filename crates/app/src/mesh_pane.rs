@@ -148,6 +148,17 @@ impl MeshPane {
 
     /// The extent of the cells in plane coordinates, fitted to `rect`.
     pub fn fit(&self, rect: egui::Rect) -> crate::panes::GeoView {
+        let [x0, y0, x1, y1] = self.bounds();
+        let (w, h) = (rect.width().max(1.0) as f64, rect.height().max(1.0) as f64);
+        crate::panes::GeoView {
+            center: [(x0 + x1) / 2.0, (y0 + y1) / 2.0],
+            scale: ((x1 - x0) / w).max((y1 - y0) / h) * 1.08,
+        }
+    }
+
+    /// The cells' extent on the projected plane: [x0, y0, x1, y1] (the
+    /// projection's whole extent until the geometry has loaded).
+    pub fn bounds(&self) -> [f64; 4] {
         let p = &self.projection;
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         if let Some(g) = &self.geom {
@@ -166,11 +177,7 @@ impl MeshPane {
             let e = p.extent();
             (x0, y0, x1, y1) = (e[0], e[1], e[2], e[3]);
         }
-        let (w, h) = (rect.width().max(1.0) as f64, rect.height().max(1.0) as f64);
-        crate::panes::GeoView {
-            center: [(x0 + x1) / 2.0, (y0 + y1) / 2.0],
-            scale: ((x1 - x0) / w).max((y1 - y0) / h) * 1.08,
-        }
+        [x0, y0, x1, y1]
     }
 }
 
