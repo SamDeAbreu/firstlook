@@ -42,7 +42,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
     let has_content = !matches!(
         app.focused_pane().map(|e| &e.pane),
         None | Some(crate::panes::Pane::Empty)
-    ) || app.panes.len() > 1;
+    ) || app.view_pane_ids().len() > 1;
     if (has_content || figure_mode) && app.settings.show_controls {
         egui::Panel::right("firstlook_controls")
             .resizable(true)
@@ -83,6 +83,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
                 } else {
                     let time_cursor = app.time_cursor().and_then(|c| c.date);
                     let figure_tabs = app.figure_tab_names();
+                    let view_panes = app.view_pane_ids();
                     let mut shell = layout::Shell {
                         panes: &mut app.panes,
                         store: &mut app.store,
@@ -108,6 +109,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
                             .collect(),
                         time_cursor,
                         figure_tabs,
+                        view_panes,
                     };
                     app.tree.ui(&mut shell, ui);
                 }

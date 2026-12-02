@@ -2116,8 +2116,11 @@ impl FirstLookApp {
     }
 
     fn close_pane(&mut self, p: PaneId) {
-        if self.panes.len() <= 1 {
-            // Keep one pane: just empty it.
+        // `panes` also holds figure panels' panes; only the View layout's
+        // count here.
+        let in_view = self.in_view_layout(p);
+        if in_view && self.view_pane_ids().len() <= 1 {
+            // Keep one View pane: just empty it.
             if let Some(e) = self.panes.get_mut(&p) {
                 cancel_pane(&e.pane);
                 e.pane = Pane::Empty;
@@ -2157,7 +2160,10 @@ impl FirstLookApp {
         }
         ui::layout::remove(&mut self.tree, p);
         if self.focused == Some(p) {
-            self.focused = self.panes.keys().min().copied();
+            self.focused = self.view_pane_ids().into_iter().min();
+        }
+        if self.maximized == Some(p) {
+            self.maximized = None;
         }
     }
 
@@ -3558,7 +3564,7 @@ impl FirstLookApp {
 
     /// Show only `pane`, or restore every pane if it is already maximized.
     pub(crate) fn toggle_maximize(&mut self, pane: PaneId) {
-        if self.maximized == Some(pane) || !self.panes.contains_key(&pane) {
+        if self.maximized == Some(pane) || !self.in_view_layout(pane) {
             ui::layout::restore(&mut self.tree);
             self.maximized = None;
         } else {
@@ -3851,9 +3857,6 @@ impl eframe::App for FirstLookApp {
 }
 
 impl FirstLookApp {
-    /// Selection belongs to a mode. Switching mode (by any route) clears the
-    /// figure selection; in View, focus is always a pane of the View layout,
-    /// so the Data panel never replaces a figure panel's pane.
     /// Whether anything is open: a file, a plot, or a figure. Before that
     /// the start page shows, without the View and Figure tabs.
     pub(crate) fn has_content(&self) -> bool {
@@ -3864,6 +3867,9 @@ impl FirstLookApp {
             || self.figure_tabs.len() > 1
     }
 
+    /// Selection belongs to a mode. Switching mode (by any route) clears the
+    /// figure selection; in View, focus is always a pane of the View layout,
+    /// so the Data panel never replaces a figure panel's pane.
     fn check_mode_focus(&mut self) {
         if self.mode != self.last_mode {
             self.last_mode = self.mode;
@@ -3879,6 +3885,18 @@ impl FirstLookApp {
                 _ => None,
             });
         }
+    }
+
+    /// The panes in the View layout (not those only on a figure).
+    pub(crate) fn view_pane_ids(&self) -> Vec<PaneId> {
+        self.tree
+            .tiles
+            .iter()
+            .filter_map(|(_, t)| match t {
+                egui_tiles::Tile::Pane(p) => Some(*p),
+                _ => None,
+            })
+            .collect()
     }
 
     fn in_view_layout(&self, pane: PaneId) -> bool {

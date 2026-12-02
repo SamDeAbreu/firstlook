@@ -79,7 +79,16 @@ pub fn format_coord(coord: &Coord, v: f64, hemi: bool) -> String {
     }
 }
 
-fn pill(painter: &Painter, pos: Pos2, anchor: Align2, text: &str, dark: bool) -> Rect {
+/// A tick label on a rounded backing, shifted inward so it never hangs past
+/// `bounds` (end ticks sit right on the pane edge and would be cut off).
+fn pill(
+    painter: &Painter,
+    bounds: Rect,
+    pos: Pos2,
+    anchor: Align2,
+    text: &str,
+    dark: bool,
+) -> Rect {
     let font = FontId::proportional(11.0);
     let color = if dark {
         Color32::from_rgb(0xC9, 0xCC, 0xD0)
@@ -88,10 +97,26 @@ fn pill(painter: &Painter, pos: Pos2, anchor: Align2, text: &str, dark: bool) ->
     };
     let galley = painter.layout_no_wrap(text.to_string(), font, color);
     let size = galley.size() + vec2(8.0, 3.0);
-    let rect = anchor.anchor_size(pos, size);
+    let rect = keep_inside(anchor.anchor_size(pos, size), bounds.shrink(1.0));
     painter.rect_filled(rect, 4.0, theme::pill_fill(dark));
     painter.galley(rect.min + vec2(4.0, 1.5), galley, color);
     rect
+}
+
+/// Moves `r` (without resizing) so it lies inside `bounds` where it fits.
+fn keep_inside(r: Rect, bounds: Rect) -> Rect {
+    let mut d = vec2(0.0, 0.0);
+    if r.left() < bounds.left() {
+        d.x = bounds.left() - r.left();
+    } else if r.right() > bounds.right() {
+        d.x = bounds.right() - r.right();
+    }
+    if r.top() < bounds.top() {
+        d.y = bounds.top() - r.top();
+    } else if r.bottom() > bounds.bottom() {
+        d.y = bounds.bottom() - r.bottom();
+    }
+    r.translate(d)
 }
 
 /// Ticks at multiples of degree-friendly steps (…, 10, 15, 30, 45, 60, 90).
@@ -341,7 +366,7 @@ pub fn draw(painter: &Painter, m: &Mapping, spec: &AxesSpec, dark: bool) {
         if *x - w < last_right {
             continue;
         }
-        let r = pill(painter, pos2(*x, x_y), x_anchor, label, dark);
+        let r = pill(painter, rect, pos2(*x, x_y), x_anchor, label, dark);
         last_right = r.right();
     }
     let outside_left = vis.left() - rect.left() > 64.0;
@@ -356,7 +381,7 @@ pub fn draw(painter: &Painter, m: &Mapping, spec: &AxesSpec, dark: bool) {
         if *y + 10.0 > last_top {
             continue;
         }
-        let r = pill(painter, pos2(y_x, *y), y_anchor, label, dark);
+        let r = pill(painter, rect, pos2(y_x, *y), y_anchor, label, dark);
         last_top = r.top();
         label_w = label_w.max(r.width());
     }
@@ -368,6 +393,7 @@ pub fn draw(painter: &Painter, m: &Mapping, spec: &AxesSpec, dark: bool) {
     };
     pill(
         painter,
+        rect,
         pos2(vis.center().x, x_title_y),
         Align2::CENTER_TOP.flip_y_if(!below),
         &spec.x.dim.label(),
@@ -491,5 +517,26 @@ mod tests {
         let t = nice_ticks(0.1, 0.35, 3);
         assert_eq!(t, vec![0.1, 0.2, 0.3]);
         assert!(nice_ticks(1.0, 1.0, 4).is_empty());
+    }
+
+    #[test]
+    fn end_labels_stay_in_the_pane() {
+        let pane = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 50.0));
+        // A label centered on the left edge moves right, keeping its size.
+        let r = keep_inside(
+            Rect::from_center_size(pos2(0.0, 40.0), vec2(30.0, 12.0)),
+            pane,
+        );
+        assert_eq!(r.left(), 0.0);
+        assert_eq!(r.width(), 30.0);
+        // Over the top-right corner: moves left and down.
+        let r = keep_inside(
+            Rect::from_center_size(pos2(100.0, 0.0), vec2(30.0, 12.0)),
+            pane,
+        );
+        assert_eq!((r.right(), r.top()), (100.0, 0.0));
+        // Already inside: unchanged.
+        let inner = Rect::from_center_size(pos2(50.0, 25.0), vec2(30.0, 12.0));
+        assert_eq!(keep_inside(inner, pane), inner);
     }
 }

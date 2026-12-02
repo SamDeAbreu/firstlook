@@ -975,7 +975,8 @@ pub fn draw_colorbar(
         None => crate::ui::axes::nice_ticks(
             lo.min(hi),
             lo.max(hi),
-            (len / (style.tick_pt * z * if below { 5.0 } else { 3.0 })) as usize,
+            // At least two ticks, like the axes: a short bar showed only one.
+            ((len / (style.tick_pt * z * if below { 5.0 } else { 3.0 })) as usize).max(2),
         ),
     };
     let labels = crate::ui::axes::format_ticks(&ticks);

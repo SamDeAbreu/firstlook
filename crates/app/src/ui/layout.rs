@@ -74,6 +74,8 @@ pub struct Shell<'a> {
     pub time_cursor: Option<firstlook_core::cf::CalDateTime>,
     /// Figure tab names and the active one (for "Send to figure").
     pub figure_tabs: (Vec<String>, usize),
+    /// The panes in this layout (`panes` also holds figure panels' panes).
+    pub view_panes: Vec<PaneId>,
 }
 
 impl Shell<'_> {
@@ -86,7 +88,7 @@ impl Shell<'_> {
 impl Behavior<PaneId> for Shell<'_> {
     fn pane_ui(&mut self, ui: &mut Ui, _tile: TileId, id: &mut PaneId) -> UiResponse {
         let id = *id;
-        let single = self.panes.len() == 1;
+        let single = self.view_panes.len() == 1;
         let Some(entry) = self.panes.get(&id) else {
             return UiResponse::None;
         };
@@ -158,7 +160,7 @@ impl Behavior<PaneId> for Shell<'_> {
             *self.picker = None;
         }
         // Outline the focused pane when there is more than one.
-        if self.focused == Some(id) && self.panes.len() > 1 && !self.exporting {
+        if self.focused == Some(id) && self.view_panes.len() > 1 && !self.exporting {
             ui.painter().rect_stroke(
                 ui.max_rect().shrink(1.0),
                 0.0,
@@ -175,7 +177,12 @@ impl Behavior<PaneId> for Shell<'_> {
             .get(id)
             .map(|e| e.pane.title())
             .unwrap_or_default();
-        let linked = self.panes.get(id).is_some_and(|e| e.linked) && self.panes.len() > 1;
+        // "linked" only means something with another linked pane in view.
+        let linked = self.panes.get(id).is_some_and(|e| e.linked)
+            && self
+                .view_panes
+                .iter()
+                .any(|&o| o != *id && self.panes.get(&o).is_some_and(|e| e.linked));
         let text = if linked {
             format!("{title}  ·  linked")
         } else {
