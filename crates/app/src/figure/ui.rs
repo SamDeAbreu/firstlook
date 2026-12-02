@@ -252,7 +252,8 @@ fn data_rect(
         )
         .y
     };
-    let [l, r, t, b] = margins(&fig.style, frame_of(pane), bar, title);
+    let [mut l, r, t, b] = margins(&fig.style, frame_of(pane), bar, title);
+    l += y_tick_room(painter, fig, panel, pane, prect.height() / map.z);
     let rect = Rect::from_min_max(
         prect.min + vec2(l, t) * map.z,
         prect.max - vec2(r, b) * map.z,
@@ -261,6 +262,43 @@ fn data_rect(
         Some(a) => fit_aspect(rect, a),
         None => rect,
     }
+}
+
+/// Extra room (points) left of a panel's data for y tick labels wider than
+/// the margins allow for (dates on a swapped line plot, long numbers).
+/// `height` is the panel's height in points.
+fn y_tick_room(
+    painter: &egui::Painter,
+    fig: &Figure,
+    panel: &Panel,
+    pane: &Pane,
+    height: f32,
+) -> f32 {
+    let style = &fig.style;
+    let font = style.font(style.tick_pt, false);
+    let width = |s: String| painter.layout_no_wrap(s, font.clone(), INK).size().x;
+    let widest = match pane {
+        Pane::Line(lp) => {
+            let Some(ax) = &lp.drawn else { return 0.0 };
+            let n = (height / (style.tick_pt * 4.5)).clamp(2.0, 9.0) as usize;
+            line_ticks(ax, ax.y, n, panel.y_step, ax.swap)
+                .into_iter()
+                .map(|(_, s)| width(s))
+                .fold(0.0, f32::max)
+        }
+        Pane::Map(m) if m.projection.is_none() && m.coords_loaded => {
+            let Some(c) = m.coords.get(m.y_dim).filter(|c| c.len() > 0) else {
+                return 0.0;
+            };
+            // Labels near the ends of the y coordinate (and its middle).
+            [0, c.len() / 2, c.len() - 1]
+                .iter()
+                .map(|&i| width(crate::ui::axes::format_coord(c, c.value(i), false)))
+                .fold(0.0, f32::max)
+        }
+        _ => 0.0,
+    };
+    (widest - style.tick_pt * 2.9).max(0.0)
 }
 
 /// Width / height of what a map shows: a grid map with a locked aspect,
@@ -333,6 +371,7 @@ fn fit_panel_to_map(app: &mut FirstLookApp, ui: &Ui, sel: usize) {
         .y
     };
     let [l, r, t, b] = margins(&f.style, frame_of(pane), bar, title);
+    let l = l + y_tick_room(ui.painter(), f, panel, pane, prect.height());
     let (w, h) = (prect.width() - l - r, prect.height() - t - b);
     if w <= 1.0 || h <= 1.0 {
         return;
@@ -745,6 +784,37 @@ fn map_ticks(
     }
 }
 
+/// A line plot's ticks along one axis (values and labels): dates when it
+/// carries the time.
+fn line_ticks(
+    ax: &crate::panes::LineAxes,
+    range: (f64, f64),
+    n: usize,
+    step: Option<f64>,
+    time: bool,
+) -> Vec<(f64, String)> {
+    let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
+    let vals = match (time.then_some(ax.time.as_ref()).flatten(), step) {
+        (Some(t), _) => crate::ui::axes::time_ticks(t, lo, hi, n),
+        (None, Some(st)) => step_ticks(lo, hi, st),
+        (None, None) => crate::ui::axes::nice_ticks(lo, hi, n),
+    };
+    let vals: Vec<f64> = vals.into_iter().filter(|v| (lo..=hi).contains(v)).collect();
+    let labels: Vec<String> = if time && ax.time.is_some() {
+        let st = vals
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .next()
+            .unwrap_or(hi - lo);
+        vals.iter()
+            .map(|v| crate::ui::line_view::format_x(ax.time.as_ref(), *v, st))
+            .collect()
+    } else {
+        crate::ui::axes::format_ticks(&vals)
+    };
+    vals.into_iter().zip(labels).collect()
+}
+
 /// Axes (or a plain frame) around a panel's data; returns the frame.
 fn axes_for(
     painter: &egui::Painter,
@@ -810,28 +880,8 @@ fn axes_for(
                 |x: f64| data.left() + ((x - ax.x.0) / (ax.x.1 - ax.x.0)) as f32 * data.width();
             let sy =
                 |y: f64| data.bottom() - ((y - ax.y.0) / (ax.y.1 - ax.y.0)) as f32 * data.height();
-            // Ticks for one axis: dates when it carries the time.
             let ticks = |range: (f64, f64), len: f32, per: f32, step: Option<f64>, time: bool| {
-                let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
-                let vals = match (time.then_some(ax.time.as_ref()).flatten(), step) {
-                    (Some(t), _) => crate::ui::axes::time_ticks(t, lo, hi, n(len, per)),
-                    (None, Some(st)) => step_ticks(lo, hi, st),
-                    (None, None) => crate::ui::axes::nice_ticks(lo, hi, n(len, per)),
-                };
-                let vals: Vec<f64> = vals.into_iter().filter(|v| (lo..=hi).contains(v)).collect();
-                let labels: Vec<String> = if time && ax.time.is_some() {
-                    let st = vals
-                        .windows(2)
-                        .map(|w| w[1] - w[0])
-                        .next()
-                        .unwrap_or(hi - lo);
-                    vals.iter()
-                        .map(|v| crate::ui::line_view::format_x(ax.time.as_ref(), *v, st))
-                        .collect()
-                } else {
-                    crate::ui::axes::format_ticks(&vals)
-                };
-                vals.into_iter().zip(labels).collect::<Vec<(f64, String)>>()
+                line_ticks(ax, range, n(len, per), step, time)
             };
             let xt: Vec<(f32, String)> = ticks(ax.x, data.width(), 7.0, panel.x_step, !ax.swap)
                 .into_iter()
