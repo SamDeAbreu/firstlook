@@ -287,7 +287,7 @@ fn y_tick_room(
                 .fold(0.0, f32::max)
         }
         Pane::Map(m) if m.projection.is_none() && m.coords_loaded => {
-            let Some(c) = m.coords.get(m.y_dim).filter(|c| c.len() > 0) else {
+            let Some(c) = m.coords.get(m.y_dim).filter(|c| !c.is_empty()) else {
                 return 0.0;
             };
             // Labels near the ends of the y coordinate (and its middle).
