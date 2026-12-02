@@ -69,6 +69,18 @@ impl Projection {
         )
     }
 
+    /// World maps cut at the centre's antimeridian (lines crossing it
+    /// leave one side and come back on the other).
+    pub fn has_seam(self) -> bool {
+        matches!(
+            self,
+            Projection::PlateCarree
+                | Projection::Mercator
+                | Projection::EqualEarth
+                | Projection::Mollweide
+        )
+    }
+
     /// Only the central longitude matters (polar and cylindrical views).
     pub fn uses_lat0(self) -> bool {
         self.rotates()
@@ -331,17 +343,26 @@ impl ProjParams {
     pub fn project_line(&self, pts: impl IntoIterator<Item = [f64; 2]>) -> Vec<Vec<[f64; 2]>> {
         let e = self.extent();
         let jump = 0.5 * (e[2] - e[0]).max(e[3] - e[1]);
+        let seam = self.proj.has_seam();
         let mut out = Vec::new();
         let mut cur: Vec<[f64; 2]> = Vec::new();
+        // Longitude from the centre (radians) of the last point.
+        let mut last_l: Option<f64> = None;
         for [lon, lat] in pts {
+            let l = wrap_pi((lon - self.lon0).to_radians());
             match self.forward(lon, lat) {
                 Some(p) => {
+                    // A step across the seam (more than half way round) is
+                    // not drawn: near the poles it is shorter than `jump`
+                    // and drew a line straight across the map.
+                    let crosses = seam && last_l.is_some_and(|k| (l - k).abs() > PI);
                     if let Some(q) = cur.last()
-                        && ((p[0] - q[0]).abs() > jump || (p[1] - q[1]).abs() > jump)
+                        && (crosses || (p[0] - q[0]).abs() > jump || (p[1] - q[1]).abs() > jump)
                     {
                         out.push(std::mem::take(&mut cur));
                     }
                     cur.push(p);
+                    last_l = Some(l);
                 }
                 None => {
                     if cur.len() > 1 {
@@ -363,6 +384,27 @@ impl ProjParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coastlines_never_cross_the_seam() {
+        // Segments drawn on a world map never span most of its width (the
+        // Bering Strait and Antarctic coasts did, near the poles).
+        for proj in [
+            Projection::Mollweide,
+            Projection::EqualEarth,
+            Projection::PlateCarree,
+        ] {
+            let p = ProjParams::new(proj);
+            let e = p.extent();
+            for line in crate::coast::coastlines(crate::coast::Detail::Coarse) {
+                for run in p.project_line(line.iter().copied()) {
+                    for w in run.windows(2) {
+                        assert!((w[0][0] - w[1][0]).abs() < 0.25 * (e[2] - e[0]), "{proj:?}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn inverse_undoes_forward() {

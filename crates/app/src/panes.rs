@@ -410,8 +410,12 @@ impl MapPane {
             let global = lo1 - lo0 > 300.0;
             for i in 0..=40 {
                 for j in 0..=40 {
+                    // A global map spans the projection's centre ±180°;
+                    // the ends sit just inside, since the projection wraps
+                    // +180° to −180° (the right edge was missed, so the map
+                    // came out off-centre and cut on the right).
                     let lon = if global {
-                        -180.0 + 360.0 * i as f64 / 40.0
+                        p.lon0 + (-180.0 + 360.0 * i as f64 / 40.0).clamp(-179.999, 179.999)
                     } else {
                         lo0 + (lo1 - lo0) * i as f64 / 40.0
                     };

@@ -459,7 +459,8 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
             .unwrap_or(xv);
         let [h0, h1] = f.across(shown_x);
         painter.line_segment([h0, h1], Stroke::new(1.0, weak));
-        let mut lines: Vec<(Color32, String)> = Vec::new();
+        // (color, series name, value): a long name is shortened to fit.
+        let mut lines: Vec<(Color32, String, String)> = Vec::new();
         let mut readout = HoverReadout::default();
         for (s, xs) in p.series.iter().zip(&xs_cache) {
             let (true, Some(v)) = (s.visible, s.values()) else {
@@ -482,7 +483,8 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
             };
             lines.push((
                 s.color,
-                format!("{}  {vt} {}", s.label, s.var.units().unwrap_or("")),
+                s.label.clone(),
+                format!("  {vt} {}", s.var.units().unwrap_or("")),
             ));
             if readout.value.is_none() {
                 readout.value = val.is_finite().then_some(val);
@@ -719,20 +721,33 @@ fn hover_box(
     plot: Rect,
     ptr: Pos2,
     head: &str,
-    lines: &[(Color32, String)],
+    lines: &[(Color32, String, String)],
     text: Color32,
     dark: bool,
     stroke: Color32,
 ) {
     let font = FontId::proportional(12.0);
     let head_g = painter.layout_no_wrap(head.to_string(), FontId::proportional(12.5), text);
+    // The box fits the pane (which clips it): long series names are cut
+    // with an ellipsis, the value always shows.
+    let pane = painter.clip_rect();
+    let room = (pane.width() - 8.0 - 16.0 - 20.0).max(60.0);
     let galleys: Vec<_> = lines
         .iter()
-        .map(|(_, l)| painter.layout_no_wrap(l.clone(), font.clone(), text))
+        .map(|(_, name, value)| {
+            let value_g = painter.layout_no_wrap(value.clone(), font.clone(), text);
+            let name_room = (room - value_g.size().x).max(30.0);
+            let mut job = egui::text::LayoutJob::single_section(
+                name.clone(),
+                egui::TextFormat::simple(font.clone(), text),
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(name_room);
+            (painter.layout_job(job), value_g)
+        })
         .collect();
     let w = galleys
         .iter()
-        .map(|g| g.size().x + 20.0)
+        .map(|(n, v)| n.size().x + v.size().x + 20.0)
         .fold(head_g.size().x, f32::max)
         + 16.0;
     let h = 10.0 + head_g.size().y + 6.0 + galleys.len() as f32 * 17.0 + 6.0;
@@ -745,6 +760,8 @@ fn hover_box(
     if origin.x + w > plot.right() {
         origin.x = ptr.x - 14.0 - w;
     }
+    // Near the right edge: keep the box on the pane.
+    origin.x = origin.x.min(pane.right() - w - 4.0).max(pane.left() + 4.0);
     let r = Rect::from_min_size(origin, vec2(w, h));
     painter.rect(
         r,
@@ -755,13 +772,15 @@ fn hover_box(
     );
     painter.galley(r.min + vec2(8.0, 6.0), head_g, text);
     let mut y = r.top() + 28.0;
-    for ((c, _), g) in lines.iter().zip(galleys) {
+    for ((c, _, _), (name, value)) in lines.iter().zip(galleys) {
         painter.rect_filled(
             Rect::from_min_size(pos2(r.left() + 8.0, y + 3.0), vec2(10.0, 10.0)),
             2.0,
             *c,
         );
-        painter.galley(pos2(r.left() + 24.0, y), g, text);
+        let x = r.left() + 24.0 + name.size().x;
+        painter.galley(pos2(r.left() + 24.0, y), name, text);
+        painter.galley(pos2(x, y), value, text);
         y += 17.0;
     }
 }

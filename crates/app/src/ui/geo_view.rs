@@ -65,8 +65,21 @@ pub fn show(
     let shift = ui.input(|i| i.modifiers.shift);
     let mut params = params;
 
-    // ---- View: fit, pan or rotate, zoom, animate. ----
+    // ---- View: fit, follow resizes, pan or rotate, zoom, animate. ----
+    // Until the user pans or zooms, the map refits when the pane changes
+    // size (a split, a side panel), as the unprojected map does.
+    if m.auto_fit
+        && m.last_rect.is_some_and(|r| r.size() != rect.size())
+        && !m.needs_fit
+        && m.geo_view.is_some()
+    {
+        let fit = m.geo_fit(rect, &params);
+        m.geo_view = Some(fit);
+        m.geo_target = Some(fit);
+    }
+    m.last_rect = Some(rect);
     if m.needs_fit || m.geo_view.is_none() {
+        m.auto_fit = true;
         let fit = m.geo_fit(rect, &params);
         if m.geo_view.is_none() {
             m.geo_view = Some(fit);
@@ -89,10 +102,12 @@ pub fn show(
             target.center[0] -= d.x as f64 * view.scale;
             target.center[1] += d.y as f64 * view.scale;
             view.center = target.center;
+            m.auto_fit = false;
         }
     }
     if resp.double_clicked() {
         target = m.geo_fit(rect, &params);
+        m.auto_fit = true;
     }
     if let Some(pointer) = resp.hover_pos() {
         let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
@@ -101,6 +116,7 @@ pub fn show(
             let fit = m.geo_fit(rect, &params);
             let before = target.to_plane(rect, pointer);
             target.scale = (target.scale * factor).clamp(fit.scale / 2000.0, fit.scale * 2.0);
+            m.auto_fit = false;
             if !params.proj.rotates() {
                 let after = target.to_plane(rect, pointer);
                 target.center[0] += before[0] - after[0];
