@@ -263,11 +263,20 @@ fn data_rect(
     }
 }
 
-/// Width / height of what a grid map with a locked aspect shows: its saved
-/// extent, or the whole grid. `None` for other panes.
+/// Width / height of what a map shows: a grid map with a locked aspect,
+/// its saved extent or the whole grid; a projected map, the whole map's
+/// outline (so the colorbar matches its height). `None` for other panes.
 fn map_aspect(pane: &Pane, view: Option<PanelView>) -> Option<f32> {
     let Pane::Map(m) = pane else { return None };
-    if m.projection.is_some() || !m.lock_aspect || !m.coords_loaded {
+    if !m.coords_loaded {
+        return None;
+    }
+    if let Some(p) = m.projection {
+        let [x0, y0, x1, y1] = m.geo_bounds(&p);
+        let a = (x1 - x0) / (y1 - y0).max(1e-30);
+        return (a.is_finite() && a > 0.0).then_some(a as f32);
+    }
+    if !m.lock_aspect {
         return None;
     }
     let ux = m.coords[m.x_dim].step().abs().max(1e-12);

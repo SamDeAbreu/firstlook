@@ -392,6 +392,17 @@ impl MapPane {
     /// Fit the data's longitude/latitude extent (or the whole map) into
     /// `rect` with a small margin.
     pub fn geo_fit(&self, rect: egui::Rect, p: &ProjParams) -> GeoView {
+        let [x0, y0, x1, y1] = self.geo_bounds(p);
+        let (w, h) = (rect.width().max(1.0) as f64, rect.height().max(1.0) as f64);
+        let scale = ((x1 - x0) / w).max((y1 - y0) / h) * 1.04;
+        GeoView {
+            center: [(x0 + x1) / 2.0, (y0 + y1) / 2.0],
+            scale,
+        }
+    }
+
+    /// The data's extent on the projected plane: [x0, y0, x1, y1].
+    pub fn geo_bounds(&self, p: &ProjParams) -> [f64; 4] {
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         if let (Some(lon), Some(lat)) = (
             &self.coords[self.x_dim].values,
@@ -433,12 +444,7 @@ impl MapPane {
             let e = p.extent();
             (x0, y0, x1, y1) = (e[0], e[1], e[2], e[3]);
         }
-        let (w, h) = (rect.width().max(1.0) as f64, rect.height().max(1.0) as f64);
-        let scale = ((x1 - x0) / w).max((y1 - y0) / h) * 1.04;
-        GeoView {
-            center: [(x0 + x1) / 2.0, (y0 + y1) / 2.0],
-            scale,
-        }
+        [x0, y0, x1, y1]
     }
 
     pub fn plane(&self) -> PlaneKey {
