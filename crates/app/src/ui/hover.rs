@@ -99,6 +99,16 @@ pub fn card(
     if origin.y + h > canvas.bottom() - 4.0 {
         origin.y = pointer.y - 18.0 - h;
     }
+    // Flipped or not, it stays in the pane (in a narrow pane it may cover
+    // the pointer rather than spill over the panels beside it).
+    origin.x = origin
+        .x
+        .min(canvas.right() - 4.0 - w)
+        .max(canvas.left() + 4.0);
+    origin.y = origin
+        .y
+        .min(canvas.bottom() - 4.0 - h)
+        .max(canvas.top() + 4.0);
     let card = Rect::from_min_size(origin, vec2(w, h));
     painter.rect(
         card,

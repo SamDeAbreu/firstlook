@@ -1079,10 +1079,24 @@ fn interact(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, drawn: &PageOut) 
     // A press selects what is on top: arrows, text, insets, cells.
     let ptr = ui.input(|i| i.pointer.interact_pos());
     let pressed = ui.input(|i| i.pointer.primary_pressed());
+    // The selected inset's strip and corner stick out over other panels;
+    // a press on them drags the inset instead of selecting what is below.
+    let grips = app
+        .figure
+        .selected
+        .filter(|&s| {
+            matches!(
+                app.figure.figure.panels.get(s).map(|p| p.place),
+                Some(Place::Inset { .. })
+            )
+        })
+        .and_then(|s| drawn.panels.iter().find(|(i, _)| *i == s))
+        .map(|(_, r)| inset_grips(*r));
     let on_handle = ptr.is_some_and(|p| {
         handle_list(&app.figure.figure)
             .iter()
             .any(|(_, a, b, _, v)| handle_hit(map, *a, *b, *v).contains(p))
+            || grips.is_some_and(|(strip, corner)| strip.contains(p) || corner.contains(p))
     });
     if pressed
         && !on_handle
@@ -1154,8 +1168,7 @@ fn interact(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, drawn: &PageOut) 
         egui::StrokeKind::Outside,
     );
     if let Some(Place::Inset { .. }) = app.figure.figure.panels.get(sel).map(|p| p.place) {
-        let strip = Rect::from_min_size(rect.min - vec2(0.0, 14.0), vec2(rect.width(), 12.0));
-        let corner = Rect::from_center_size(rect.max, vec2(12.0, 12.0));
+        let (strip, corner) = inset_grips(rect);
         ui.painter()
             .rect_filled(strip, 2.0, accent.gamma_multiply(0.7));
         ui.painter().text(
@@ -1179,6 +1192,14 @@ fn interact(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, drawn: &PageOut) 
         drag(app, &mv, Drag::InsetMove(sel), map);
         drag(app, &rs, Drag::InsetSize(sel), map);
     }
+}
+
+/// An inset's move strip (above it) and resize corner, on screen.
+fn inset_grips(rect: Rect) -> (Rect, Rect) {
+    (
+        Rect::from_min_size(rect.min - vec2(0.0, 14.0), vec2(rect.width(), 12.0)),
+        Rect::from_center_size(rect.max, vec2(12.0, 12.0)),
+    )
 }
 
 fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
@@ -2268,12 +2289,18 @@ impl FirstLookApp {
             .get(self.figure_tab)
             .map(|t| t.name.clone())
             .unwrap_or_default();
+        // Its letter: panels are lettered in reading order, not as added.
+        let fig = &self.figure.figure;
+        let last = fig.panels.len() - 1;
+        let letter = fig
+            .reading_order()
+            .iter()
+            .position(|&i| i == last)
+            .map(|k| fig.style.letter_format.apply(k))
+            .unwrap_or_default();
         self.notify(
             crate::NoticeKind::Info,
-            format!(
-                "Added to {name} as panel {} (Figure mode, top bar).",
-                self.figure.figure.panels.len()
-            ),
+            format!("Added to {name} as panel {letter} (Figure mode, top bar)."),
         );
     }
 }
