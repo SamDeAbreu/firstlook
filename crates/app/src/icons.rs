@@ -420,21 +420,41 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             p.circle_filled(at(4.6, 11.4), 0.8 * u, color);
         }
         Icon::Logo => {
-            // A tilted grid "lens": the FirstLook mark.
-            p.circle_filled(at(8.0, 8.0), 7.2 * u, ACCENT_BG);
-            let gs = Stroke::new((1.1 * u).max(1.0), Color32::from_rgb(0xE6, 0xF3, 0xFA));
-            for k in [5.0f32, 8.0, 11.0] {
-                let half = (7.2f32.powi(2) - (k - 8.0).powi(2)).sqrt() - 0.6;
-                p.line_segment([at(8.0 - half, k), at(8.0 + half, k)], gs);
-                p.line_segment([at(k, 8.0 - half), at(k, 8.0 + half)], gs);
-            }
-            p.circle_stroke(at(8.0, 8.0), 7.2 * u, Stroke::new(1.2 * u, color));
-            p.circle_filled(at(11.0, 5.0), 1.6 * u, Color32::from_rgb(0xF5, 0xC2, 0x42));
+            // The globe of the desktop icon (scripts/gen_icon.py).
+            let _ = color;
+            let sq = Rect::from_center_size(c, vec2(s, s));
+            p.image(
+                logo_texture(p.ctx()),
+                sq,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
         }
     }
 }
 
-const ACCENT_BG: Color32 = Color32::from_rgb(0x0B, 0x63, 0x8C);
+/// The logo (`assets/logo.png`) as a texture, decoded once.
+fn logo_texture(ctx: &egui::Context) -> egui::TextureId {
+    let id = egui::Id::unique("firstlook_logo_texture");
+    if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return t.id();
+    }
+    let img = eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo.png"))
+        .unwrap_or_else(|_| egui::IconData {
+            rgba: vec![0; 4],
+            width: 1,
+            height: 1,
+        });
+    let size = [img.width as usize, img.height as usize];
+    let tex = ctx.load_texture(
+        "firstlook_logo",
+        egui::ColorImage::from_rgba_unmultiplied(size, &img.rgba),
+        egui::TextureOptions::LINEAR,
+    );
+    let tid = tex.id();
+    ctx.data_mut(|d| d.insert_temp(id, tex));
+    tid
+}
 
 /// A frameless icon button with an optional text label, Octant-style. When
 /// `selected`, it gets a filled pill.

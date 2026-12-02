@@ -2,7 +2,9 @@
 """Draw FirstLook's icon: a globe banded in viridis colours with a
 graticule, on a rounded dark square. Writes crates/app/assets/icon.png
 (256 px, the window icon) and packaging/windows/firstlook.ico (16-256 px,
-embedded in firstlook.exe and used by the installer).
+embedded in firstlook.exe and used by the installer), and the globe alone
+on a transparent background as crates/app/assets/logo.png (256 px, the
+logo inside the app).
 
     python3 scripts/gen_icon.py     # needs Pillow
 """
@@ -51,3 +53,15 @@ d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(255, 255, 255, 255), width=
 
 img.resize((256, 256), Image.LANCZOS).save("crates/app/assets/icon.png")
 img.save("packaging/windows/firstlook.ico", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+
+# The logo: the same globe cut out of the icon, without the dark square.
+from PIL import ImageChops
+
+edge = r + 0.5  # the outline is drawn inside the globe's edge
+cut = Image.new("L", (S, S), 0)
+ImageDraw.Draw(cut).ellipse([cx - edge, cy - edge, cx + edge, cy + edge], fill=255)
+logo = img.copy()
+logo.putalpha(ImageChops.multiply(img.getchannel("A"), cut))
+m = int(edge + 4)
+logo = logo.crop((int(cx - m), int(cy - m), int(cx + m), int(cy + m)))
+logo.resize((256, 256), Image.LANCZOS).save("crates/app/assets/logo.png")

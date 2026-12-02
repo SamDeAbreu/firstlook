@@ -34,7 +34,7 @@ pub fn show(app: &mut FirstLookApp, ctx: &egui::Context) {
                             ("Ctrl+Alt+B", "Show or hide the plot controls"),
                             ("Ctrl+M", "Maximize the focused pane (again, or Esc, to restore)"),
                             ("Ctrl+S", "Save the session (files, panes, settings) as a .firstlook file"),
-                            ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo layout, settings and figure edits (⌘Z / ⇧⌘Z on macOS)"),
+                            ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo layout, settings and figure edits (Cmd+Z / Cmd+Shift+Z on macOS)"),
                             ("Ctrl+E", "Export an image, animation or data"),
                             ("Left / Right", "Previous / next step of the animation dimension (time)"),
                             ("Home / End", "First / last step"),
