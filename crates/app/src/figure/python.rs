@@ -339,11 +339,13 @@ pub fn plan(
     }
     // Shared colorbars.
     for b in &fig.bars {
-        let union = b
-            .panels
-            .iter()
-            .filter_map(|&i| page.frames.get(i).copied().flatten())
-            .reduce(|a, r| a.union(r));
+        let axes = b.panels.iter().any(|&i| {
+            fig.panels
+                .get(i)
+                .and_then(|p| app.panes.get(&p.pane))
+                .is_some_and(|e| super::frame_of(&e.pane) == super::Frame::Axes)
+        });
+        let union = super::ui::shared_bar_along(b, &page.frames, &spaces, axes, style, 1.0);
         let lead = b.panels.first().copied();
         let (Some(union), Some(lead)) = (union, lead) else {
             continue;
@@ -359,12 +361,6 @@ pub fn plan(
         });
         body.line("");
         body.line("# ---- Shared colorbar ----");
-        let axes = b.panels.iter().any(|&i| {
-            fig.panels
-                .get(i)
-                .and_then(|p| app.panes.get(&p.pane))
-                .is_some_and(|e| super::frame_of(&e.pane) == super::Frame::Axes)
-        });
         body.colorbar(&m, union, b.below, axes, &label);
     }
     // Letters, text and arrows.

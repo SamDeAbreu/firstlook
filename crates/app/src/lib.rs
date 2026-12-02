@@ -647,7 +647,10 @@ impl FirstLookApp {
     }
 
     fn add_pane(&mut self, pane: Pane) -> PaneId {
-        self.unmaximize();
+        // Panes made for the figure leave the View's layout alone.
+        if self.mode == Mode::View {
+            self.unmaximize();
+        }
         let id = self.next_pane;
         self.next_pane += 1;
         self.panes.insert(
@@ -658,6 +661,15 @@ impl FirstLookApp {
                 adopt_time: None,
             },
         );
+        id
+    }
+
+    /// A pane for a figure panel: never linked to the View's panes.
+    pub(crate) fn add_figure_pane(&mut self, pane: Pane) -> PaneId {
+        let id = self.add_pane(pane);
+        if let Some(e) = self.panes.get_mut(&id) {
+            e.linked = false;
+        }
         id
     }
 

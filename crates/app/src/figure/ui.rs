@@ -550,13 +550,15 @@ pub fn draw_page(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, editing: boo
             );
         }
     }
-    // Shared colorbars, along the union of their panels' frames.
+    // Shared colorbars, along the panels that keep room for them.
     for b in &fig.bars {
-        let union = b
-            .panels
-            .iter()
-            .filter_map(|&i| frames.get(i).copied().flatten())
-            .reduce(|a, r| a.union(r));
+        let axes = b.panels.iter().any(|&i| {
+            fig.panels
+                .get(i)
+                .and_then(|p| app.panes.get(&p.pane))
+                .is_some_and(|e| frame_of(&e.pane) == Frame::Axes)
+        });
+        let union = shared_bar_along(b, &frames, &spaces, axes, style, z);
         let lead = b.panels.first().and_then(|&i| fig.panels.get(i));
         let (Some(union), Some(lead)) = (union, lead) else {
             continue;
@@ -571,12 +573,6 @@ pub fn draw_page(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, editing: boo
             continue;
         };
         let label = b.label.clone().unwrap_or_else(|| bar_label(&entry.pane));
-        let axes = b.panels.iter().any(|&i| {
-            fig.panels
-                .get(i)
-                .and_then(|p| app.panes.get(&p.pane))
-                .is_some_and(|e| frame_of(&e.pane) == Frame::Axes)
-        });
         draw_colorbar(
             &painter,
             union,
@@ -640,6 +636,39 @@ pub fn draw_page(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, editing: boo
     out
 }
 
+/// What a shared colorbar runs along: the frames of its panels on the
+/// group's right (or bottom) edge, which keep room for it. A bar on the
+/// right beside several rows moves out past the x tick labels that stick
+/// out of the frames above it.
+pub(crate) fn shared_bar_along(
+    b: &SharedBar,
+    frames: &[Option<Rect>],
+    spaces: &[BarSpace],
+    axes: bool,
+    style: &super::FigStyle,
+    z: f32,
+) -> Option<Rect> {
+    let frame = |i: usize| frames.get(i).copied().flatten();
+    let edge: Vec<Rect> = b
+        .panels
+        .iter()
+        .filter(|&&i| spaces.get(i).is_some_and(|s| *s != BarSpace::None))
+        .filter_map(|&i| frame(i))
+        .collect();
+    let along = if edge.is_empty() {
+        b.panels
+            .iter()
+            .filter_map(|&i| frame(i))
+            .reduce(|a, r| a.union(r))?
+    } else {
+        edge.iter().copied().reduce(|a, r| a.union(r))?
+    };
+    if !b.below && axes && edge.len() > 1 {
+        return Some(along.with_max_x(along.max.x + style.tick_pt * 0.8 * z));
+    }
+    Some(along)
+}
+
 /// Panels sharing a colorbar take the first one's colors and limits.
 fn sync_shared_colors(app: &mut FirstLookApp) {
     let bars = app.figure.figure.bars.clone();
@@ -650,6 +679,16 @@ fn sync_shared_colors(app: &mut FirstLookApp) {
             .filter_map(|&i| app.figure.figure.panels.get(i).map(|p| p.pane))
             .collect();
         let Some(lead) = panes.first() else { continue };
+        // Until the lead's data has loaded its range is a placeholder.
+        let loaded = app.panes.get(lead).is_some_and(|e| match &e.pane {
+            Pane::Map(m) => m.stats.is_some(),
+            Pane::Mesh(m) => m.stats.is_some(),
+            Pane::Scene(s) => s.stats.is_some(),
+            _ => false,
+        });
+        if !loaded {
+            continue;
+        }
         let Some((c, range)) = app
             .panes
             .get(lead)
@@ -1025,7 +1064,7 @@ fn interact(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, drawn: &PageOut) 
         }
     }
     if let Some((r, c)) = add {
-        let id = app.add_pane(Pane::Empty);
+        let id = app.add_figure_pane(Pane::Empty);
         app.figure.figure.panels.push(Panel::at(
             id,
             Place::Cell {
@@ -1428,7 +1467,7 @@ fn toolbar(app: &mut FirstLookApp, ui: &mut Ui) {
             .on_hover_text("A panel on top of the others, placed freely")
             .clicked()
         {
-            let id = app.add_pane(Pane::Empty);
+            let id = app.add_figure_pane(Pane::Empty);
             let f = &mut app.figure.figure;
             let (w, h) = (f.width_cm * 0.3, f.height_cm * 0.35);
             f.panels.push(Panel::at(
