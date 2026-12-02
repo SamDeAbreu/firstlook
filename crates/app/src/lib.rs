@@ -3854,6 +3854,16 @@ impl FirstLookApp {
     /// Selection belongs to a mode. Switching mode (by any route) clears the
     /// figure selection; in View, focus is always a pane of the View layout,
     /// so the Data panel never replaces a figure panel's pane.
+    /// Whether anything is open: a file, a plot, or a figure. Before that
+    /// the start page shows, without the View and Figure tabs.
+    pub(crate) fn has_content(&self) -> bool {
+        !self.datasets.is_empty()
+            || self.panes.len() > 1
+            || self.panes.values().any(|e| !matches!(e.pane, Pane::Empty))
+            || !self.figure_is_empty()
+            || self.figure_tabs.len() > 1
+    }
+
     fn check_mode_focus(&mut self) {
         if self.mode != self.last_mode {
             self.last_mode = self.mode;

@@ -78,11 +78,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(crate::theme::canvas_bg(ui.visuals().dark_mode)))
             .show(ui, |ui| {
-                let all_empty = app
-                    .panes
-                    .values()
-                    .all(|e| matches!(e.pane, crate::panes::Pane::Empty));
-                if app.datasets.is_empty() && all_empty && app.panes.len() <= 1 {
+                if !app.has_content() {
                     empty::show(app, ui);
                 } else {
                     let time_cursor = app.time_cursor().and_then(|c| c.date);

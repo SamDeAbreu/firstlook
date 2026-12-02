@@ -31,8 +31,11 @@ pub fn show(app: &mut FirstLookApp, root: &mut Ui) {
                 ui.separator();
                 file_menu(app, ui);
                 ui.separator();
-                mode_switch(app, ui);
-                ui.separator();
+                // View and Figure appear once there is something to show.
+                if app.has_content() || app.mode == crate::Mode::Figure {
+                    mode_switch(app, ui);
+                    ui.separator();
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icons::button(
