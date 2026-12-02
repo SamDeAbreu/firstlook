@@ -42,7 +42,8 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
             {
                 let gap = 14.0;
                 let card_w = (ui.available_width() - gap) / 2.0;
-                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 104.0), Sense::hover());
+                let (row, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 104.0), Sense::hover());
                 let left = Rect::from_min_size(row.min, vec2(card_w, row.height()));
                 let right = Rect::from_min_size(pos2(left.right() + gap, row.top()), left.size());
                 if card(
@@ -80,14 +81,6 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
             if !app.settings.recent.is_empty() {
                 open = recent(ui, &app.settings.recent);
             }
-            ui.add_space(20.0);
-            ui.label(
-                RichText::new(
-                    "Scroll to zoom  ·  drag to pan  ·  double-click or R to reset  ·  Left/Right arrows step through time",
-                )
-                .weak()
-                .small(),
-            );
         });
     });
     if let Some(p) = open {
