@@ -99,6 +99,7 @@ fn card_border(v: &egui::Visuals) -> Stroke {
 }
 
 /// A large clickable card with an icon, a title and a line or two of text.
+#[cfg(not(target_arch = "wasm32"))]
 fn card(
     ui: &mut Ui,
     rect: Rect,

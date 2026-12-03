@@ -78,11 +78,13 @@ impl FirstLookApp {
             s.tick();
         }
         let phase = w.conn.as_ref().map(|c| c.phase());
+        let mut back = false;
         match phase {
             Some(Phase::Ready(s)) if w.status != WebStatus::Connected => {
                 if !s.is_closed() {
                     w.host.set_session(s);
                     w.status = WebStatus::Connected;
+                    back = true;
                     let host = w.host.clone();
                     self.jobs.spawn(move || {
                         let r = host.call(Request::Roots, &firstlook_core::CancelToken::new());
@@ -101,6 +103,10 @@ impl FirstLookApp {
                 w.status = WebStatus::Failed(e);
             }
             _ => {}
+        }
+        // Reads that failed while the server was gone are tried again.
+        if back {
+            self.retry_failed_reads();
         }
     }
 
