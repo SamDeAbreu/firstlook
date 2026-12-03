@@ -439,21 +439,86 @@ fn logo_texture(ctx: &egui::Context) -> egui::TextureId {
     if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         return t.id();
     }
-    let img = eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo.png"))
-        .unwrap_or_else(|_| egui::IconData {
-            rgba: vec![0; 4],
-            width: 1,
-            height: 1,
-        });
-    let size = [img.width as usize, img.height as usize];
+    let (size, rgba) =
+        decode_rgba_png(include_bytes!("../assets/logo.png")).unwrap_or(([1, 1], vec![0; 4]));
     let tex = ctx.load_texture(
         "firstlook_logo",
-        egui::ColorImage::from_rgba_unmultiplied(size, &img.rgba),
+        egui::ColorImage::from_rgba_unmultiplied(size, &rgba),
         egui::TextureOptions::LINEAR,
     );
     let tid = tex.id();
     ctx.data_mut(|d| d.insert_temp(id, tex));
     tid
+}
+
+/// Decode an 8-bit RGBA, non-interlaced PNG (the logo) to its size and
+/// pixels. eframe's PNG helper is desktop-only; this works on the web too.
+fn decode_rgba_png(png: &[u8]) -> Option<([usize; 2], Vec<u8>)> {
+    let be = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
+    if png.get(..8)? != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let (mut pos, mut size, mut idat) = (8, None, Vec::new());
+    while pos + 8 <= png.len() {
+        let len = be(&png[pos..]);
+        let kind = &png[pos + 4..pos + 8];
+        let data = png.get(pos + 8..pos + 8 + len)?;
+        match kind {
+            // 8-bit RGBA (color type 6), no interlacing.
+            b"IHDR" if data.len() >= 13 && data[8] == 8 && data[9] == 6 && data[12] == 0 => {
+                size = Some([be(&data[0..]), be(&data[4..])]);
+            }
+            b"IHDR" => return None,
+            b"IDAT" => idat.extend_from_slice(data),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos += 12 + len;
+    }
+    let [w, h] = size?;
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&idat).ok()?;
+    let stride = w * 4;
+    if raw.len() < h * (stride + 1) {
+        return None;
+    }
+    let mut out = vec![0u8; h * stride];
+    for y in 0..h {
+        let filter = raw[y * (stride + 1)];
+        let line = &raw[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
+        for x in 0..stride {
+            let a = if x >= 4 { out[y * stride + x - 4] } else { 0 };
+            let b = if y > 0 { out[(y - 1) * stride + x] } else { 0 };
+            let c = if x >= 4 && y > 0 {
+                out[(y - 1) * stride + x - 4]
+            } else {
+                0
+            };
+            let pred = match filter {
+                0 => 0,
+                1 => a,
+                2 => b,
+                3 => ((a as u16 + b as u16) / 2) as u8,
+                4 => {
+                    let p = a as i16 + b as i16 - c as i16;
+                    let (pa, pb, pc) = (
+                        (p - a as i16).abs(),
+                        (p - b as i16).abs(),
+                        (p - c as i16).abs(),
+                    );
+                    if pa <= pb && pa <= pc {
+                        a
+                    } else if pb <= pc {
+                        b
+                    } else {
+                        c
+                    }
+                }
+                _ => return None,
+            };
+            out[y * stride + x] = line[x].wrapping_add(pred);
+        }
+    }
+    Some(([w, h], out))
 }
 
 /// A frameless icon button with an optional text label, Octant-style. When
@@ -524,4 +589,16 @@ pub fn inline(ui: &mut Ui, icon: Icon, size: f32, color: Color32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     paint(ui.painter(), rect, icon, color);
     resp
+}
+
+#[cfg(test)]
+mod png_tests {
+    #[test]
+    fn the_logo_decodes_like_eframe_does() {
+        let png = include_bytes!("../assets/logo.png");
+        let (size, rgba) = super::decode_rgba_png(png).unwrap();
+        let want = eframe::icon_data::from_png_bytes(png).unwrap();
+        assert_eq!(size, [want.width as usize, want.height as usize]);
+        assert_eq!(rgba, want.rgba);
+    }
 }
