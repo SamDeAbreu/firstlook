@@ -127,6 +127,7 @@ impl FirstLookApp {
             let id = self.instantiate_pane(ps, ids);
             if let Some(e) = self.panes.get_mut(&id) {
                 e.linked = false;
+                e.pane.set_link_view(false);
             }
             self.load_map_coords(id);
             panel.pane = id;

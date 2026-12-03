@@ -52,6 +52,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MeshPane, ui: &mut Ui) {
         }
     }
     m.last_size = Some(rect.size());
+    let before = (target, params);
     if resp.dragged() {
         let d = resp.drag_delta();
         if params.proj.rotates() {
@@ -90,6 +91,11 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MeshPane, ui: &mut Ui) {
     }
     m.geo_view = Some(view);
     m.geo_target = Some(target);
+    // Linked panes follow a pan, turn, zoom or reset made here.
+    if m.link_view && (target, params) != before {
+        ctx.actions
+            .push(Action::SyncView(ctx.id, resp.double_clicked()));
+    }
 
     // ---- Color range ----
     if let Some(r) = range_for(

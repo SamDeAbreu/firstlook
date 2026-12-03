@@ -461,6 +461,7 @@ mod tests {
             y_range: None,
             swap: false,
             hide_legend: false,
+            link_view: false,
         };
         let mut b = a.clone();
         if let PaneState::Line { x_range, .. } = &mut b {

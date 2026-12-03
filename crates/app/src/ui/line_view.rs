@@ -235,6 +235,7 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
     }
 
     // Interaction: zoom and pan along the coordinate; double-click resets.
+    let range_before = p.x_range;
     if let Some(ptr) = resp.hover_pos() {
         let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
         let factor = (-(scroll as f64) * 0.0018).exp() / zoom as f64;
@@ -266,6 +267,10 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
     if resp.double_clicked() {
         p.x_range = None;
         (a, b) = (x0, x1);
+    }
+    // Linked line plots follow a pan, zoom or reset made here.
+    if p.link_view && p.x_range != range_before && !ctx.print {
+        ctx.actions.push(Action::SyncView(ctx.id, false));
     }
     (f.a, f.b) = (a, b);
     let (lo, hi) = (a.min(b), a.max(b));

@@ -82,6 +82,8 @@ pub enum PaneState {
         lock_aspect: bool,
         overlays: Vec<OverlayRef>,
         linked: bool,
+        #[serde(default)]
+        link_view: bool,
     },
     Line {
         series: Vec<SeriesRef>,
@@ -94,6 +96,8 @@ pub enum PaneState {
         swap: bool,
         #[serde(default)]
         hide_legend: bool,
+        #[serde(default)]
+        link_view: bool,
     },
     Scene {
         dataset: usize,
@@ -132,6 +136,8 @@ pub enum PaneState {
         /// wrapped), rather than a curvilinear or unstructured mesh.
         #[serde(default)]
         grid: Option<(usize, usize)>,
+        #[serde(default)]
+        link_view: bool,
     },
     Empty,
 }
@@ -293,6 +299,7 @@ impl FirstLookApp {
                     })
                     .collect(),
                 linked: e.linked,
+                link_view: m.link_view,
             }),
             Pane::Line(l) => Some(PaneState::Line {
                 series: l
@@ -317,6 +324,7 @@ impl FirstLookApp {
                 y_range: l.y_range,
                 swap: l.swap,
                 hide_legend: !l.legend,
+                link_view: l.link_view,
             }),
             Pane::Scene(s) => ds(s.dataset).map(|dataset| PaneState::Scene {
                 dataset,
@@ -351,6 +359,7 @@ impl FirstLookApp {
                 graticule: m.graticule,
                 linked: e.linked,
                 grid: m.spec.synth.as_ref().map(|s| s.dims()),
+                link_view: m.link_view,
             }),
             Pane::Empty => Some(PaneState::Empty),
         }
@@ -602,6 +611,7 @@ impl FirstLookApp {
                 lock_aspect,
                 overlays,
                 linked,
+                link_view,
             } => {
                 let Some((id, uid, meta, v)) = lookup(*dataset, var) else {
                     return (Pane::Empty, *linked);
@@ -617,6 +627,7 @@ impl FirstLookApp {
                 m.coastlines = *coastlines;
                 m.graticule = *graticule;
                 m.lock_aspect = *lock_aspect;
+                m.link_view = *link_view;
                 for o in overlays {
                     if let Some(ov) = meta.variable(&o.var).cloned()
                         && m.add_overlay(&ov)
@@ -634,9 +645,11 @@ impl FirstLookApp {
                 y_range,
                 swap,
                 hide_legend,
+                link_view,
                 ..
             } => {
                 let mut l = crate::panes::LinePane::new();
+                l.link_view = *link_view;
                 l.x_range = *x_range;
                 l.y_range = *y_range;
                 l.swap = *swap;
@@ -707,6 +720,7 @@ impl FirstLookApp {
                 graticule,
                 linked,
                 grid,
+                link_view,
             } => {
                 let Some((id, uid, meta, v)) = lookup(*dataset, var) else {
                     return (Pane::Empty, *linked);
@@ -726,6 +740,7 @@ impl FirstLookApp {
                 m.projection = *projection;
                 m.coastlines = *coastlines;
                 m.graticule = *graticule;
+                m.link_view = *link_view;
                 (Pane::Mesh(Box::new(m)), *linked)
             }
             PaneState::Empty => (Pane::Empty, true),
@@ -861,6 +876,7 @@ mod tests {
                     lock_aspect: true,
                     overlays: vec![],
                     linked: true,
+                    link_view: true,
                 },
                 PaneState::Empty,
             ],

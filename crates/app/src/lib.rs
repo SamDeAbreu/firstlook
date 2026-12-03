@@ -22,6 +22,7 @@ pub mod tilestore;
 mod ui;
 mod undo;
 pub mod view;
+mod view_link;
 #[cfg(target_arch = "wasm32")]
 pub mod web_server;
 
@@ -315,6 +316,9 @@ pub enum Action {
     /// Copy a pane into the figure.
     /// A 3-D pane with "Link view" on moved its camera: the others follow.
     SyncCamera(PaneId),
+    /// A pane with "Link view" on was panned or zoomed (`true`: back to
+    /// its automatic fit); other linked flat panes follow.
+    SyncView(PaneId, bool),
     /// "Link view" was just turned on: take the view of a pane already
     /// linked, if there is one.
     AdoptView(PaneId),
@@ -1041,6 +1045,7 @@ impl FirstLookApp {
         };
         let (d, uid, var) = (m.dataset, m.source_uid, m.var.clone());
         let (xd, yd, indices, color) = (m.x_dim, m.y_dim, m.indices.clone(), m.color.clone());
+        let m_link = m.link_view;
         let Some(meta) = self.dataset(d).map(|ds| ds.meta.clone()) else {
             return;
         };
@@ -1055,6 +1060,7 @@ impl FirstLookApp {
             mesh.indices = indices;
         }
         mesh.color = color;
+        mesh.link_view = m_link;
         // Coastlines mean nothing on a grid stretched over the sphere.
         mesh.coastlines = !wrapped;
         mesh.graticule = !wrapped;
@@ -2114,16 +2120,8 @@ impl FirstLookApp {
                 }
                 Action::Maximize(p) => self.toggle_maximize(p),
                 Action::SyncCamera(p) => self.sync_camera(p),
-                Action::AdoptView(p) => {
-                    let other = self.panes.iter().find_map(|(id, e)| match &e.pane {
-                        Pane::Scene(s) if *id != p && s.link_view => Some(*id),
-                        _ => None,
-                    });
-                    match other {
-                        Some(o) => self.sync_camera(o),
-                        None => self.sync_camera(p),
-                    }
-                }
+                Action::SyncView(p, fit) => self.sync_view(p, fit),
+                Action::AdoptView(p) => self.adopt_view(p),
                 Action::SendToFigure(p, tab) => {
                     match tab {
                         Some(t) => self.figure_tab_switch(t),
@@ -2811,6 +2809,67 @@ impl FirstLookApp {
                 [frac[0] * h[0], frac[1] * h[1], frac[2] * h[2]]
             });
             s.camera = firstlook_render::OrbitCamera { target, ..cam };
+        }
+    }
+
+    /// "Link view" was turned on for pane `p`: take the view of another
+    /// linked pane of the same sort, or (with none) lead with its own.
+    fn adopt_view(&mut self, p: PaneId) {
+        let Some(me) = self.panes.get(&p).map(|e| &e.pane) else {
+            return;
+        };
+        if let Pane::Scene(_) = me {
+            let other = self.panes.iter().find_map(|(id, e)| match &e.pane {
+                Pane::Scene(s) if *id != p && s.link_view => Some(*id),
+                _ => None,
+            });
+            self.sync_camera(other.unwrap_or(p));
+            return;
+        }
+        let lead = self.view_pane_ids().into_iter().find_map(|id| {
+            let e = self.panes.get(&id)?;
+            let shown = e.pane.shown()?;
+            (id != p && e.pane.link_view() && me.can_follow(&shown)).then_some(shown)
+        });
+        match lead {
+            Some(shown) => {
+                if let Some(e) = self.panes.get_mut(&p) {
+                    e.pane.follow(&shown);
+                }
+            }
+            None => self.sync_view(p, false),
+        }
+    }
+
+    /// Give every other flat pane with "Link view" on the view of pane
+    /// `from` (`fit`: the automatic fit, after a double-click).
+    pub(crate) fn sync_view(&mut self, from: PaneId, fit: bool) {
+        let Some(e) = self.panes.get(&from) else {
+            return;
+        };
+        if !e.pane.link_view() {
+            return;
+        }
+        let Some(shown) = (if fit {
+            Some(view_link::Shown::Fit)
+        } else {
+            e.pane.shown()
+        }) else {
+            return;
+        };
+        let line = matches!(e.pane, Pane::Line(_));
+        for id in self.view_pane_ids() {
+            if id == from {
+                continue;
+            }
+            let Some(e) = self.panes.get_mut(&id) else {
+                continue;
+            };
+            // A fit carries to the same sort of pane only.
+            if !e.pane.link_view() || matches!(e.pane, Pane::Line(_)) != line {
+                continue;
+            }
+            e.pane.follow(&shown);
         }
     }
 

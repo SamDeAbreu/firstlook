@@ -39,6 +39,15 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
         return;
     };
     let ann_cx = annotation_context(&entry.pane);
+    // What the pane shows before the controls change it (typed limits,
+    // Reset view), for linked panes to follow.
+    let fitting = |p: &Pane| match p {
+        Pane::Map(m) => (m.needs_fit, format!("{:?}", m.projection)),
+        Pane::Mesh(m) => (m.needs_fit, format!("{:?}", m.projection)),
+        _ => (false, String::new()),
+    };
+    let shown_before = format!("{:?}", entry.pane.shown());
+    let fit_before = fitting(&entry.pane);
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         match &mut entry.pane {
         Pane::Map(m) => {
@@ -52,7 +61,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
             dims(ui, id, &m.cf.dims.iter().map(|d| d.dim.clone()).collect::<Vec<_>>(), &m.coords, &m.free_dims(), &m.indices, &mut actions);
             color(ui, &registry, &mut m.color, m.range);
             overlays(ui, &registry, m, &candidates);
-            view(m, &mut app.settings, ui);
+            view(m, &mut app.settings, ui, id, in_figure, &mut actions);
             map_info(m, ui);
         }
         Pane::Line(l) => line_controls(ui, id, l, in_figure, &mut actions),
@@ -67,6 +76,16 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
             crate::annotations::editor(ui, annotations, cx);
         }
     });
+    if entry.pane.link_view() && !in_figure {
+        let fit_after = fitting(&entry.pane);
+        // Reset view (not a new projection or plot type, which refit this
+        // pane by itself and leave the others where they are).
+        let reset = fit_after.0 && !fit_before.0 && fit_after.1 == fit_before.1;
+        let refits = fit_after.0 && !reset;
+        if reset || (!refits && format!("{:?}", entry.pane.shown()) != shown_before) {
+            actions.push(Action::SyncView(id, reset));
+        }
+    }
     if to_line && let Some(Pane::Map(m)) = app.panes.get(&id).map(|e| &e.pane) {
         let (d, p) = (m.dataset, m.var.path.clone());
         app.close_map_into_line(id, d, &p);
@@ -255,6 +274,7 @@ fn mesh_controls(
             ui.checkbox(&mut m.coastlines, "Coastlines");
             ui.checkbox(&mut m.graticule, "Graticule");
         });
+        link_view_box(ui, id, &mut m.link_view, "maps", actions);
         if !m.markers.is_empty() {
             ui.checkbox(&mut m.show_marks, "Show markers")
                 .on_hover_text("Mark the cells whose time series are plotted");
@@ -321,6 +341,21 @@ fn scene_buttons(
         r.on_disabled_hover_text(why);
     }
     pick
+}
+
+/// The "Link view" checkbox of a flat pane; turning it on takes the view
+/// of the other linked panes (or leads with this one's).
+fn link_view_box(ui: &mut Ui, id: PaneId, on: &mut bool, what: &str, actions: &mut Vec<Action>) {
+    let hover = if what == "line plots" {
+        "Pan and zoom along the x axis together with the other line plots that have Link view on (dates line up across files). Steps (time) link with the link button in the tab bar.".to_string()
+    } else {
+        format!(
+            "Pan and zoom together with the other {what} that have Link view on: the same region by coordinates, even on different grids or projections. Steps (time) link with the link button in the tab bar."
+        )
+    };
+    if ui.checkbox(on, "Link view").on_hover_text(hover).changed() && *on {
+        actions.push(Action::AdoptView(id));
+    }
 }
 
 /// Controls of a 3-D pane.
@@ -1321,8 +1356,18 @@ fn color(ui: &mut Ui, registry: &ColormapRegistry, c: &mut ColorSettings, range:
     });
 }
 
-fn view(m: &mut MapPane, s: &mut crate::Settings, ui: &mut Ui) {
+fn view(
+    m: &mut MapPane,
+    s: &mut crate::Settings,
+    ui: &mut Ui,
+    id: PaneId,
+    in_figure: bool,
+    actions: &mut Vec<Action>,
+) {
     section(ui, "View", true, |ui| {
+        if !in_figure {
+            link_view_box(ui, id, &mut m.link_view, "maps", actions);
+        }
         if ui
             .checkbox(&mut m.lock_aspect, "Keep aspect ratio")
             .on_hover_text(
@@ -1429,6 +1474,9 @@ fn line_controls(
 ) {
     ui.label(RichText::new("Line plot").strong().size(14.5));
     ui.add_space(4.0);
+    if !in_figure {
+        link_view_box(ui, id, &mut l.link_view, "line plots", actions);
+    }
     line_axes(ui, id, l, in_figure);
     section(ui, "Series", true, |ui| {
         if l.series.is_empty() {

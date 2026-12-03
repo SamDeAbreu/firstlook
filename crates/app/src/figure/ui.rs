@@ -2328,10 +2328,8 @@ impl FirstLookApp {
         let new = self.instantiate_pane(&state, &ids);
         if let Some(e) = self.panes.get_mut(&new) {
             e.linked = false;
-            // A figure panel keeps its own camera.
-            if let Pane::Scene(s) = &mut e.pane {
-                s.link_view = false;
-            }
+            // A figure panel keeps its own camera and view.
+            e.pane.set_link_view(false);
         }
         self.load_map_coords(new);
         let (row, col) = self.figure.figure.free_cell();

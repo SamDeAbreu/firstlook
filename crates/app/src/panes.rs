@@ -149,6 +149,8 @@ pub struct MapPane {
     pub ready_ahead: usize,
     /// Extra layers drawn on top (same grid), each with its own style.
     pub overlays: Vec<Overlay>,
+    /// Follow (and lead) the pan and zoom of other panes with this on.
+    pub link_view: bool,
 }
 
 /// Most overlays a map can carry.
@@ -283,6 +285,7 @@ impl MapPane {
             graticule: true,
             ready_ahead: 0,
             overlays: Vec::new(),
+            link_view: false,
         }
     }
 
@@ -728,6 +731,8 @@ pub struct LinePane {
     pub x_range: Option<(f64, f64)>,
     /// Fixed y range (None = fit the data).
     pub y_range: Option<(f64, f64)>,
+    /// Follow (and lead) the x range of other line plots with this on.
+    pub link_view: bool,
     pub next_color: usize,
     /// Set when drawn as a figure panel: what the axes around it show.
     pub drawn: Option<LineAxes>,
@@ -758,6 +763,7 @@ impl LinePane {
             series: vec![],
             x_range: None,
             y_range: None,
+            link_view: false,
             next_color: 0,
             drawn: None,
             swap: false,

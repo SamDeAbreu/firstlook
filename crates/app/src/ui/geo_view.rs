@@ -89,6 +89,7 @@ pub fn show(
     }
     let mut view = m.geo_view.unwrap();
     let mut target = m.geo_target.unwrap_or(view);
+    let before = (target, params);
     let area_mode = shift || m.tool == super::tools::Tool::Box || m.area_drag.is_some();
     if super::tools::pans(resp, m.tool, area_mode) {
         let d = resp.drag_delta();
@@ -132,6 +133,11 @@ pub fn show(
     }
     m.geo_view = Some(view);
     m.geo_target = Some(target);
+    // Linked panes follow a pan, turn, zoom or reset made here.
+    if m.link_view && (target, params) != before {
+        ctx.actions
+            .push(Action::SyncView(ctx.id, resp.double_clicked()));
+    }
 
     // ---- Levels and the tiles under the visible part of the map. ----
     let (nx, ny) = m.extent();

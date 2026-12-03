@@ -42,6 +42,7 @@ Everything FirstLook does, and how. For installing it see [INSTALL.md](INSTALL.m
   ![RASM's curvilinear Arctic grid on a north polar stereographic map](screenshots/m7-rasm-polar.png)
 
   ![A cubed-sphere field on the globe](screenshots/m7-cubed-sphere.png)
+- **Link view** (in the controls: **View** for maps and globes, the **Map** section for mesh grids, the top of a line plot's controls): panes with it on pan and zoom together. Maps follow each other by coordinates, not grid cells, so a 2° and a 0.25° grid show the same region, a 0–360° and a −180–180° longitude grid line up, and a flat longitude/latitude heatmap, a projected map and a globe all show the same place (the globe turns to face it). Where coordinates don't match (different units, or none), linked maps show the same part of their grids instead. Line plots share their x range when their x axes are the same kind (dates, which line up across files and calendars, or numbers in the same units). A double-click (or **Reset view**) fits every linked pane. Changing projection or plot type leaves the other panes where they are. Turning Link view on takes the view of the panes already linked. Steps (time) link separately, with the link button in the tab bar. Figure panels never follow.
 - **Overlays**: up to four more variables of the same grid drawn over a map or globe. Add them from the **Overlays** section or a variable's context menu. Each has its own colormap, opacity and limits. Missing values stay transparent, so a land-only or ice-only field shows the base layer around it. The hover card lists every layer's value.
 
   ![An overlay of eastward wind over temperature](screenshots/m6-overlay.png)
@@ -174,7 +175,7 @@ firstlook serve ~/data/run1 ~/data/obs.nc # show these in a web browser (prints 
 | Globe / projections | **Globe** under Plot type, or **Map → Projection**; drag turns the globe |
 | Volume / surface / points | **Plot type** buttons in the controls; drag to orbit, scroll to zoom, double-click a point to turn around it |
 | Fly through a 3-D view | Focus it, then W/S forward/back, A/D sideways, Q/E down/up (Shift: faster); right-drag or Alt-drag to look around |
-| Show two 3-D views the same way | **Link view** in the View section of each pane's controls |
+| Pan and zoom panes together | **Link view** in each pane's controls (maps, globes, mesh grids, line plots and 3-D views) |
 | Overlay another variable | Right-click it → **Add as an overlay on the focused map**, or **Overlays** in the controls |
 | Play / pause an animation | Space, or the play button in the bottom bar |
 | Derive a variable | Right-click it → **Derive from …**, or **+ Derive** in the Data panel |

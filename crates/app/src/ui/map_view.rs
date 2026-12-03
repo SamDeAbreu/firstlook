@@ -81,6 +81,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
     let (Some(mut view), Some(target)) = (m.view, m.target_view) else {
         return;
     };
+    let target_before = m.target_view;
     let area_mode = shift || m.tool == super::tools::Tool::Box || m.area_drag.is_some();
     if super::tools::pans(&resp, m.tool, area_mode) {
         let d = resp.drag_delta();
@@ -113,6 +114,11 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
             m.target_view = Some(view);
             m.auto_fit = false;
         }
+    }
+    // Linked panes follow a pan, zoom or reset made here.
+    if m.link_view && m.target_view != target_before {
+        ctx.actions
+            .push(Action::SyncView(ctx.id, resp.double_clicked()));
     }
     let target = m.target_view.unwrap_or(target);
     if !view.close_to(&target) {

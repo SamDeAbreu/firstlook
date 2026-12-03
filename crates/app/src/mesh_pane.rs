@@ -58,6 +58,8 @@ pub struct MeshPane {
     /// Draw the markers (where series were taken).
     pub show_marks: bool,
     pub error: Option<String>,
+    /// Follow (and lead) the pan and zoom of other panes with this on.
+    pub link_view: bool,
 }
 
 impl MeshPane {
@@ -102,6 +104,7 @@ impl MeshPane {
             graticule: true,
             markers: vec![],
             error: None,
+            link_view: false,
         }
     }
 
