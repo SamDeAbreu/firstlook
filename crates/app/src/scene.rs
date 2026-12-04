@@ -144,6 +144,9 @@ pub struct ScenePane {
     pub show_box: bool,
     /// Share the camera with the other 3-D panes that have this on.
     pub link_view: bool,
+    /// Volumes: size the box by the true extents of its three axes
+    /// (distances where the units allow, else cell counts).
+    pub keep_aspect: bool,
     /// Part of the box shown, as fractions (0–1) along east, north and up.
     pub crop: [[f32; 2]; 3],
     /// Draw the crop's cut faces of a volume as solid slices.
@@ -219,6 +222,7 @@ impl ScenePane {
             error: None,
             show_box: true,
             link_view: false,
+            keep_aspect: false,
             crop: FULL_CROP,
             solid_cuts: true,
         }
@@ -444,8 +448,83 @@ impl ScenePane {
     }
 
     /// Half extents of the data box in world units.
+    /// A volume's extents along x, y and the vertical in metres, when every
+    /// axis has coordinates in units of length or degrees.
+    fn extents_m(&self) -> Option<[f64; 3]> {
+        let z = self.z_dim?;
+        let span = |d: usize| -> Option<(f64, f64)> {
+            let v = self
+                .coords
+                .get(d)?
+                .values
+                .as_ref()
+                .filter(|v| v.len() > 1)?;
+            Some((v[0], v[v.len() - 1]))
+        };
+        let mid_lat = match self.cf.dims.get(self.y_dim).map(|d| d.kind) {
+            Some(AxisKind::Latitude) => span(self.y_dim).map(|(a, b)| (a + b) / 2.0),
+            _ => None,
+        }
+        .unwrap_or(0.0);
+        let metres = |d: usize| -> Option<f64> {
+            let (a, b) = span(d)?;
+            let len = (b - a).abs();
+            let kind = self.cf.dims.get(d)?.kind;
+            let units = self.coords[d]
+                .dim
+                .units
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if kind == AxisKind::Longitude
+                || units.starts_with("degrees_e")
+                || units == "degree_east"
+            {
+                return Some(len * 111_320.0 * mid_lat.to_radians().cos().abs().max(0.01));
+            }
+            if kind == AxisKind::Latitude
+                || units.starts_with("degrees_n")
+                || units == "degree_north"
+            {
+                return Some(len * 110_574.0);
+            }
+            let k = match units.as_str() {
+                "m" | "meter" | "meters" | "metre" | "metres" => 1.0,
+                "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" => 1000.0,
+                "cm" => 0.01,
+                _ => return None,
+            };
+            Some(len * k)
+        };
+        let e = [metres(self.x_dim)?, metres(self.y_dim)?, metres(z)?];
+        e.iter().all(|v| v.is_finite() && *v > 0.0).then_some(e)
+    }
+
+    /// Whether "Keep aspect ratio" uses distances (else cell counts).
+    pub fn aspect_by_distance(&self) -> bool {
+        self.extents_m().is_some()
+    }
+
     pub fn half(&self) -> [f32; 3] {
         let s = self.var.shape();
+        // A volume in its true proportions: distances, or cells.
+        if self.kind == SceneKind::Volume
+            && self.keep_aspect
+            && let Some(z) = self.z_dim
+        {
+            let [w, d, h] = self.extents_m().unwrap_or([
+                s[self.x_dim] as f64,
+                s[self.y_dim] as f64,
+                s[z] as f64,
+            ]);
+            let m = w.max(d).max(h * self.exaggeration as f64).max(1e-9);
+            return [
+                (0.5 * w / m) as f32,
+                (0.5 * h * self.exaggeration as f64 / m).max(1e-4) as f32,
+                (0.5 * d / m) as f32,
+            ];
+        }
         let geographic = self
             .cf
             .dims

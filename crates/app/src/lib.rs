@@ -241,6 +241,15 @@ pub enum Msg {
     },
 }
 
+/// A plot type to switch a pane to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PlotAs {
+    Heatmap,
+    Line,
+    Globe,
+    Scene(scene::SceneKind),
+}
+
 /// Things panes and panels ask the app to do (applied after drawing).
 pub enum Action {
     Focus(PaneId),
@@ -305,6 +314,8 @@ pub enum Action {
     /// A flat map that is not on longitude/latitude, onto a globe (by its
     /// grid mapping, or stretched over the sphere).
     ToGlobe(PaneId),
+    /// Show the pane's variable as another plot type (from any type).
+    PlotAs(PaneId, PlotAs),
     /// A click on a cell of a curvilinear/unstructured map.
     PickCell {
         pane: PaneId,
@@ -1035,6 +1046,132 @@ impl FirstLookApp {
                 self.load_map_coords(pane);
             }
             _ => {}
+        }
+    }
+
+    /// Show pane `pane`'s variable as `what`, whatever it shows now: a
+    /// 3-D view or globe goes back through the heatmap when needed.
+    pub(crate) fn plot_as(&mut self, pane: PaneId, what: PlotAs) {
+        // A line plot: its first series' variable, as a heatmap first.
+        if let Some(Pane::Line(l)) = self.panes.get(&pane).map(|e| &e.pane) {
+            if what == PlotAs::Line {
+                return;
+            }
+            let Some((d, path)) = l.primary().map(|s| (s.dataset, s.var.path.clone())) else {
+                return;
+            };
+            self.focused = Some(pane);
+            self.plot_variable(d, &path, Target::Focused);
+            if what != PlotAs::Heatmap
+                && !matches!(self.panes.get(&pane).map(|e| &e.pane), Some(Pane::Line(_)))
+            {
+                self.plot_as(pane, what);
+            }
+            return;
+        }
+        let Some((dataset, path)) = self.panes.get(&pane).and_then(|e| match &e.pane {
+            Pane::Map(m) => Some((m.dataset, m.var.path.clone())),
+            Pane::Scene(s) => Some((s.dataset, s.var.path.clone())),
+            Pane::Mesh(m) => Some((m.dataset, m.var.path.clone())),
+            _ => None,
+        }) else {
+            return;
+        };
+        let native_mesh = |p: &Pane| matches!(p, Pane::Mesh(m) if m.spec.synth.is_none());
+        let back_to_map = |app: &mut Self| {
+            let p = app.panes.get(&pane).map(|e| &e.pane);
+            if matches!(p, Some(Pane::Scene(_)))
+                || matches!(p, Some(Pane::Mesh(m)) if m.spec.synth.is_some())
+            {
+                app.scene_to_map(pane);
+            }
+        };
+        match what {
+            PlotAs::Line => self.close_map_into_line(pane, dataset, &path),
+            PlotAs::Heatmap => {
+                let p = self.panes.get_mut(&pane).map(|e| &mut e.pane);
+                match p {
+                    Some(Pane::Map(m)) => {
+                        m.projection = None;
+                        m.geo_view = None;
+                        m.geo_target = None;
+                        m.needs_fit = true;
+                    }
+                    // An unstructured grid has no flat heatmap: a flat map.
+                    Some(Pane::Mesh(m)) if m.spec.synth.is_none() => {
+                        m.projection = firstlook_render::ProjParams::new(
+                            firstlook_render::Projection::PlateCarree,
+                        );
+                        m.geo_view = None;
+                        m.geo_target = None;
+                        m.needs_fit = true;
+                    }
+                    _ => back_to_map(self),
+                }
+            }
+            PlotAs::Globe => {
+                back_to_map(self);
+                let ortho =
+                    firstlook_render::ProjParams::new(firstlook_render::Projection::Orthographic);
+                match self.panes.get_mut(&pane).map(|e| &mut e.pane) {
+                    Some(Pane::Map(m)) => {
+                        let lonlat = !m.rotated_grid
+                            && m.cf.dims[m.x_dim].kind == AxisKind::Longitude
+                            && m.cf.dims[m.y_dim].kind == AxisKind::Latitude;
+                        if lonlat {
+                            m.projection = Some(ortho);
+                            m.geo_view = None;
+                            m.geo_target = None;
+                            m.needs_fit = true;
+                        } else {
+                            self.map_to_globe(pane);
+                        }
+                    }
+                    Some(Pane::Mesh(m)) => {
+                        m.projection = ortho;
+                        m.geo_view = None;
+                        m.geo_target = None;
+                        m.needs_fit = true;
+                    }
+                    _ => {}
+                }
+            }
+            PlotAs::Scene(kind) => {
+                if self.panes.get(&pane).is_some_and(|e| native_mesh(&e.pane)) {
+                    return;
+                }
+                back_to_map(self);
+                match self.panes.get(&pane).map(|e| &e.pane) {
+                    Some(Pane::Map(_)) => {
+                        self.open_scene(pane, kind);
+                        self.load_map_coords(pane);
+                    }
+                    Some(Pane::Scene(s)) if s.kind != kind => {
+                        let Some(meta) = self.dataset(s.dataset).map(|d| d.meta.clone()) else {
+                            return;
+                        };
+                        let mut n = scene::ScenePane::new(
+                            s.dataset,
+                            s.source_uid,
+                            &meta,
+                            &s.var,
+                            kind,
+                            s.x_dim,
+                            s.y_dim,
+                            s.indices.clone(),
+                            s.color.clone(),
+                        );
+                        n.coords = s.coords.clone();
+                        n.camera = s.camera;
+                        n.link_view = s.link_view;
+                        n.keep_aspect = s.keep_aspect;
+                        if let Some(e) = self.panes.get_mut(&pane) {
+                            e.pane = Pane::Scene(Box::new(n));
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -2112,6 +2249,7 @@ impl FirstLookApp {
                 Action::ToScene(p, kind) => self.open_scene(p, kind),
                 Action::ToMap(p) => self.scene_to_map(p),
                 Action::ToGlobe(p) => self.map_to_globe(p),
+                Action::PlotAs(p, what) => self.plot_as(p, what),
                 Action::PickCell { pane, cell } => self.pick_cell(pane, cell),
                 Action::ToggleLink(p) => {
                     if let Some(e) = self.panes.get_mut(&p) {

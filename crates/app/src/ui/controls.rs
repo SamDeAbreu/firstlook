@@ -6,7 +6,7 @@ use crate::icons::{self, Icon};
 use crate::panes::{LinePane, MapPane, Pane, PaneId, SeriesState};
 use crate::scene::{OpacityCurve, SceneData, SceneKind, ScenePane};
 use crate::state::{ColorSettings, LimitsMode};
-use crate::{Action, FirstLookApp};
+use crate::{Action, FirstLookApp, PlotAs};
 use egui::{RichText, Ui};
 use firstlook_core::cf::AxisKind;
 use firstlook_core::coords::{Coord, format_data_value};
@@ -105,70 +105,83 @@ fn plot_type_map(
     id: PaneId,
     actions: &mut Vec<Action>,
 ) -> bool {
-    let mut to_line = false;
     let globe = m
         .projection
         .is_some_and(|p| p.proj == Projection::Orthographic);
-    let geographic = m.is_geographic();
+    plot_types(
+        ui,
+        id,
+        if globe {
+            PlotAs::Globe
+        } else {
+            PlotAs::Heatmap
+        },
+        Avail {
+            globe: m.coords_loaded,
+            volume: volume_ok(&m.var, m.x_dim, m.y_dim),
+            grid: true,
+            points: points_ok,
+            heatmap: true,
+        },
+        actions,
+    );
+    false
+}
+
+/// A plot type button: icon, type, enabled, tooltip, why disabled.
+type TypeButton = (Icon, PlotAs, bool, &'static str, &'static str);
+
+/// Which plot types a pane can switch to.
+struct Avail {
+    heatmap: bool,
+    globe: bool,
+    volume: bool,
+    /// Surface (a gridded slice).
+    grid: bool,
+    points: bool,
+}
+
+/// The plot types, the same for every pane: the current one highlighted,
+/// any other a click away.
+fn plot_types(ui: &mut Ui, id: PaneId, current: PlotAs, ok: Avail, actions: &mut Vec<Action>) {
     section(ui, "Plot type", true, |ui| {
-        egui::Grid::new("plot_types")
+        egui::Grid::new(("plot_types", id))
             .num_columns(3)
             .spacing([4.0, 4.0])
             .show(ui, |ui| {
-                if icons::button(
-                    ui,
-                    Icon::Heatmap,
-                    Some("Heatmap"),
-                    !globe,
-                    "2-D slice colored by value",
-                )
-                .clicked()
-                    && globe
-                {
-                    set_projection(m, None);
-                }
-                if icons::button(
-                    ui,
-                    Icon::Line,
-                    Some("Line"),
-                    false,
-                    "Show this variable as a 1-D profile in this pane",
-                )
-                .clicked()
-                {
-                    to_line = true;
-                }
-                let r = ui
-                    .add_enabled_ui(m.coords_loaded, |ui| {
-                        icons::button(
-                            ui,
-                            Icon::Globe,
-                            Some("Globe"),
-                            globe,
-                            if geographic {
-                                "The field on a globe: drag to turn it, scroll to zoom"
-                            } else {
-                                "The field on a globe, placed by the file's grid mapping (projected or rotated-pole grids). Without one, the grid is stretched over the sphere, with no geographic meaning."
-                            },
-                        )
-                    })
-                    .inner;
-                if r.clicked() && !globe {
-                    if geographic {
-                        set_projection(m, Some(ProjParams::new(Projection::Orthographic)));
-                    } else {
-                        actions.push(Action::ToGlobe(id));
+                let rows: [[TypeButton; 3]; 2] = [
+                    [
+                        (Icon::Heatmap, PlotAs::Heatmap, ok.heatmap, "2-D slice colored by value", ""),
+                        (Icon::Line, PlotAs::Line, true, "This variable as a 1-D profile in this pane", ""),
+                        (Icon::Globe, PlotAs::Globe, ok.globe, "The field on a globe: drag to turn it, scroll to zoom", "Reading the coordinates…"),
+                    ],
+                    [
+                        (Icon::Volume, PlotAs::Scene(SceneKind::Volume), ok.volume, "The 3-D field as a volume: direct rendering or intensity projections", "Volumes need a third dimension (e.g. depth or level) on a regular grid"),
+                        (Icon::Surface, PlotAs::Scene(SceneKind::Surface), ok.grid, "The slice as a lit 3-D surface, height and color from the value", "Surfaces need a regular grid"),
+                        (Icon::Points, PlotAs::Scene(SceneKind::Points), ok.points, "A point cloud placed by longitude/latitude (and depth) variables of the same shape", "Points need longitude/latitude (or x/y) variables with the same dimensions"),
+                    ],
+                ];
+                for row in rows {
+                    for (icon, what, enabled, tip, why) in row {
+                        let label = match what {
+                            PlotAs::Heatmap => "Heatmap",
+                            PlotAs::Line => "Line",
+                            PlotAs::Globe => "Globe",
+                            PlotAs::Scene(k) => k.label(),
+                        };
+                        let on = current == what;
+                        let r = ui
+                            .add_enabled_ui(enabled, |ui| icons::button(ui, icon, Some(label), on, tip))
+                            .inner;
+                        if r.clicked() && !on {
+                            actions.push(Action::PlotAs(id, what));
+                        }
+                        r.on_disabled_hover_text(why);
                     }
-                }
-                r.on_disabled_hover_text("Reading the coordinates…");
-                ui.end_row();
-                let vol_ok = volume_ok(&m.var, m.x_dim, m.y_dim);
-                if let Some(k) = scene_buttons(ui, None, vol_ok, points_ok) {
-                    actions.push(Action::ToScene(id, k));
+                    ui.end_row();
                 }
             });
     });
-    to_line
 }
 
 /// Controls of a curvilinear/unstructured map.
@@ -198,20 +211,28 @@ fn mesh_controls(
         );
     }
     ui.add_space(4.0);
+    {
+        let synth = m.spec.synth.as_ref().map(|g| g.dims());
+        let globe = m.projection.proj == Projection::Orthographic;
+        plot_types(
+            ui,
+            id,
+            if globe {
+                PlotAs::Globe
+            } else {
+                PlotAs::Heatmap
+            },
+            Avail {
+                heatmap: true,
+                globe: true,
+                volume: synth.is_some_and(|(x, y)| volume_ok(&m.var, x, y)),
+                grid: synth.is_some(),
+                points: false,
+            },
+            actions,
+        );
+    }
     if m.spec.synth.is_some() {
-        ui.horizontal(|ui| {
-            if icons::button(
-                ui,
-                Icon::Heatmap,
-                Some("Heatmap"),
-                false,
-                "Back to the flat heatmap on the data's own grid",
-            )
-            .clicked()
-            {
-                actions.push(Action::ToMap(id));
-            }
-        });
         if m.spec.kind == firstlook_core::mesh::MeshKind::Wrapped {
             ui.label(
                 RichText::new("No geographic coordinates: x runs around the sphere and y from pole to pole. Positions and coastlines have no geographic meaning here.")
@@ -299,50 +320,6 @@ fn volume_ok(v: &firstlook_core::Variable, x: usize, y: usize) -> bool {
     (0..v.ndim()).any(|d| d != x && d != y && v.dims[d].len > 1)
 }
 
-/// Volume / Surface / Points buttons; returns the one clicked.
-fn scene_buttons(
-    ui: &mut Ui,
-    current: Option<SceneKind>,
-    vol_ok: bool,
-    points_ok: bool,
-) -> Option<SceneKind> {
-    let mut pick = None;
-    for (icon, kind, ok, tip, why) in [
-        (
-            Icon::Volume,
-            SceneKind::Volume,
-            vol_ok,
-            "The 3-D field as a volume: direct rendering or intensity projections",
-            "Volumes need a third dimension (e.g. depth or level)",
-        ),
-        (
-            Icon::Surface,
-            SceneKind::Surface,
-            true,
-            "The slice as a lit 3-D surface, height and color from the value",
-            "",
-        ),
-        (
-            Icon::Points,
-            SceneKind::Points,
-            points_ok,
-            "A point cloud placed by longitude/latitude (and depth) variables of the same shape",
-            "Points need longitude/latitude (or x/y) variables with the same dimensions",
-        ),
-    ] {
-        let r = ui
-            .add_enabled_ui(ok, |ui| {
-                icons::button(ui, icon, Some(kind.label()), current == Some(kind), tip)
-            })
-            .inner;
-        if r.clicked() && current != Some(kind) {
-            pick = Some(kind);
-        }
-        r.on_disabled_hover_text(why);
-    }
-    pick
-}
-
 /// The "Link view" checkbox of a flat pane; turning it on takes the view
 /// of the other linked panes (or leads with this one's).
 fn link_view_box(ui: &mut Ui, id: PaneId, on: &mut bool, what: &str, actions: &mut Vec<Action>) {
@@ -386,50 +363,20 @@ fn scene_controls_inner(
     ui.label(RichText::new(s.var.display_name()).strong().size(14.5));
     ui.label(RichText::new(&s.var.path).weak().small());
     ui.add_space(4.0);
-    section(ui, "Plot type", true, |ui| {
-        egui::Grid::new("scene_types")
-            .num_columns(3)
-            .spacing([4.0, 4.0])
-            .show(ui, |ui| {
-                if icons::button(
-                    ui,
-                    Icon::Heatmap,
-                    Some("Heatmap"),
-                    false,
-                    "Back to a map of this variable",
-                )
-                .clicked()
-                {
-                    actions.push(Action::ToMap(id));
-                }
-                ui.end_row();
-                let points_ok = meta.is_some_and(|m| crate::scene::has_points(m, &s.var));
-                if let Some(k) = scene_buttons(
-                    ui,
-                    Some(s.kind),
-                    volume_ok(&s.var, s.x_dim, s.y_dim),
-                    points_ok,
-                ) && let Some(meta) = meta
-                {
-                    {
-                        let mut n = ScenePane::new(
-                            s.dataset,
-                            s.source_uid,
-                            meta,
-                            &s.var,
-                            k,
-                            s.x_dim,
-                            s.y_dim,
-                            s.indices.clone(),
-                            s.color.clone(),
-                        );
-                        n.coords = s.coords.clone();
-                        n.camera = s.camera;
-                        *s = n;
-                    }
-                }
-            });
-    });
+    let points_ok = meta.is_some_and(|m| crate::scene::has_points(m, &s.var));
+    plot_types(
+        ui,
+        id,
+        PlotAs::Scene(s.kind),
+        Avail {
+            heatmap: true,
+            globe: true,
+            volume: volume_ok(&s.var, s.x_dim, s.y_dim),
+            grid: true,
+            points: points_ok,
+        },
+        actions,
+    );
     if s.kind == SceneKind::Volume {
         section(ui, "Axes", true, |ui| {
             ui.horizontal(|ui| {
@@ -490,9 +437,34 @@ fn scene_controls_inner(
                 ui.label("Samples per ray");
                 ui.add(egui::Slider::new(&mut s.steps, 32..=1024).logarithmic(true));
             });
+            let by_distance = s.aspect_by_distance();
+            if ui
+                .checkbox(&mut s.keep_aspect, "Keep aspect ratio")
+                .on_hover_text(if by_distance {
+                    "Size the box by the true extents of its three axes (degrees as distances on the Earth), as the map does. Thin layers like the ocean or atmosphere need a large vertical scale to be seen."
+                } else {
+                    "Size the box by the number of cells along each axis (the axes' units cannot be compared as distances)."
+                })
+                .changed()
+            {
+                // True proportions start unexaggerated; back to the default box at 1.
+                s.exaggeration = 1.0;
+            }
+            if s.keep_aspect {
+                ui.label(
+                    RichText::new(if by_distance {
+                        "By distance (degrees as km)"
+                    } else {
+                        "By cells (units not comparable)"
+                    })
+                    .weak()
+                    .small(),
+                );
+            }
             ui.horizontal(|ui| {
                 ui.label("Vertical scale");
-                ui.add(egui::Slider::new(&mut s.exaggeration, 0.1..=8.0).logarithmic(true));
+                let max = if s.keep_aspect { 10_000.0 } else { 8.0 };
+                ui.add(egui::Slider::new(&mut s.exaggeration, 0.1..=max).logarithmic(true));
             });
             info_line(ui, s);
         }),
@@ -612,7 +584,7 @@ fn scene_controls_inner(
             }
         });
         ui.label(
-            RichText::new("Drag to orbit, scroll to zoom, double-click a point to turn around it.")
+            RichText::new("Drag to orbit, right-drag (or Alt-drag) to look around, scroll to zoom, double-click a point to turn around it. With the view focused, W/A/S/D fly (Q/E down and up, Shift faster).")
                 .weak()
                 .small(),
         );
@@ -1474,6 +1446,25 @@ fn line_controls(
 ) {
     ui.label(RichText::new("Line plot").strong().size(14.5));
     ui.add_space(4.0);
+    // Back to a map or 3-D view of the first series' variable.
+    if !in_figure && let Some(s) = l.primary() {
+        let v = &s.var;
+        let n = v.ndim();
+        let two_d = v.dims.iter().filter(|d| d.len > 1).count() >= 2;
+        plot_types(
+            ui,
+            id,
+            PlotAs::Line,
+            Avail {
+                heatmap: two_d,
+                globe: two_d,
+                volume: n >= 3 && volume_ok(v, n - 1, n - 2),
+                grid: two_d,
+                points: false,
+            },
+            actions,
+        );
+    }
     if !in_figure {
         link_view_box(ui, id, &mut l.link_view, "line plots", actions);
     }

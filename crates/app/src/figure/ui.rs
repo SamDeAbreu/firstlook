@@ -1138,12 +1138,6 @@ fn interact(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, drawn: &PageOut) 
     let grips = app
         .figure
         .selected
-        .filter(|&s| {
-            matches!(
-                app.figure.figure.panels.get(s).map(|p| p.place),
-                Some(Place::Inset { .. })
-            )
-        })
         .and_then(|s| drawn.panels.iter().find(|(i, _)| *i == s))
         .map(|(_, r)| inset_grips(*r));
     let on_handle = ptr.is_some_and(|p| {
@@ -1221,6 +1215,9 @@ fn interact(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, drawn: &PageOut) 
         Stroke::new(1.5, accent),
         egui::StrokeKind::Outside,
     );
+    if let Some(Place::Cell { .. }) = app.figure.figure.panels.get(sel).map(|p| p.place) {
+        move_cell(app, ui, map, sel, rect);
+    }
     if let Some(Place::Inset { .. }) = app.figure.figure.panels.get(sel).map(|p| p.place) {
         let (strip, corner) = inset_grips(rect);
         ui.painter()
@@ -1245,6 +1242,90 @@ fn interact(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, drawn: &PageOut) 
         );
         drag(app, &mv, Drag::InsetMove(sel), map);
         drag(app, &rs, Drag::InsetSize(sel), map);
+    }
+}
+
+/// The selected grid panel's "drag to move" strip: dropped on another
+/// panel the two trade places; dropped on an empty cell it moves there.
+fn move_cell(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, sel: usize, rect: Rect) {
+    let accent = crate::theme::ACCENT;
+    let (strip, _) = inset_grips(rect);
+    let resp = ui
+        .interact(strip, ui.scope_id().with(("cell_move", sel)), Sense::drag())
+        .on_hover_text("Drag onto another panel to swap them, or onto an empty cell to move there");
+    ui.painter().rect_filled(
+        strip,
+        2.0,
+        accent.gamma_multiply(if resp.hovered() || resp.dragged() {
+            0.9
+        } else {
+            0.7
+        }),
+    );
+    ui.painter().text(
+        strip.center(),
+        Align2::CENTER_CENTER,
+        "drag to move",
+        FontId::proportional(9.0),
+        Color32::WHITE,
+    );
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    // The cell under the pointer.
+    let f = &app.figure.figure;
+    let target = ui.input(|i| i.pointer.interact_pos()).and_then(|p| {
+        (0..f.rows.len())
+            .flat_map(|r| (0..f.cols.len()).map(move |c| (r, c)))
+            .find(|&(r, c)| map.rect(f.cell_rect(r, c, 1, 1)).contains(p))
+    });
+    if resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        // Where it would go: the panel there (it swaps) or the empty cell.
+        if let Some((r, c)) = target {
+            let to = match f.covered(r, c) {
+                Some(j) => map.rect(f.panel_rect(&f.panels[j])),
+                None => map.rect(f.cell_rect(r, c, 1, 1)),
+            };
+            ui.painter()
+                .rect_filled(to, 2.0, accent.gamma_multiply(0.18));
+            ui.painter()
+                .rect_stroke(to, 2.0, Stroke::new(2.0, accent), egui::StrokeKind::Inside);
+        }
+        if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+            ui.painter().rect_stroke(
+                Rect::from_center_size(p, rect.size() * 0.35),
+                2.0,
+                Stroke::new(1.5, accent.gamma_multiply(0.8)),
+                egui::StrokeKind::Middle,
+            );
+        }
+    }
+    if resp.drag_stopped()
+        && let Some((r, c)) = target
+    {
+        let f = &mut app.figure.figure;
+        let old = f.panels[sel].place;
+        let Place::Cell { rows, cols, .. } = old else {
+            return;
+        };
+        // Onto another panel: take its cell (its top-left); keep the span
+        // where it fits.
+        let (r, c) = match f.covered(r, c) {
+            Some(j) if j != sel => match f.panels[j].place {
+                Place::Cell { row, col, .. } => (row, col),
+                _ => (r, c),
+            },
+            Some(_) => return,
+            None => (r, c),
+        };
+        f.panels[sel].place = Place::Cell {
+            row: r,
+            col: c,
+            rows: rows.min(f.rows.len() - r),
+            cols: cols.min(f.cols.len() - c),
+        };
+        f.settle_cell(sel, old);
     }
 }
 
@@ -1510,9 +1591,17 @@ fn toolbar(app: &mut FirstLookApp, ui: &mut Ui) {
         ui.add(egui::DragValue::new(&mut nr).range(1..=8).suffix(" rows"));
         ui.add(egui::DragValue::new(&mut nc).range(1..=8).suffix(" cols"));
         if nr != f.rows.len() || nc != f.cols.len() {
-            f.rows.resize(nr, 1.0);
-            f.cols.resize(nc, 1.0);
-            f.clamp_places();
+            // Panels in removed rows or columns go (undo brings them back).
+            let gone = f.shrink_grid(nr, nc);
+            if !gone.is_empty() {
+                // Indices after removed panels shifted.
+                app.figure.selected = None;
+            }
+            for p in gone {
+                if let Some(e) = app.panes.remove(&p.pane) {
+                    crate::cancel_pane(&e.pane);
+                }
+            }
         }
         ui.label("Gaps");
         ui.add(

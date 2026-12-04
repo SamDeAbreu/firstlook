@@ -513,7 +513,7 @@ impl Default for Figure {
             height_cm: 8.0,
             margin_cm: 0.2,
             rows: vec![1.0],
-            cols: vec![1.0, 1.0],
+            cols: vec![1.0],
             hgap_cm: 0.4,
             vgap_cm: 0.4,
             panels: vec![],
@@ -622,6 +622,42 @@ impl Figure {
             [j] if !cells_overlap(&old, &new) => self.panels[*j].place = old,
             _ => self.panels[i].place = old,
         }
+    }
+
+    /// Set the grid to `nr` rows and `nc` columns. Grid panels whose cell
+    /// is in a removed row or column are removed and returned (insets
+    /// stay); panels spanning into removed cells are cut back.
+    pub fn shrink_grid(&mut self, nr: usize, nc: usize) -> Vec<Panel> {
+        let (nr, nc) = (nr.max(1), nc.max(1));
+        // Rows keep their height: the page grows or shrinks with them (as
+        // when sending a pane adds a row). The width is the journal's.
+        let (old_sum, old_n) = (self.rows.iter().sum::<f32>(), self.rows.len());
+        if nr != old_n && old_sum > 0.0 {
+            let new_sum = if nr < old_n {
+                self.rows[..nr].iter().sum::<f32>()
+            } else {
+                old_sum + (nr - old_n) as f32
+            };
+            let m = 2.0 * self.margin_cm;
+            let gaps = |n: usize| self.vgap_cm * (n.max(1) - 1) as f32;
+            let cells = (self.height_cm - m - gaps(old_n)).max(0.1);
+            let h = cells * new_sum / old_sum + m + gaps(nr);
+            self.height_cm = ((h * 10.0).round() / 10.0).clamp(2.0, 60.0);
+        }
+        self.rows.resize(nr, 1.0);
+        self.cols.resize(nc, 1.0);
+        let mut gone = vec![];
+        let mut i = 0;
+        while i < self.panels.len() {
+            match self.panels[i].place {
+                Place::Cell { row, col, .. } if row >= nr || col >= nc => {
+                    gone.push(self.remove_panel(i));
+                }
+                _ => i += 1,
+            }
+        }
+        self.clamp_into_grid();
+        gone
     }
 
     /// Keep cell panels inside the grid after rows or columns are removed;
@@ -1193,30 +1229,70 @@ mod tests {
 
     #[test]
     fn free_cells_fill_then_add_rows() {
+        // A new figure is one cell.
         let mut f = Figure::default();
-        f.panels.push(Panel::at(
-            1,
-            Place::Cell {
-                row: 0,
-                col: 0,
-                rows: 1,
-                cols: 1,
-            },
-        ));
-        assert_eq!(f.free_cell(), (0, 1));
-        f.panels.push(Panel::at(
-            2,
-            Place::Cell {
-                row: 0,
-                col: 1,
-                rows: 1,
-                cols: 1,
-            },
-        ));
+        assert_eq!((f.rows.len(), f.cols.len()), (1, 1));
+        assert_eq!(f.free_cell(), (0, 0));
+        f.panels.push(Panel::at(1, cell(0, 0, 1, 1)));
+        // Full: a row is added and the page grows to keep the cell size.
         let h = f.height_cm;
         assert_eq!(f.free_cell(), (1, 0));
         assert_eq!(f.rows.len(), 2);
         assert!((f.height_cm - 2.0 * h).abs() < 1e-4);
+        // With two columns, the free cell beside the first is used first.
+        let mut f = Figure {
+            cols: vec![1.0, 1.0],
+            ..Default::default()
+        };
+        f.panels.push(Panel::at(1, cell(0, 0, 1, 1)));
+        assert_eq!(f.free_cell(), (0, 1));
+    }
+
+    #[test]
+    fn removing_rows_removes_their_panels() {
+        let mut f = Figure {
+            rows: vec![1.0, 1.0],
+            cols: vec![1.0, 1.0],
+            ..Default::default()
+        };
+        f.panels.push(Panel::at(1, cell(0, 0, 1, 1)));
+        f.panels.push(Panel::at(2, cell(1, 0, 1, 1)));
+        f.panels.push(Panel::at(3, cell(0, 1, 2, 1)));
+        f.panels.push(Panel::at(
+            4,
+            Place::Inset {
+                x: 1.0,
+                y: 1.0,
+                w: 2.0,
+                h: 2.0,
+            },
+        ));
+        f.bars.push(SharedBar {
+            panels: vec![0, 1],
+            below: false,
+            label: None,
+        });
+        let h = f.height_cm;
+        let gone = f.shrink_grid(1, 2);
+        assert_eq!(gone.iter().map(|p| p.pane).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(f.rows.len(), 1);
+        // The page loses the row's height (and its gap), so cells keep their shape.
+        let cell_h = (h - 2.0 * f.margin_cm - f.vgap_cm) / 2.0;
+        assert!(
+            (f.height_cm - (cell_h + 2.0 * f.margin_cm)).abs() < 0.06,
+            "{}",
+            f.height_cm
+        );
+        // The rest stay where they were; the spanning panel is cut back,
+        // the inset is untouched, and a colorbar left with one panel goes.
+        assert_eq!(f.panels.len(), 3);
+        assert_eq!(f.panels[0].place, cell(0, 0, 1, 1));
+        assert_eq!(f.panels[1].place, cell(0, 1, 1, 1));
+        assert!(matches!(f.panels[2].place, Place::Inset { .. }));
+        assert!(f.bars.is_empty());
+        // Removing a column works the same way.
+        let gone = f.shrink_grid(1, 1);
+        assert_eq!(gone.iter().map(|p| p.pane).collect::<Vec<_>>(), vec![3]);
     }
 
     fn cell(row: usize, col: usize, rows: usize, cols: usize) -> Place {

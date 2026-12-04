@@ -5,7 +5,7 @@ use super::layout::PaneCtx;
 use super::map_view::{paint_id, range_for};
 use crate::Action;
 use crate::scene::{SceneData, SceneKind, ScenePane};
-use egui::{Align2, Color32, FontId, Rect, RichText, Sense, Ui, pos2, vec2};
+use egui::{Align2, Color32, FontId, Rect, Sense, Ui, pos2, vec2};
 use firstlook_core::coords::format_data_value;
 use firstlook_render::{HeatmapStyle, Norm, SceneContent, ScenePaint};
 
@@ -253,12 +253,6 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
     if s.link_view && s.camera != camera_before {
         ctx.actions.push(Action::SyncCamera(ctx.id));
     }
-    resp.on_hover_text(
-        RichText::new(
-            "Drag to orbit, right-drag (or Alt-drag) to look around, scroll to zoom, WASD to fly (Q/E down/up, Shift faster), double-click to turn around a point",
-        )
-        .small(),
-    );
 }
 
 /// Axes in the bottom-left corner that turn with the camera: east, north and
