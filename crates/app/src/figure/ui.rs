@@ -1077,9 +1077,11 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
                 Color32::from_black_alpha(60),
             );
             let drawn = draw_page(app, ui, map, true);
+            // Resize handles first, so the selected panel's grips (added
+            // later, so on top) win where they overlap a grid line.
+            layout_handles(app, ui, map);
             interact(app, ui, map, &drawn);
             grid_overlay(app, ui, map);
-            layout_handles(app, ui, map);
         });
 }
 
@@ -1249,24 +1251,24 @@ fn interact(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, drawn: &PageOut) 
 /// panel the two trade places; dropped on an empty cell it moves there.
 fn move_cell(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, sel: usize, rect: Rect) {
     let accent = crate::theme::ACCENT;
-    let (strip, _) = inset_grips(rect);
+    let strip = cell_grip(rect);
     let resp = ui
         .interact(strip, ui.scope_id().with(("cell_move", sel)), Sense::drag())
         .on_hover_text("Drag onto another panel to swap them, or onto an empty cell to move there");
     ui.painter().rect_filled(
         strip,
-        2.0,
+        strip.height() / 2.0,
         accent.gamma_multiply(if resp.hovered() || resp.dragged() {
-            0.9
+            1.0
         } else {
-            0.7
+            0.85
         }),
     );
     ui.painter().text(
         strip.center(),
         Align2::CENTER_CENTER,
         "drag to move",
-        FontId::proportional(9.0),
+        FontId::proportional(11.0),
         Color32::WHITE,
     );
     if resp.hovered() || resp.dragged() {
@@ -1327,6 +1329,13 @@ fn move_cell(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, sel: usize, rect
         };
         f.settle_cell(sel, old);
     }
+}
+
+/// A grid panel's move grip: a pill inside the top of the panel, clear of
+/// the row and column lines in the gaps around it.
+fn cell_grip(rect: Rect) -> Rect {
+    let w = 110.0_f32.min(rect.width() - 8.0).max(24.0);
+    Rect::from_center_size(pos2(rect.center().x, rect.top() + 14.0), vec2(w, 20.0))
 }
 
 /// An inset's move strip (above it) and resize corner, on screen.
