@@ -222,6 +222,17 @@ pub enum Body {
     Response(Response),
 }
 
+/// A message that arrived whole but could not be decoded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unreadable {
+    /// Its id, when that much could be read.
+    pub id: Option<u64>,
+    pub reason: String,
+}
+
+/// What [`Envelope::recv_lenient`] read.
+pub type Received = Result<Envelope, Unreadable>;
+
 /// A message with the id that pairs a response with its request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
@@ -248,6 +259,27 @@ impl Envelope {
         let (payload, n) = read_frame(r)?;
         Ok((Envelope::decode(&payload)?, n))
     }
+
+    /// Like [`Envelope::recv`], but a frame that arrived whole and could
+    /// not be decoded (a message a newer peer added) is `Err` inside `Ok`,
+    /// with the id read from its start when there is one: the stream is
+    /// still in step, so the other side can be answered and the
+    /// connection kept.
+    pub fn recv_lenient(r: &mut dyn Read) -> Result<(Received, usize), FrameError> {
+        let (payload, n) = read_frame(r)?;
+        Ok((
+            match Envelope::decode(&payload) {
+                Ok(env) => Ok(env),
+                Err(e) => Err(Unreadable {
+                    id: postcard::take_from_bytes::<u64>(&payload)
+                        .ok()
+                        .map(|(id, _)| id),
+                    reason: e.to_string(),
+                }),
+            },
+            n,
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -256,6 +288,26 @@ mod tests {
     /// The handshake must stay readable across versions: `Hello` and
     /// `Error` keep their wire tags (variant positions) forever, so an old
     /// agent's "wrong protocol" reply is understood as such.
+    /// A message from a newer peer is reported with its id, and the next
+    /// message still reads.
+    #[test]
+    fn unknown_messages_keep_the_stream() {
+        let mut bytes = vec![];
+        // Body::Request, then a variant tag no request has.
+        crate::frame::write_frame(&mut bytes, &[42, 0, 250, 1, 7]).unwrap();
+        Envelope {
+            id: 43,
+            body: Body::Request(Request::Roots),
+        }
+        .send(&mut bytes)
+        .unwrap();
+        let mut r = std::io::Cursor::new(bytes);
+        let (first, _) = Envelope::recv_lenient(&mut r).unwrap();
+        assert_eq!(first.unwrap_err().id, Some(42));
+        let (second, _) = Envelope::recv_lenient(&mut r).unwrap();
+        assert_eq!(second.unwrap().id, 43);
+    }
+
     #[test]
     fn handshake_tags_are_frozen() {
         let enc = |body: Body| Envelope { id: 0, body }.encode();

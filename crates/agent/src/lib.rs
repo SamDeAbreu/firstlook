@@ -539,8 +539,23 @@ pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(
     // Handshake first.
     let mut greeted = false;
     loop {
-        let env = match Envelope::recv(&mut reader) {
-            Ok((env, _)) => env,
+        let env = match Envelope::recv_lenient(&mut reader) {
+            Ok((Ok(env), _)) => env,
+            // A request this agent does not know (the app is newer): say
+            // so and carry on, rather than hang up.
+            Ok((Err(u), _)) => {
+                log::warn!("agent: unreadable request: {}", u.reason);
+                if let Some(id) = u.id {
+                    let _ = out_tx.send(Envelope {
+                        id,
+                        body: Body::Response(err(
+                            ErrorKind::Version,
+                            "the FirstLook agent on the remote machine is older than this app and does not know this request: reconnect and accept the offer to update it",
+                        )),
+                    });
+                }
+                continue;
+            }
             Err(FrameError::Closed) => break,
             Err(e) => {
                 log::error!("agent: {e}");

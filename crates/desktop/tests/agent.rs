@@ -470,6 +470,33 @@ fn derived_variables_are_computed_on_the_agent() {
     assert!(remote.derived_specs().iter().any(|s| s.op == edit.op));
     remote.remove_derived(&rf.path).unwrap();
     local.remove(&rf.path).unwrap();
+    // Renaming it (nothing uses it now): the old path is gone, the new one
+    // reads, and the connection carries on.
+    let renamed = DerivedSpec {
+        name: "renamed".into(),
+        op: edit.op.clone(),
+    };
+    let (rn, _) = remote.redefine(&rv.path, &renamed).unwrap();
+    assert_eq!(rn.name, "renamed");
+    assert!(remote.metadata().variable(&rv.path).is_none());
+    let r = remote
+        .read_f32(&rn.path, &slab, &CancelToken::new())
+        .unwrap();
+    assert!(r.data.iter().any(|v| v.is_finite()));
+    assert!(
+        remote
+            .read_f32(&rv.path, &slab, &CancelToken::new())
+            .is_err()
+    );
+    remote
+        .read_f32("/lat", &Hyperslab::full(&[18]), &CancelToken::new())
+        .unwrap();
+    // And back, for the reconnect below.
+    let back = DerivedSpec {
+        name: rv.name.clone(),
+        op: edit.op.clone(),
+    };
+    assert_eq!(remote.redefine(&rn.path, &back).unwrap().0.path, rv.path);
 
     // Errors come back as errors.
     let bad = DerivedSpec {

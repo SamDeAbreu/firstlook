@@ -254,10 +254,22 @@ impl Session {
 
 fn reader_loop(mut reader: Box<dyn Read + Send>, session: std::sync::Weak<Session>) {
     loop {
-        let r = Envelope::recv(&mut reader);
+        let r = Envelope::recv_lenient(&mut reader);
         let Some(s) = session.upgrade() else { return };
         match r {
-            Ok((env, n)) => {
+            // A reply this app cannot read (the agent is newer): fail that
+            // request only.
+            Ok((Err(u), n)) => {
+                s.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
+                log::warn!("unreadable reply from the agent: {}", u.reason);
+                if let Some(w) = u.id.and_then(|id| s.pending.lock().remove(&id)) {
+                    let _ = w.send(Ok(Response::Error {
+                        kind: firstlook_protocol::ErrorKind::Version,
+                        message: "the FirstLook agent on the remote machine sent a reply this app cannot read (a different version): reconnect and accept the offer to update it".into(),
+                    }));
+                }
+            }
+            Ok((Ok(env), n)) => {
                 s.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
                 if let Body::Response(resp) = env.body
                     && let Some(w) = s.pending.lock().remove(&env.id)

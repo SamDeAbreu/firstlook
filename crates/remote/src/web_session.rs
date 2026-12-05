@@ -359,11 +359,22 @@ fn take_frames(inner: &Rc<Mutex<Inner>>) -> Vec<std::result::Result<Envelope, St
         }
         let rest = g.buf.split_off(5 + len);
         let whole = std::mem::replace(&mut g.buf, rest);
-        out.push(
-            Envelope::recv(&mut std::io::Cursor::new(whole))
-                .map(|(e, _)| e)
-                .map_err(|e| e.to_string()),
-        );
+        out.push(match Envelope::recv_lenient(&mut std::io::Cursor::new(whole)) {
+            Ok((Ok(e), _)) => Ok(e),
+            // A reply this app cannot read (the server is newer): fail that
+            // request only.
+            Ok((Err(u), _)) => match u.id {
+                Some(id) => Ok(Envelope {
+                    id,
+                    body: firstlook_protocol::Body::Response(firstlook_protocol::Response::Error {
+                        kind: firstlook_protocol::ErrorKind::Version,
+                        message: "the FirstLook server sent a reply this page cannot read (a different version): reload the page".into(),
+                    }),
+                }),
+                None => continue,
+            },
+            Err(e) => Err(e.to_string()),
+        });
     }
     out
 }

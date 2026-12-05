@@ -196,6 +196,35 @@ fn serve_checks_token_origin_and_paths() {
             },
         ));
     }
+    // A request from a newer app: answered with an error, and the
+    // connection carries on.
+    let mut raw = Vec::new();
+    firstlook_protocol::write_frame(&mut raw, &[42, 0, 250, 1, 7]).unwrap();
+    w.send(tungstenite::Message::Binary(raw.into())).unwrap();
+    let mut buf = Vec::new();
+    let env = loop {
+        if let tungstenite::Message::Binary(b) = w.read().unwrap() {
+            buf.extend_from_slice(&b);
+            if let Ok((env, _)) = Envelope::recv(&mut std::io::Cursor::new(&buf)) {
+                break env;
+            }
+        }
+    };
+    assert_eq!(env.id, 42);
+    assert!(
+        matches!(
+            &env.body,
+            Body::Response(Response::Error {
+                kind: ErrorKind::Version,
+                ..
+            })
+        ),
+        "{env:?}"
+    );
+    assert!(matches!(
+        call(&mut w, 50, Request::Roots),
+        Response::Roots(_)
+    ));
     // Hang up and let the agent close the file before the process exits
     // (HDF5 cleans up at exit).
     let _ = w.close(None);
