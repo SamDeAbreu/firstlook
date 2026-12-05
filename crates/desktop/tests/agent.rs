@@ -396,6 +396,38 @@ fn derived_variables_are_computed_on_the_agent() {
     );
     assert!(rt.data.iter().any(|v| v.is_finite() && *v != 0.0));
 
+    // An expression with a derivative and a reduction: hidden helpers are
+    // defined on the agent too, and the values match local ones.
+    let expr = DerivedSpec {
+        name: String::new(),
+        op: Op::Expr {
+            src: "g = ddx(sst) * 1e5\nwhere(lat > 0, g, -g) + (sst - mean(sst, time)) ** 2".into(),
+            units: None,
+            align: vec![],
+        },
+    };
+    let rv = remote.define(&expr).unwrap();
+    let lv = local.define(&expr).unwrap();
+    assert_eq!(rv, lv);
+    let slab = Hyperslab(vec![
+        DimSlice::index(1),
+        DimSlice::full(18),
+        DimSlice::full(36),
+    ]);
+    let r = remote
+        .read_f32(&rv.path, &slab, &CancelToken::new())
+        .unwrap();
+    let l = local
+        .read_f32(&lv.path, &slab, &CancelToken::new())
+        .unwrap();
+    assert!(
+        r.data
+            .iter()
+            .zip(l.data.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+    assert!(r.data.iter().any(|v| v.is_finite() && *v != 0.0));
+
     // Errors come back as errors.
     let bad = DerivedSpec {
         name: String::new(),
