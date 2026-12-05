@@ -227,6 +227,13 @@ pub enum Msg {
         path: String,
         result: Result<(), String>,
     },
+    /// A derived variable was given a new definition: the variable and the
+    /// paths whose values may have changed.
+    Redefined {
+        dataset: DatasetId,
+        path: String,
+        result: Result<(firstlook_core::Variable, Vec<String>), String>,
+    },
     /// Dimensions of `var` that allow spectral derivatives.
     DeriveAxes {
         dataset: DatasetId,
@@ -2120,6 +2127,11 @@ impl FirstLookApp {
                     path,
                     result,
                 } => self.on_removed(dataset, &path, result),
+                Msg::Redefined {
+                    dataset,
+                    path,
+                    result,
+                } => self.on_redefined(dataset, &path, result),
                 Msg::DeriveAxes {
                     dataset,
                     var,

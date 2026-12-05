@@ -160,20 +160,105 @@ impl DerivedSource {
         &self.base
     }
 
-    /// Specs of the visible derived variables, in definition order of names.
-    /// Specs of the visible derived variables, in definition order;
-    /// companions defined automatically (a section's distance) are left
-    /// out, since replaying their owner recreates them.
+    /// Specs of the visible derived variables, in definition order, with
+    /// the names they were given; companions defined automatically (a
+    /// section's distance) are left out, since replaying their owner
+    /// recreates them.
     pub fn specs(&self) -> Vec<DerivedSpec> {
+        self.listed(0).into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// Paths and specs (with their final names) of the visible derived
+    /// variables defined at or after `seq`, in definition order.
+    fn listed(&self, seq: u64) -> Vec<(String, DerivedSpec)> {
         let st = self.state.read();
         let mut v: Vec<_> = st
             .derived
             .values()
-            .filter(|d| !d.hidden && !matches!(d.spec.op, Op::SectionDistance { .. }))
-            .map(|d| (d.seq, d.spec.clone()))
+            .filter(|d| {
+                !d.hidden && d.seq >= seq && !matches!(d.spec.op, Op::SectionDistance { .. })
+            })
+            .map(|d| {
+                let mut s = d.spec.clone();
+                s.name = d.var.name.clone();
+                (d.seq, d.var.path.clone(), s)
+            })
             .collect();
-        v.sort_by_key(|(k, _)| *k);
-        v.into_iter().map(|(_, s)| s).collect()
+        v.sort_by_key(|(k, _, _)| *k);
+        v.into_iter().map(|(_, p, s)| (p, s)).collect()
+    }
+
+    /// Change the definition of derived variable `path`. It keeps its name
+    /// unless `spec` gives another. The variables defined after it are
+    /// defined again, so those that read it follow the change. If anything
+    /// fails, the previous definitions are restored and the error returned.
+    /// Returns the variable and the paths whose values may have changed.
+    pub fn redefine(&self, path: &str, spec: &DerivedSpec) -> Result<(Variable, Vec<String>)> {
+        let seq = match self.derived(path) {
+            Some(d) if !d.hidden && !matches!(d.spec.op, Op::SectionDistance { .. }) => d.seq,
+            Some(_) => {
+                return Err(Error::Other(format!(
+                    "{path} follows the variable it belongs to and cannot be edited"
+                )));
+            }
+            None => return Err(Error::NoSuchVariable(path.to_string())),
+        };
+        let tail = self.listed(seq);
+        let mut new = spec.clone();
+        if new.name.trim().is_empty() {
+            new.name = tail[0].1.name.clone();
+        }
+        // Later variables first: they may read earlier ones.
+        let mut removed = vec![];
+        for (p, s) in tail.iter().rev() {
+            if let Err(e) = self.remove(p) {
+                for s in removed.iter().rev() {
+                    let _ = self.define(s);
+                }
+                return Err(e);
+            }
+            removed.push(s.clone());
+        }
+        let mut done: Vec<String> = vec![];
+        let mut attempt = || -> Result<Variable> {
+            let v = self.define(&new)?;
+            done.push(v.path.clone());
+            for (_, s) in &tail[1..] {
+                let w = self.define(s).map_err(|e| {
+                    Error::Other(format!("{} could not follow the change: {e}", s.name))
+                })?;
+                done.push(w.path.clone());
+                if w.name != s.name {
+                    return Err(Error::Other(format!(
+                        "{} would be renamed {}: choose another name",
+                        s.name, w.name
+                    )));
+                }
+            }
+            Ok(v)
+        };
+        match attempt() {
+            Ok(v) => {
+                let mut changed: Vec<String> = tail.into_iter().map(|(p, _)| p).collect();
+                for p in done {
+                    if !changed.contains(&p) {
+                        changed.push(p);
+                    }
+                }
+                Ok((v, changed))
+            }
+            Err(e) => {
+                for p in done.iter().rev() {
+                    let _ = self.remove(p);
+                }
+                for (_, s) in &tail {
+                    if let Err(e) = self.define(s) {
+                        log::warn!("could not restore {}: {e}", s.name);
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 
     pub fn is_derived(&self, path: &str) -> bool {
@@ -875,9 +960,11 @@ impl DerivedSource {
             .retain(|k| !(k.source == uid && gone.iter().any(|g| **g == *k.var)));
         let mut geoms = self.geoms.lock();
         let mut exprs = self.exprs.lock();
+        let mut meshes = self.mesh_specs.lock();
         for g in &gone {
             geoms.remove(g);
             exprs.remove(g);
+            meshes.remove(g);
         }
         Ok(())
     }
@@ -2075,6 +2162,10 @@ impl DataSource for DerivedSource {
 
     fn remove_derived(&self, path: &str) -> Result<()> {
         self.remove(path)
+    }
+
+    fn redefine(&self, path: &str, spec: &DerivedSpec) -> Result<(Variable, Vec<String>)> {
+        DerivedSource::redefine(self, path, spec)
     }
 
     fn derived_specs(&self) -> Vec<DerivedSpec> {

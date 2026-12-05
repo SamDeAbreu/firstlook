@@ -428,6 +428,49 @@ fn derived_variables_are_computed_on_the_agent() {
     );
     assert!(r.data.iter().any(|v| v.is_finite() && *v != 0.0));
 
+    // Editing it on the agent: same path, new values, a variable defined
+    // from it follows, and the metadata the client holds is updated.
+    let follow = DerivedSpec {
+        name: "follow".into(),
+        op: Op::Expr {
+            src: format!("{} + 1", rv.name),
+            units: None,
+            align: vec![],
+        },
+    };
+    let rf = remote.define(&follow).unwrap();
+    local.define(&follow).unwrap();
+    let edit = DerivedSpec {
+        name: String::new(),
+        op: Op::Expr {
+            src: "sst * 2".into(),
+            units: Some("twice".into()),
+            align: vec![],
+        },
+    };
+    let (rv2, changed) = remote.redefine(&rv.path, &edit).unwrap();
+    let (lv2, _) = local.redefine(&lv.path, &edit).unwrap();
+    assert_eq!(rv2, lv2);
+    assert_eq!(rv2.path, rv.path);
+    assert!(changed.contains(&rf.path));
+    assert_eq!(
+        remote.metadata().variable(&rv.path).and_then(|v| v.units()),
+        Some("twice")
+    );
+    for p in [&rv.path, &rf.path] {
+        let r = remote.read_f32(p, &slab, &CancelToken::new()).unwrap();
+        let l = local.read_f32(p, &slab, &CancelToken::new()).unwrap();
+        assert!(
+            r.data
+                .iter()
+                .zip(l.data.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
+    assert!(remote.derived_specs().iter().any(|s| s.op == edit.op));
+    remote.remove_derived(&rf.path).unwrap();
+    local.remove(&rf.path).unwrap();
+
     // Errors come back as errors.
     let bad = DerivedSpec {
         name: String::new(),

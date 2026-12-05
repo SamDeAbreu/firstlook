@@ -125,6 +125,24 @@ impl TileStore {
         self.blocks.retain(|k| k.source != uid);
     }
 
+    /// Forget the tiles and blocks of some variables of a dataset (their
+    /// definitions changed).
+    pub fn drop_vars(&mut self, uid: u64, paths: &[String]) {
+        self.tiles
+            .retain(|k| !(k.plane.source == uid && paths.iter().any(|p| *p == *k.plane.var)));
+        self.blocks
+            .retain(|k| !(k.source == uid && paths.iter().any(|p| *p == *k.var)));
+        GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Tiles on their way hold old values.
+        self.pending.retain(|k, p| {
+            let stale = k.plane.source == uid && paths.iter().any(|x| *x == *k.plane.var);
+            if stale {
+                p.cancel.cancel();
+            }
+            !stale
+        });
+    }
+
     pub fn clear(&mut self) {
         self.tiles.clear();
         self.blocks.clear();
@@ -144,8 +162,15 @@ impl TileStore {
 }
 
 /// Stable GPU texture id for a tile.
+/// Bumped when variables get new values under the same path (a derived
+/// variable redefined), so textures of their old tiles are not reused.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn gpu_id(k: &TileKey) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     k.hash(&mut h);
+    GENERATION
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .hash(&mut h);
     h.finish() | 1
 }

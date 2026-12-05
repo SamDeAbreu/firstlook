@@ -144,6 +144,18 @@ pub trait DataSource: Send + Sync {
         Err(Error::NoSuchVariable(path.to_string()))
     }
 
+    /// Change the definition of a derived variable in place (see
+    /// [`crate::analysis::DerivedSource::redefine`]): its metadata, and the
+    /// paths whose values may have changed.
+    fn redefine(
+        &self,
+        path: &str,
+        spec: &crate::analysis::DerivedSpec,
+    ) -> Result<(crate::model::Variable, Vec<String>)> {
+        let _ = spec;
+        Err(Error::NoSuchVariable(path.to_string()))
+    }
+
     /// The specs of the derived variables defined here, in the order they
     /// were defined (so replaying them recreates the same variables).
     fn derived_specs(&self) -> Vec<crate::analysis::DerivedSpec> {

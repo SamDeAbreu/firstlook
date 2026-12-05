@@ -492,7 +492,6 @@ impl FirstLookApp {
         });
     }
 
-    /// Everything is open and defined: replace the panes with the view's.
     /// Make a pane from its saved form (series are read again).
     pub(crate) fn instantiate_pane(&mut self, ps: &PaneState, ids: &[DatasetId]) -> PaneId {
         let (pane, linked) = self.build_pane(ps, ids);
@@ -500,6 +499,76 @@ impl FirstLookApp {
         if let Some(e) = self.panes.get_mut(&id) {
             e.linked = linked;
         }
+        self.add_saved_series(id, ps, ids);
+        id
+    }
+
+    /// Build the panes showing any of `paths` (variables of `dataset`)
+    /// again from their saved form, so they keep their settings and read
+    /// the values anew; `rename` gives each path's new path.
+    pub(crate) fn rebuild_panes_of(
+        &mut self,
+        dataset: DatasetId,
+        paths: &[String],
+        rename: &dyn Fn(&str) -> String,
+    ) {
+        let ids: Vec<DatasetId> = self.datasets.iter().map(|d| d.id).collect();
+        let index = |d: DatasetId| ids.iter().position(|x| *x == d);
+        let Some(di) = index(dataset) else {
+            return;
+        };
+        let mut redo = vec![];
+        for (id, e) in &self.panes {
+            let Some(mut ps) = Self::pane_state(e, &index) else {
+                continue;
+            };
+            let mut hit = false;
+            let mut fix = |d: usize, v: &mut String| {
+                if d == di && paths.contains(v) {
+                    *v = rename(v);
+                    hit = true;
+                }
+            };
+            match &mut ps {
+                PaneState::Map {
+                    dataset,
+                    var,
+                    overlays,
+                    ..
+                } => {
+                    fix(*dataset, var);
+                    for o in overlays {
+                        fix(*dataset, &mut o.var);
+                    }
+                }
+                PaneState::Line { series, .. } => {
+                    for s in series {
+                        fix(s.dataset, &mut s.var);
+                    }
+                }
+                PaneState::Scene { dataset, var, .. } | PaneState::Mesh { dataset, var, .. } => {
+                    fix(*dataset, var)
+                }
+                PaneState::Empty => {}
+            }
+            if hit {
+                redo.push((*id, ps));
+            }
+        }
+        for (id, ps) in redo {
+            let (pane, linked) = self.build_pane(&ps, &ids);
+            if let Some(e) = self.panes.get_mut(&id) {
+                crate::cancel_pane(&e.pane);
+                e.pane = pane;
+                e.linked = linked;
+            }
+            self.add_saved_series(id, &ps, &ids);
+            self.load_map_coords(id);
+        }
+    }
+
+    /// Read the series of a saved line pane into pane `id`.
+    fn add_saved_series(&mut self, id: PaneId, ps: &PaneState, ids: &[DatasetId]) {
         if let PaneState::Line { series, .. } = ps {
             for s in series {
                 let Some(ds) = ids.get(s.dataset).and_then(|d| self.dataset(*d)) else {
@@ -534,7 +603,6 @@ impl FirstLookApp {
                 }
             }
         }
-        id
     }
 
     pub(crate) fn finish_view(&mut self, ids: Vec<DatasetId>, errors: Vec<String>) {

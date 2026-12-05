@@ -105,6 +105,13 @@ pub enum Request {
         var: String,
         slab: Hyperslab,
     },
+    /// Change a derived variable's definition in place; the variables
+    /// defined after it are defined again. Answered by `Redefined`.
+    Redefine {
+        handle: Handle,
+        path: String,
+        spec: DerivedSpec,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -196,6 +203,16 @@ pub enum Response {
     F16 {
         shape: Vec<usize>,
         data: Halves,
+    },
+    /// Answer to `Redefine`: the variable, the paths whose values may have
+    /// changed, metadata removed and added (changed variables are in both),
+    /// and the specs of all derived variables now, in order.
+    Redefined {
+        var: Variable,
+        changed: Vec<String>,
+        removed: Vec<String>,
+        added: Vec<Variable>,
+        specs: Vec<DerivedSpec>,
     },
 }
 

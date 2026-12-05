@@ -1055,3 +1055,60 @@ fn expressions_ask_before_aligning_grids() {
         .to_string();
     assert!(e.contains("this file"), "{e}");
 }
+
+#[test]
+fn redefining_updates_dependents_or_restores() {
+    let g = Grid::new(10.0);
+    let src = g.source(vec![(
+        "u",
+        "m s-1",
+        g.field(|t, l, p| (t + 1.0) * p.cos() * l.sin()),
+    )]);
+    let u = g.field(|t, l, p| (t + 1.0) * p.cos() * l.sin());
+    let a = src.define(&expr("a = u * 2")).unwrap();
+    let b = src.define(&expr("b = a + 1")).unwrap();
+    let mean = src.define(&expr("m = mean(a, time)")).unwrap();
+    let scaled = |k: f64, c: f64| u.iter().map(|x| x * k + c).collect::<Vec<_>>();
+    assert!(rel_err(&read_all(&src, &b.path), &scaled(2.0, 1.0)) < 1e-6);
+    // The variable keeps its name and path; b follows it.
+    let (a2, changed) = src.redefine(&a.path, &expr("u * 3")).unwrap();
+    assert_eq!(a2.path, a.path);
+    assert!(changed.contains(&b.path) && changed.contains(&mean.path));
+    assert!(rel_err(&read_all(&src, &a.path), &scaled(3.0, 0.0)) < 1e-6);
+    assert!(rel_err(&read_all(&src, &b.path), &scaled(3.0, 1.0)) < 1e-6);
+    assert_eq!(read_all(&src, &mean.path).len(), g.ny * g.nx);
+    // A change b cannot follow (a no longer exists by that name), and a
+    // broken formula: nothing changes.
+    for bad in [
+        DerivedSpec {
+            name: "renamed".into(),
+            op: Op::Expr {
+                src: "u".into(),
+                units: None,
+                align: vec![],
+            },
+        },
+        expr("u +* 2"),
+    ] {
+        assert!(src.redefine(&a.path, &bad).is_err());
+        assert!(rel_err(&read_all(&src, &b.path), &scaled(3.0, 1.0)) < 1e-6);
+        let names: Vec<String> = src.specs().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["a", "b", "m"]);
+    }
+    // The last variable can be renamed.
+    let (m2, _) = src
+        .redefine(
+            &mean.path,
+            &DerivedSpec {
+                name: "m_max".into(),
+                op: Op::Expr {
+                    src: "max(a, time)".into(),
+                    units: None,
+                    align: vec![],
+                },
+            },
+        )
+        .unwrap();
+    assert_eq!(m2.name, "m_max");
+    assert!(src.metadata().variable(&mean.path).is_none());
+}

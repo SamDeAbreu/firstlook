@@ -120,6 +120,11 @@ pub struct DeriveForm {
     pub align_ok: bool,
     pub error: Option<String>,
     pub busy: bool,
+    /// Editing this derived variable (its path) instead of making a new one.
+    pub editing: Option<String>,
+    /// Variables an edited one cannot use: itself and those defined after
+    /// it (they may read it).
+    pub hide: Vec<String>,
 }
 
 impl DeriveForm {
@@ -215,7 +220,133 @@ impl DeriveForm {
             align_ok: false,
             error: None,
             busy: false,
+            editing: None,
+            hide: vec![],
         })
+    }
+
+    /// Fill the form from an existing definition. False: the dialog has no
+    /// form for it.
+    fn load(&mut self, app: &FirstLookApp, spec: &DerivedSpec) -> bool {
+        let range = |f: &mut Self, r: &Option<(usize, usize)>| {
+            f.range_on = r.is_some();
+            if let Some((a, b)) = r {
+                f.range = (*a, b.saturating_sub(1).max(*a));
+            }
+        };
+        let axes = |f: &mut Self, a: &Axes| {
+            f.x = a.x.clone();
+            f.y = a.y.clone();
+            f.z = a.z.clone().unwrap_or_default();
+        };
+        match &spec.op {
+            Op::Expr { src, units, align } => {
+                self.kind = Kind::Expression;
+                self.expr = src.clone();
+                self.expr_units = units.clone().unwrap_or_default();
+                self.align = align.clone();
+                self.align_ok = !align.is_empty();
+            }
+            Op::Derivative {
+                steps,
+                method,
+                accuracy,
+                ..
+            } => {
+                self.kind = Kind::Derivative;
+                self.steps = steps.iter().map(|s| (s.dim.clone(), s.order)).collect();
+                (self.spectral, self.filter) = match method {
+                    Method::Spectral { filter } => (true, *filter),
+                    Method::FiniteDifference => (false, false),
+                };
+                self.accuracy = *accuracy;
+            }
+            Op::Gradient {
+                axes: a,
+                y,
+                accuracy,
+                ..
+            } => {
+                self.kind = if *y { Kind::GradY } else { Kind::GradX };
+                axes(self, a);
+                self.accuracy = *accuracy;
+            }
+            Op::GradientMagnitude {
+                axes: a, accuracy, ..
+            } => {
+                self.kind = Kind::GradMag;
+                axes(self, a);
+                self.accuracy = *accuracy;
+            }
+            Op::Divergence {
+                u,
+                v,
+                axes: a,
+                accuracy,
+            }
+            | Op::Vorticity {
+                u,
+                v,
+                axes: a,
+                accuracy,
+            } => {
+                self.kind = if matches!(spec.op, Op::Divergence { .. }) {
+                    Kind::Divergence
+                } else {
+                    Kind::Vorticity
+                };
+                (self.u, self.v) = (u.clone(), v.clone());
+                axes(self, a);
+                self.accuracy = *accuracy;
+            }
+            Op::Curl {
+                u,
+                v,
+                w,
+                axes: a,
+                component,
+                accuracy,
+            } => {
+                self.kind = Kind::Curl;
+                (self.u, self.v, self.w) = (u.clone(), v.clone(), w.clone());
+                axes(self, a);
+                self.component = *component;
+                self.accuracy = *accuracy;
+            }
+            Op::Mean { dim, range: r, .. } | Op::Anomaly { dim, range: r, .. } => {
+                self.kind = if matches!(spec.op, Op::Mean { .. }) {
+                    Kind::Mean
+                } else {
+                    Kind::Anomaly
+                };
+                self.dim = dim.clone();
+                range(self, r);
+            }
+            Op::Difference { b, .. } => {
+                self.kind = Kind::Difference;
+                self.other = match &b.file {
+                    None => Some((self.dataset, b.var.clone())),
+                    Some(file) => app
+                        .datasets
+                        .iter()
+                        .find(|d| file_path(d.source.location()) == *file)
+                        .map(|d| (d.id, b.var.clone())),
+                };
+            }
+            Op::Convert {
+                scale,
+                offset,
+                units,
+                ..
+            } => {
+                self.kind = Kind::Convert;
+                (self.scale, self.offset) = (*scale, *offset);
+                self.units = units.clone();
+            }
+            Op::Section { .. } | Op::SectionDistance { .. } | Op::Reduce { .. } => return false,
+        }
+        self.name = spec.name.clone();
+        true
     }
 
     fn mean_range(&self) -> Option<(usize, usize)> {
@@ -379,6 +510,66 @@ impl FirstLookApp {
         self.open_derive_as(dataset, var, Some(Kind::Expression));
     }
 
+    /// Open the Derive dialog on an existing derived variable's definition.
+    pub(crate) fn open_edit_derived(&mut self, dataset: DatasetId, path: &str) {
+        let Some(ds) = self.dataset(dataset) else {
+            return;
+        };
+        let Some(v) = ds.meta.variable(path).cloned() else {
+            return;
+        };
+        // Definitions in order, with their final names; the ones after this
+        // variable may read it.
+        let specs = ds.source.derived_specs();
+        let meta = ds.meta.clone();
+        let Some(i) = specs.iter().position(|s| s.name == v.name) else {
+            self.notify(
+                crate::NoticeKind::Info,
+                format!("{} has no definition that can be edited", v.name),
+            );
+            return;
+        };
+        let spec = specs[i].clone();
+        let later = |s: &DerivedSpec| {
+            meta.all_variables()
+                .filter(|x| {
+                    x.name == s.name && x.attr_str(firstlook_core::analysis::DERIVED_ATTR).is_some()
+                })
+                .map(|x| x.path.clone())
+                .collect::<Vec<_>>()
+        };
+        let hide: Vec<String> = std::iter::once(path.to_string())
+            .chain(specs[i + 1..].iter().flat_map(later))
+            .collect();
+        // The form is laid out for the variable the definition starts from.
+        let base = spec
+            .op
+            .inputs()
+            .first()
+            .map(|p| p.to_string())
+            .filter(|p| meta.variable(p).is_some())
+            .unwrap_or_else(|| path.to_string());
+        self.open_derive_as(dataset, &base, None);
+        let Some(mut form) = self.derive.take() else {
+            return;
+        };
+        if !form.load(self, &spec) {
+            self.notify(
+                crate::NoticeKind::Info,
+                match spec.op {
+                    Op::Section { .. } => {
+                        "A section changes when you draw its line again".to_string()
+                    }
+                    _ => format!("{} has no definition that can be edited", v.name),
+                },
+            );
+            return;
+        }
+        form.editing = Some(path.to_string());
+        form.hide = hide;
+        self.derive = Some(form);
+    }
+
     fn open_derive_as(&mut self, dataset: DatasetId, var: &str, kind: Option<Kind>) {
         let Some(mut form) = DeriveForm::new(self, dataset, var) else {
             return;
@@ -428,16 +619,83 @@ impl FirstLookApp {
             return;
         };
         let src = ds.source.clone();
+        let editing = form.editing.clone();
         if let Some(f) = &mut self.derive {
             f.busy = true;
             f.error = None;
         }
         self.jobs.spawn(move || {
-            Some(Msg::Defined {
-                dataset,
-                result: src.define(&spec).map_err(|e| e.to_string()),
+            Some(match editing.clone() {
+                Some(path) => Msg::Redefined {
+                    dataset,
+                    result: src.redefine(&path, &spec).map_err(|e| e.to_string()),
+                    path,
+                },
+                None => Msg::Defined {
+                    dataset,
+                    result: src.define(&spec).map_err(|e| e.to_string()),
+                },
             })
         });
+    }
+
+    /// A derived variable has a new definition: forget its old values and
+    /// those of the variables that follow it, and redraw the panes showing
+    /// them (with their settings).
+    pub(crate) fn on_redefined(
+        &mut self,
+        dataset: DatasetId,
+        path: &str,
+        result: Result<(Variable, Vec<String>), String>,
+    ) {
+        let (var, changed) = match result {
+            Ok(r) => r,
+            Err(e) => {
+                self.on_defined(dataset, Err(e));
+                return;
+            }
+        };
+        self.derive = None;
+        self.refresh_meta(dataset);
+        let Some(ds) = self.dataset(dataset) else {
+            return;
+        };
+        let uid = ds.source.uid();
+        let mut stale = changed.clone();
+        stale.push(path.to_string());
+        self.store.drop_vars(uid, &stale);
+        let renamed = |p: &str| {
+            if p == path {
+                var.path.clone()
+            } else {
+                p.to_string()
+            }
+        };
+        self.rebuild_panes_of(dataset, &stale, &renamed);
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|(d, p)| *d == dataset && p == path)
+        {
+            self.selected = Some((dataset, var.path.clone()));
+        }
+        let others = changed
+            .iter()
+            .filter(|p| **p != var.path && *p != path)
+            .count();
+        self.notify(
+            crate::NoticeKind::Info,
+            if others == 0 {
+                format!("{} updated", var.name)
+            } else {
+                format!(
+                    "{} updated, and {others} variable{} that follow{} it",
+                    var.name,
+                    if others == 1 { "" } else { "s" },
+                    if others == 1 { "s" } else { "" }
+                )
+            },
+        );
     }
 
     pub(crate) fn on_defined(&mut self, dataset: DatasetId, result: Result<Variable, String>) {
@@ -654,6 +912,17 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
         app.derive = None;
         return;
     };
+    // An edited variable cannot use itself, nor what is defined after it.
+    let editing = form.editing.clone();
+    let meta = if form.hide.is_empty() {
+        meta
+    } else {
+        let mut m = (*meta).clone();
+        for p in &form.hide {
+            m.remove_variable(p);
+        }
+        Arc::new(m)
+    };
     let dims: Vec<String> = var.dims.iter().map(|d| d.name.clone()).collect();
     let mesh = app.derive.as_ref().and_then(|f| f.mesh.clone());
     // Derivative steps cannot run along the dimensions indexing mesh cells.
@@ -733,17 +1002,30 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
     let mut submit = false;
     let mut cancel = false;
     let Some(f) = app.derive.as_mut() else { return };
-    egui::Window::new("Derive a variable")
+    let edited_name = editing
+        .as_ref()
+        .map(|p| p.rsplit('/').next().unwrap_or(p).to_string());
+    egui::Window::new(match &edited_name {
+        Some(n) => format!("Edit {n}"),
+        None => "Derive a variable".to_string(),
+    })
+    .id(egui::Id::unique("derive_dialog"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .default_width(460.0)
         .anchor(egui::Align2::CENTER_TOP, [0.0, 60.0])
         .show(ctx, |ui| {
-            ui.label(
-                RichText::new(format!("From {} in {file}", var.display_name()))
-                    .strong(),
-            );
+            match &edited_name {
+                Some(n) => ui.label(RichText::new(format!("{n} in {file}")).strong()),
+                None => ui.label(
+                    RichText::new(format!("From {} in {file}", var.display_name()))
+                        .strong(),
+                ),
+            };
+            if edited_name.is_some() {
+                ui.label(RichText::new("Panes showing it, and variables defined from it, follow the change.").weak().small());
+            }
             if matches!(location, Location::Remote { .. }) {
                 ui.label(RichText::new("Computed on the remote machine; only results cross the network.").weak().small());
             }
@@ -898,7 +1180,26 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                             worked_units = s.units.clone();
                         }
                         Err(e) if e.mismatches.is_empty() => {
-                            ui.colored_label(ui.visuals().error_fg_color, RichText::new(e.describe(&f.expr)).small());
+                            let mut text = e.describe(&f.expr);
+                            // A variable hidden because it is defined from this one.
+                            if let Some(n) = edited_name.as_ref() {
+                                for p in &f.hide {
+                                    let h = p.rsplit('/').next().unwrap_or(p);
+                                    let missing = format!("no variable named {h}");
+                                    if text.ends_with(&missing) {
+                                        blocked = Some("It uses a variable defined from this one");
+                                        text = text.replace(
+                                            &missing,
+                                            &if h == n {
+                                                format!("{n} cannot use itself")
+                                            } else {
+                                                format!("{h} is defined after {n} (it may use it), so {n} cannot use it")
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            ui.colored_label(ui.visuals().error_fg_color, RichText::new(text).small());
                         }
                         Err(_) => {}
                     }
@@ -1160,7 +1461,11 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let label = if f.busy { "Computing…" } else { "Create and plot" };
+                let label = match (f.busy, f.editing.is_some()) {
+                    (true, _) => "Computing…",
+                    (false, true) => "Apply",
+                    (false, false) => "Create and plot",
+                };
                 let mut resp = ui
                     .add_enabled(!f.busy && blocked.is_none(), egui::Button::new(RichText::new(label).strong()));
                 if let Some(why) = blocked {

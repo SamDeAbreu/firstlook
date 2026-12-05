@@ -364,6 +364,29 @@ impl State {
                 }
                 Response::Removed(removed)
             }
+            Request::Redefine { handle, path, spec } => {
+                let src = self.source(handle)?;
+                let before = src.metadata();
+                let (var, changed) = src.redefine(&path, &spec).map_err(from_core)?;
+                let after = src.metadata();
+                let removed = before
+                    .all_variables()
+                    .filter(|v| after.variable(&v.path) != Some(*v))
+                    .map(|v| v.path.clone())
+                    .collect();
+                let added = after
+                    .all_variables()
+                    .filter(|v| before.variable(&v.path) != Some(*v))
+                    .cloned()
+                    .collect();
+                Response::Redefined {
+                    var,
+                    changed,
+                    removed,
+                    added,
+                    specs: src.derived_specs(),
+                }
+            }
             Request::SetCache { bytes } => {
                 self.cache.set_budget(bytes as usize);
                 Response::Ok

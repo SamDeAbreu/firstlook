@@ -128,6 +128,7 @@ Everything FirstLook does, and how. For installing it see [INSTALL.md](INSTALL.m
   - **Vector components** are paired automatically from `standard_name` (`eastward_wind`/`northward_wind`, …) or names (`u`/`v`, `u10`/`v10`, `uo`/`vo`).
   - **Behaves like a stored variable.** A derived variable appears in the Data panel with a ∂ mark and can be mapped, picked, averaged, linked and derived again. It is computed block by block as you look, so it works on multi-GB files. For remote files it is computed on the cluster.
   - **Plots.** Signed results open in a new pane with a diverging colormap centred on zero.
+  - **Editing.** Right-click a derived variable → **Edit …** (or **Edit…** next to its name in the details) opens the dialog on its definition. **Apply** recomputes it under the same name, and the variables defined after it are recomputed too, so those built from it follow the change. Panes showing any of them redraw with their settings (colormap, limits, projection, step) kept. A variable cannot use itself or one defined after it. If the new definition fails, or something built from it cannot follow, nothing changes and the dialog says why. Renaming works when nothing else uses the variable. Sections change by drawing their line again.
 - **Non-blocking**: all I/O runs on background threads. Requests nobody needs any more (after a pan, zoom or step) are cancelled, and long series reads show progress and can be cancelled.
 - **Export** (**File → View → Export view…**, Ctrl+E): the focused pane or the whole view, every pane as laid out.
   - **Images**: PNG, JPEG, WebP, and vector SVG and PDF. In SVG and PDF, axes, text, lines, coastlines, colorbars and annotations are vectors, and the data itself is embedded as an image. Exports are at screen resolution, so maximize the pane (Ctrl+M) or enlarge the window for more pixels.
@@ -195,6 +196,7 @@ firstlook serve ~/data/run1 ~/data/obs.nc # show these in a web browser (prints 
 | Overlay another variable | Right-click it → **Add as an overlay on the focused map**, or **Overlays** in the controls |
 | Play / pause an animation | Space, or the play button in the bottom bar |
 | Derive a variable | Right-click it → **Derive from …**, or **+ Derive** in the Data panel for an expression such as `sqrt(u**2 + v**2)` |
+| Edit a derived variable | Right-click it → **Edit …**, or **Edit…** in its details |
 | Remove a derived variable | Right-click it → **Remove this derived variable** |
 | Export an image, animation or data | **File → View → Export view…** (Ctrl+E) |
 | Undo / redo | Ctrl+Z / Ctrl+Shift+Z (⌘Z / ⇧⌘Z on macOS): pane layout (panes added, closed, moved, resized), plot settings and figure edits. View and Figure keep separate histories; pan, zoom, time steps and 3-D camera angles are not steps. |

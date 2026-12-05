@@ -15,6 +15,7 @@ enum Action {
     Close(DatasetId),
     Derive(DatasetId, String),
     RemoveDerived(DatasetId, String),
+    EditDerived(DatasetId, String),
     Overlay(DatasetId, String),
     Points(DatasetId, String),
 }
@@ -128,6 +129,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
         Some(Action::Overlay(d, v)) => app.overlay_on_focused(d, &v),
         Some(Action::Points(d, v)) => app.open_points(d, &v),
         Some(Action::RemoveDerived(d, v)) => app.remove_derived(d, &v),
+        Some(Action::EditDerived(d, v)) => app.open_edit_derived(d, &v),
         Some(Action::Close(d)) => app.close_dataset(d),
         None => {}
     }
@@ -410,6 +412,14 @@ fn variable_row(
         {
             *action = Some(Action::Derive(id, path.clone()));
         }
+        if derived
+            && ui
+                .button(format!("Edit {}…", v.name))
+                .on_hover_text("Change its definition; panes and variables that use it follow")
+                .clicked()
+        {
+            *action = Some(Action::EditDerived(id, path.clone()));
+        }
         if derived && ui.button("Remove this derived variable").clicked() {
             *action = Some(Action::RemoveDerived(id, path));
         }
@@ -492,10 +502,20 @@ fn details(app: &mut FirstLookApp, ui: &mut Ui) {
             let Some(v) = meta.variable(&path) else {
                 return;
             };
+            let mut edit = false;
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(&v.name).strong().size(14.0));
                 badge(ui, v.dtype.name(), "Storage type");
+                if v.attr_str(firstlook_core::analysis::DERIVED_ATTR).is_some() {
+                    edit = ui
+                        .small_button("Edit…")
+                        .on_hover_text("Change this derived variable's definition")
+                        .clicked();
+                }
             });
+            if edit {
+                app.open_edit_derived(id, &path);
+            }
             if let Some(ln) = v.attr_str("long_name") {
                 ui.label(RichText::new(ln).weak());
             }

@@ -217,6 +217,36 @@ impl DataSource for RemoteSource {
         Ok(var)
     }
 
+    fn redefine(&self, path: &str, spec: &DerivedSpec) -> Result<(Variable, Vec<String>)> {
+        let Response::Redefined {
+            var,
+            changed,
+            removed,
+            added,
+            specs,
+        } = self.call(
+            |handle| Request::Redefine {
+                handle,
+                path: path.to_string(),
+                spec: spec.clone(),
+            },
+            &CancelToken::new(),
+        )?
+        else {
+            return Err(Error::Other("unexpected reply".into()));
+        };
+        let mut meta = (**self.meta.read()).clone();
+        for p in &removed {
+            meta.remove_variable(p);
+        }
+        for v in added {
+            meta.insert_variable(v);
+        }
+        *self.meta.write() = Arc::new(meta);
+        *self.defined.lock() = specs;
+        Ok((var, changed))
+    }
+
     fn derived_specs(&self) -> Vec<firstlook_core::analysis::DerivedSpec> {
         self.defined.lock().clone()
     }
