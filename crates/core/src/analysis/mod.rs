@@ -7,6 +7,7 @@
 //! treat them like stored variables. See `docs/DERIVATIVES.md` for the
 //! numerical choices.
 
+pub mod expr;
 pub mod fd;
 mod geometry;
 mod mesh_ops;
@@ -181,6 +182,91 @@ pub enum Op {
         offset: f64,
         units: String,
     },
+    /// A reduction other than the mean along `dim` (missing values
+    /// skipped); `dim` keeps length 1.
+    Reduce {
+        var: String,
+        dim: String,
+        kind: Reduction,
+        range: Option<(usize, usize)>,
+    },
+    /// An expression over variables (see [`expr`]): `sqrt(u**2 + v**2)`,
+    /// several lines with `name = …` definitions, functions for
+    /// derivatives and reductions.
+    Expr {
+        src: String,
+        /// Units to label the result with instead of the worked-out ones.
+        units: Option<String>,
+        /// How to line up inputs whose grids differ, per dimension.
+        align: Vec<AlignDim>,
+    },
+}
+
+/// A reduction along a dimension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Reduction {
+    Sum,
+    Min,
+    Max,
+    Std,
+    Var,
+    Median,
+    /// Trapezoidal integral over the coordinate, in physical units (metres
+    /// along longitude and latitude, pascals on pressure levels).
+    Integral,
+}
+
+impl Reduction {
+    pub const ALL: [Reduction; 7] = [
+        Reduction::Sum,
+        Reduction::Min,
+        Reduction::Max,
+        Reduction::Std,
+        Reduction::Var,
+        Reduction::Median,
+        Reduction::Integral,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Reduction::Sum => "sum",
+            Reduction::Min => "min",
+            Reduction::Max => "max",
+            Reduction::Std => "std",
+            Reduction::Var => "var",
+            Reduction::Median => "median",
+            Reduction::Integral => "integral",
+        }
+    }
+}
+
+/// How an input is lined up with the result along one dimension when their
+/// coordinates differ.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AlignDim {
+    /// The dimension (its name in either input).
+    pub dim: String,
+    pub how: AlignHow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AlignHow {
+    /// Linear interpolation between neighbouring coordinates.
+    Linear,
+    /// The nearest coordinate (for masks and categories).
+    Nearest,
+    /// By position, ignoring coordinate values (same length needed).
+    Index,
+}
+
+impl AlignHow {
+    pub fn label(self) -> &'static str {
+        match self {
+            AlignHow::Linear => "interpolate (linear)",
+            AlignHow::Nearest => "nearest point",
+            AlignHow::Index => "by position",
+        }
+    }
 }
 
 impl Op {
@@ -194,7 +280,10 @@ impl Op {
             | Op::Anomaly { var, .. }
             | Op::Section { var, .. }
             | Op::SectionDistance { var, .. }
-            | Op::Convert { var, .. } => vec![var],
+            | Op::Convert { var, .. }
+            | Op::Reduce { var, .. } => vec![var],
+            // Resolved when defined; see `DerivedSource`.
+            Op::Expr { .. } => vec![],
             Op::Divergence { u, v, .. } | Op::Vorticity { u, v, .. } => vec![u, v],
             Op::Curl { u, v, w, .. } => vec![u, v, w],
             Op::Difference { a, b } => [a, b]

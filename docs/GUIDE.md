@@ -102,12 +102,26 @@ Everything FirstLook does, and how. For installing it see [INSTALL.md](INSTALL.m
 
   | Operation | Details |
   |---|---|
+  | Expressions | any formula of variables, also from other open files: `+ - * / % **`, comparisons, `and`/`or`/`not`, `where`, elementwise maths, derivatives, vector calculus and reductions (below) |
   | Derivatives | nth-order ∂ⁿ/∂xⁿ along any dimension (longitude, latitude, time, level, …), and mixed partials such as ∂²/∂x∂t |
   | Vector calculus | gradient components and magnitude, divergence, vertical vorticity, and any component of the 3-D curl |
   | Statistics | mean along a dimension, optionally over a range (a base period, a band of levels); anomaly from that mean |
   | Comparisons | difference between two variables, also from another open file (another run) |
   | Units | conversions with presets (K → °C, Pa → hPa, kg m⁻² s⁻¹ → mm day⁻¹, m s⁻¹ → knot, …) |
 
+  - **Expressions.** **+ Derive** opens on **Expression**. Write one formula, or several lines where each `name = …` defines a value used further down and the last line is the result:
+
+    ```
+    adv = -(u * ddx(t) + v * ddy(t))   # temperature advection
+    where(lat > 0, adv, -adv)
+    ```
+
+    Variables are written by name (`` `odd name` `` in backticks), variables of another open file as `"path/to/run2.nc":tas`. `**` is power (`^` is refused, so it is not mistaken for xor). A line continues inside brackets or after a trailing operator, and `#` starts a comment. The dialog checks the formula as you type and shows the result's dimensions and units, or points at the problem. **Insert a variable** and **Insert a function** put names at the cursor, and **Functions** lists them all:
+    - elementwise: `sqrt abs exp log log10 log2 sign round floor ceil`, `sin cos tan asin acos atan sinh cosh tanh` (taken as degrees when the units say degrees), `atan2 hypot minimum maximum clip where fillnan isnan rad deg`;
+    - calculus: `ddx ddy` (eastward/northward in metres on the sphere and on meshes), `ddz ddt`, `d(f, dim, n)`, `gradmag laplacian div vort curl`;
+    - reductions: `mean sum std var median min max integrate` along a dimension, optionally over a coordinate range: `mean(tas, time, "1991", "2020")`. The reduced dimension is dropped and broadcast back, so `tas - mean(tas, time)` is the anomaly (also written `anom(tas, time)`).
+
+    Dimensions are matched by name. When the inputs sit on different grids (another resolution, other times, another run's levels), the dialog says which dimensions differ and asks how to line each one up: interpolate linearly, take the nearest point, or match by index. Nothing is regridded until you tick **Line them up as chosen**. The result is on the grid of the first variable from this file with the most dimensions. Units are worked out from the inputs (and can be overridden). Derivatives inside expressions use second-order finite differences.
   - **On curvilinear and unstructured grids** the gradient, divergence and vorticity are least-squares fits over each cell's neighbours (second-order accurate, valid at the poles). Index "derivatives" along `nCells` or `xi_rho` are refused, because they have no meaning.
   - **Units and geometry.** Results are in physical units on the sphere: per metre with the spherical metric terms, and per day or per hour along time, counted in the file's calendar. Units are worked out from the inputs, so vorticity from winds in m s⁻¹ is in s⁻¹.
   - **Method.** Finite differences use the true grid spacing (2nd, 4th or 6th order) and step around missing values and edges. Spectral (FFT) derivatives are offered only along periodic, uniform axes. See [docs/DERIVATIVES.md](DERIVATIVES.md).
@@ -180,7 +194,7 @@ firstlook serve ~/data/run1 ~/data/obs.nc # show these in a web browser (prints 
 | Pan and zoom panes together | **Link view** in each pane's controls (maps, globes, mesh grids, line plots and 3-D views) |
 | Overlay another variable | Right-click it → **Add as an overlay on the focused map**, or **Overlays** in the controls |
 | Play / pause an animation | Space, or the play button in the bottom bar |
-| Derive a variable | Right-click it → **Derive from …**, or **+ Derive** in the Data panel |
+| Derive a variable | Right-click it → **Derive from …**, or **+ Derive** in the Data panel for an expression such as `sqrt(u**2 + v**2)` |
 | Remove a derived variable | Right-click it → **Remove this derived variable** |
 | Export an image, animation or data | **File → View → Export view…** (Ctrl+E) |
 | Undo / redo | Ctrl+Z / Ctrl+Shift+Z (⌘Z / ⇧⌘Z on macOS): pane layout (panes added, closed, moved, resized), plot settings and figure edits. View and Figure keep separate histories; pan, zoom, time steps and 3-D camera angles are not steps. |

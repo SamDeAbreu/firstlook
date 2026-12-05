@@ -1,7 +1,8 @@
 //! Derived variables against analytic fields.
 
 use firstlook_core::analysis::{
-    Axes, Component, DerivedSource, DerivedSpec, EARTH_RADIUS_M as A, Field, Method, Op, Step,
+    AlignDim, AlignHow, Axes, Component, DerivedSource, DerivedSpec, EARTH_RADIUS_M as A, Field,
+    Method, Op, Step, expr,
 };
 use firstlook_core::model::AttrValue;
 use firstlook_core::source::MemSource;
@@ -48,8 +49,12 @@ impl Grid {
         v
     }
 
-    #[allow(clippy::type_complexity)]
     fn source(&self, fields: Vec<(&str, &str, Vec<f64>)>) -> DerivedSource {
+        DerivedSource::new(Arc::new(self.mem(fields)), new_block_cache(64 << 20), None)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn mem(&self, fields: Vec<(&str, &str, Vec<f64>)>) -> MemSource {
         let dims = vec![("time", self.nt), ("lat", self.ny), ("lon", self.nx)];
         let mut vars = vec![
             (
@@ -74,8 +79,7 @@ impl Grid {
         for (name, units, data) in fields {
             vars.push((name, dims.clone(), vec![("units", s(units))], data));
         }
-        let mem = MemSource::new("sphere", vars);
-        DerivedSource::new(Arc::new(mem), new_block_cache(64 << 20), None)
+        MemSource::new("sphere", vars)
     }
 }
 
@@ -834,4 +838,220 @@ fn sections_measure_km_on_the_sphere() {
         .cloned()
         .unwrap();
     assert_eq!(dist.units(), Some("km"));
+}
+
+fn expr(src: &str) -> DerivedSpec {
+    DerivedSpec {
+        name: String::new(),
+        op: Op::Expr {
+            src: src.into(),
+            units: None,
+            align: vec![],
+        },
+    }
+}
+
+#[test]
+fn expressions_elementwise_and_names() {
+    let g = Grid::new(10.0);
+    let src = g.source(vec![
+        (
+            "u",
+            "m s-1",
+            g.field(|t, l, p| (t + 1.0) * p.cos() * l.sin()),
+        ),
+        ("v", "m s-1", g.field(|_, l, _| l.cos())),
+    ]);
+    let v = src
+        .define(&expr("speed = sqrt(u**2 + v**2)\n# the speed"))
+        .unwrap();
+    assert_eq!(v.name, "speed");
+    assert_eq!(v.units(), Some("m s-1"));
+    assert!(v.attr_str(firstlook_core::analysis::SIGNED_ATTR).is_none());
+    let d = src.define(&expr("u - v")).unwrap();
+    assert!(d.attr_str(firstlook_core::analysis::SIGNED_ATTR).is_some());
+    src.remove(&d.path).unwrap();
+    assert_eq!(v.shape(), vec![g.nt, g.ny, g.nx]);
+    let want = g.field(|t, l, p| ((t + 1.0) * p.cos() * l.sin()).hypot(l.cos()));
+    assert!(rel_err(&read_all(&src, &v.path), &want) < 1e-6);
+    // Coordinates broadcast by name; trig of degrees takes degrees.
+    let w = src
+        .define(&expr("u * cos(lat) + where(lon > 180, 1, 0)"))
+        .unwrap();
+    let want = g.field(|t, l, p| {
+        (t + 1.0) * p.cos() * l.sin() * p.cos() + if l.to_degrees() > 180.0 { 1.0 } else { 0.0 }
+    });
+    assert!(rel_err(&read_all(&src, &w.path), &want) < 1e-6);
+    // An expression of another derived variable.
+    let x = src
+        .define(&DerivedSpec {
+            name: "w2".into(),
+            op: Op::Expr {
+                src: format!("{} * 2", w.name),
+                units: Some("bananas".into()),
+                align: vec![],
+            },
+        })
+        .unwrap();
+    assert_eq!(x.units(), Some("bananas"));
+    let e = src.remove(&w.path).unwrap_err().to_string();
+    assert!(e.contains("w2"), "{e}");
+    src.remove(&x.path).unwrap();
+    src.remove(&w.path).unwrap();
+    // Errors say where.
+    let e = src.define(&expr("u +\n nope")).unwrap_err().to_string();
+    assert!(e.contains("line 2") && e.contains("nope"), "{e}");
+}
+
+#[test]
+fn expressions_use_the_derivative_engine() {
+    let g = Grid::new(4.0);
+    let src = g.source(vec![
+        ("f", "K", g.field(|_, l, p| l.sin() * p.cos())),
+        ("u", "m s-1", g.field(|_, _, p| p.cos())),
+        ("v", "m s-1", g.field(|_, l, _| l.cos())),
+    ]);
+    let before = src.metadata().all_variables().count();
+    let ddx = src.define(&expr("ddx(f)")).unwrap();
+    assert_eq!(ddx.units(), Some("K m-1"));
+    let grad = src
+        .define(&DerivedSpec {
+            name: String::new(),
+            op: Op::Gradient {
+                var: "/f".into(),
+                axes: lonlat(),
+                y: false,
+                accuracy: 2,
+            },
+        })
+        .unwrap();
+    assert!(rel_err(&read_all(&src, &ddx.path), &read_all(&src, &grad.path)) < 1e-6);
+    // ∇² of a degree-1 spherical harmonic is −2/a² times itself.
+    let lap = src
+        .define(&expr("laplacian(f) * 6371229**2 / 2 + f"))
+        .unwrap();
+    let got = read_all(&src, &lap.path);
+    let scale = 1.0;
+    let err = got
+        .iter()
+        .zip(g.field(|_, _, p| p.abs()))
+        .filter(|(_, p)| *p < 70f64.to_radians())
+        .map(|(x, _)| x.abs())
+        .fold(0.0, f64::max)
+        / scale;
+    assert!(err < 2e-2, "{err}");
+    // A derivative of an expression, and the vorticity.
+    let z = src
+        .define(&expr("vort(u * 2, v * 2) - 2 * vort(u, v)"))
+        .unwrap();
+    assert!(read_all(&src, &z.path).iter().all(|x| x.abs() < 1e-12));
+    // Removing an expression removes its hidden helpers.
+    for p in [&ddx.path, &lap.path, &z.path, &grad.path] {
+        src.remove(p).unwrap();
+    }
+    assert_eq!(src.metadata().all_variables().count(), before);
+    assert!(src.specs().is_empty());
+}
+
+#[test]
+fn expressions_reduce_over_ranges() {
+    let g = Grid::new(10.0);
+    let src = g.source(vec![(
+        "t",
+        "K",
+        g.field(|t, l, p| 280.0 + t + 10.0 * l.sin() * p.cos()),
+    )]);
+    let anom = src.define(&expr("t - mean(t, time)")).unwrap();
+    let a = read_all(&src, &anom.path);
+    for (k, v) in a.iter().enumerate() {
+        let t = (k / (g.ny * g.nx)) as f64;
+        assert!((v - (t - 1.5)).abs() < 1e-4, "{v}");
+    }
+    assert_eq!(anom.shape(), vec![g.nt, g.ny, g.nx]);
+    let rng = src.define(&expr("max(t, time) - min(t, time)")).unwrap();
+    assert_eq!(rng.shape(), vec![g.ny, g.nx]);
+    assert!(
+        read_all(&src, &rng.path)
+            .iter()
+            .all(|x| (x - 3.0).abs() < 1e-4)
+    );
+    // Days 1 and 2 (2000-01-02 and 2000-01-03): t = 281 + …, 282 + ….
+    let s = src
+        .define(&expr(
+            "sum(t, time, \"2000-01-02\", \"2000-01-03\") - 2 * mean(t, time, 1, 2)",
+        ))
+        .unwrap();
+    assert!(read_all(&src, &s.path).iter().all(|x| x.abs() < 1e-3));
+    let sd = src.define(&expr("std(t, t)")).unwrap();
+    let want = (1.25f64).sqrt(); // std of 0, 1, 2, 3
+    assert!(
+        read_all(&src, &sd.path)
+            .iter()
+            .all(|x| (x - want).abs() < 1e-4)
+    );
+    // ∫ cos φ dy from −80° to 80° = 2 a sin 80°.
+    let i = src
+        .define(&expr("integrate(cos(lat) + 0 * t / t, lat)"))
+        .unwrap();
+    assert_eq!(i.units(), Some("m"));
+    let want = 2.0 * A * 80f64.to_radians().sin();
+    for x in read_all(&src, &i.path) {
+        assert!((x - want).abs() / want < 1e-2, "{x} {want}");
+    }
+    let e = src
+        .define(&expr("mean(t, time, \"1990\", \"1991\")"))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("no time"), "{e}");
+}
+
+#[test]
+fn expressions_ask_before_aligning_grids() {
+    let coarse = Grid::new(4.0);
+    let fine = Grid::new(2.0);
+    let lat = |_: f64, _: f64, p: f64| p.to_degrees();
+    let other: firstlook_core::SharedSource = Arc::new(fine.mem(vec![("g", "K", fine.field(lat))]));
+    let resolver: firstlook_core::analysis::Resolver = Arc::new(move |f: &str| {
+        if f == "fine.nc" {
+            Ok(other.clone())
+        } else {
+            Err(firstlook_core::Error::Other(format!("no {f}")))
+        }
+    });
+    let src = DerivedSource::new(
+        Arc::new(coarse.mem(vec![("g", "K", coarse.field(lat))])),
+        new_block_cache(64 << 20),
+        Some(resolver),
+    );
+    let text = "g - \"fine.nc\":g";
+    let e = src.define(&expr(text)).unwrap_err().to_string();
+    let (shown, mism) = expr::parse_mismatch(&e).expect(&e);
+    assert!(shown.contains("lat") && shown.contains("lon"), "{shown}");
+    let align: Vec<AlignDim> = mism
+        .iter()
+        .map(|m| AlignDim {
+            dim: m.dim.clone(),
+            how: AlignHow::Linear,
+        })
+        .collect();
+    let d = src
+        .define(&DerivedSpec {
+            name: "diff".into(),
+            op: Op::Expr {
+                src: text.into(),
+                units: None,
+                align,
+            },
+        })
+        .unwrap();
+    assert_eq!(d.shape(), vec![coarse.nt, coarse.ny, coarse.nx]);
+    let v = read_all(&src, &d.path);
+    assert!(v.iter().all(|x| x.abs() < 1e-4), "{:?}", &v[..10]);
+    // The other way round: the coarse field interpolated onto the fine grid
+    // (a sub-expression, then a derivative of it).
+    let e = src
+        .define(&expr("ddy(\"fine.nc\":g)"))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("this file"), "{e}");
 }

@@ -403,6 +403,15 @@ impl CfTime {
         Some(days as f64 * 86400.0 + dt.seconds_of_day() - e.seconds_of_day())
     }
 
+    /// Seconds from 1970-01-01 to `value`, counted in this calendar: dates
+    /// from files with different epochs line up.
+    pub fn absolute_seconds(&self, value: f64) -> Option<f64> {
+        let dt = self.decode(value)?;
+        let cal = self.calendar;
+        let days = cal.day_number(dt.year, dt.month, dt.day) - cal.day_number(1970, 1, 1);
+        Some(days as f64 * 86400.0 + dt.seconds_of_day())
+    }
+
     /// Encode a date back to a numeric value in these units (inverse of decode
     /// for second-based units).
     pub fn encode(&self, dt: &CalDateTime) -> f64 {

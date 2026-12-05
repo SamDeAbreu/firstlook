@@ -904,6 +904,7 @@ impl FirstLookApp {
             if let Some(Pane::Map(old)) = self.focused_pane().map(|e| &e.pane)
                 && old.var.units() == var.units()
                 && old.var.attr_str("standard_name") == var.attr_str("standard_name")
+                && panes::is_signed(&old.var) == panes::is_signed(&var)
             {
                 m.color = old.color.clone();
             }

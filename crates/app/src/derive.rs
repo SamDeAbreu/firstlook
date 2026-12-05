@@ -1,20 +1,26 @@
-//! The Derive dialog: build a derived variable (derivative, vector
-//! operator, mean, anomaly, difference, unit conversion) from a variable.
+//! The Derive dialog: build a derived variable (an expression, derivative,
+//! vector operator, mean, anomaly, difference, unit conversion) from a
+//! variable.
 //! The variable is computed where the data is: locally, or on the agent for
 //! remote files.
 
 use crate::state::DatasetId;
 use crate::{FirstLookApp, Msg, Target};
 use egui::RichText;
+use firstlook_core::DatasetMeta;
+use firstlook_core::analysis::expr::{self, Mismatch};
 use firstlook_core::analysis::units::conversions_for;
 use firstlook_core::analysis::{
-    Axes, Component, DerivedSpec, Field, Method, Op, Step, axes_for, guess_vector,
+    AlignDim, AlignHow, Axes, Component, DerivedSpec, Field, Method, Op, Step, axes_for,
+    guess_vector,
 };
 use firstlook_core::cf::{AxisKind, VarCf};
 use firstlook_core::{Location, Variable};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    Expression,
     Derivative,
     GradX,
     GradY,
@@ -29,7 +35,8 @@ pub enum Kind {
 }
 
 impl Kind {
-    const ALL: [Kind; 11] = [
+    const ALL: [Kind; 12] = [
+        Kind::Expression,
         Kind::Derivative,
         Kind::GradX,
         Kind::GradY,
@@ -45,6 +52,7 @@ impl Kind {
 
     fn label(self) -> &'static str {
         match self {
+            Kind::Expression => "Expression: any formula of variables",
             Kind::Derivative => "Derivative ∂/∂… (any order and axis, mixed partials)",
             Kind::GradX => "Gradient: ∂/∂x",
             Kind::GradY => "Gradient: ∂/∂y",
@@ -98,6 +106,18 @@ pub struct DeriveForm {
     /// Coordinates of the variable's dimensions, when an open pane has
     /// them loaded (to label the range).
     pub coords: Vec<Option<firstlook_core::coords::Coord>>,
+    /// The expression's text, and labelled units (empty: worked out).
+    pub expr: String,
+    pub expr_units: String,
+    /// Where the cursor was in the expression (characters), for inserting.
+    pub expr_cursor: Option<usize>,
+    /// Grids found to differ when creating (coordinates of another file),
+    /// for the expression text they were found for.
+    pub late_mismatch: Option<(String, Vec<Mismatch>)>,
+    /// How to line up each dimension whose grids differ.
+    pub align: Vec<AlignDim>,
+    /// The user agreed to line the inputs up as chosen.
+    pub align_ok: bool,
     pub error: Option<String>,
     pub busy: bool,
 }
@@ -181,6 +201,18 @@ impl DeriveForm {
             range_on: false,
             range: (0, 0),
             coords: app.loaded_coords(dataset, var, v.ndim()),
+            expr: if v.name.chars().all(|c| c.is_alphanumeric() || c == '_')
+                && !v.name.starts_with(|c: char| c.is_ascii_digit())
+            {
+                v.name.clone()
+            } else {
+                format!("`{}`", v.path)
+            },
+            expr_units: String::new(),
+            expr_cursor: None,
+            late_mismatch: None,
+            align: vec![],
+            align_ok: false,
             error: None,
             busy: false,
         })
@@ -202,6 +234,20 @@ impl DeriveForm {
         let var = self.var.clone();
         let acc = self.accuracy;
         let op = match self.kind {
+            Kind::Expression => {
+                if self.expr.trim().is_empty() {
+                    return Err("type an expression".into());
+                }
+                Op::Expr {
+                    src: self.expr.trim().to_string(),
+                    units: Some(self.expr_units.trim().to_string()).filter(|u| !u.is_empty()),
+                    align: if self.align_ok {
+                        self.align.clone()
+                    } else {
+                        vec![]
+                    },
+                }
+            }
             Kind::Derivative => Op::Derivative {
                 var,
                 steps: self
@@ -325,9 +371,21 @@ fn same_machine(a: &Location, b: &Location) -> bool {
 impl FirstLookApp {
     /// Open the Derive dialog for a variable.
     pub(crate) fn open_derive(&mut self, dataset: DatasetId, var: &str) {
-        let Some(form) = DeriveForm::new(self, dataset, var) else {
+        self.open_derive_as(dataset, var, None);
+    }
+
+    /// Open the Derive dialog on an expression of `var`.
+    pub(crate) fn open_expression(&mut self, dataset: DatasetId, var: &str) {
+        self.open_derive_as(dataset, var, Some(Kind::Expression));
+    }
+
+    fn open_derive_as(&mut self, dataset: DatasetId, var: &str, kind: Option<Kind>) {
+        let Some(mut form) = DeriveForm::new(self, dataset, var) else {
             return;
         };
+        if let Some(k) = kind {
+            form.kind = k;
+        }
         self.derive = Some(form);
         // Which axes allow spectral derivatives needs the coordinates.
         let Some(ds) = self.dataset(dataset) else {
@@ -396,7 +454,14 @@ impl FirstLookApp {
             Err(e) => {
                 if let Some(f) = &mut self.derive {
                     f.busy = false;
-                    f.error = Some(e);
+                    // Grids that differ: ask how to line them up.
+                    if let Some((_, m)) = expr::parse_mismatch(&e) {
+                        f.late_mismatch = Some((f.expr.clone(), m));
+                        f.align_ok = false;
+                        f.error = None;
+                    } else {
+                        f.error = Some(e);
+                    }
                 }
             }
         }
@@ -509,6 +574,70 @@ impl FirstLookApp {
     }
 }
 
+/// How to write `v` in an expression: its name, or its path in backticks.
+fn expr_name(meta: &DatasetMeta, v: &Variable) -> String {
+    let plain = v.name.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && !v.name.starts_with(|c: char| c.is_ascii_digit());
+    let unique = meta.all_variables().filter(|x| x.name == v.name).count() == 1;
+    if plain && unique {
+        v.name.clone()
+    } else {
+        format!("`{}`", v.path)
+    }
+}
+
+/// Functions of expressions: signature and what it does.
+const FUNCTION_HELP: &[(&str, &str)] = &[
+    (
+        "sqrt(x)",
+        "square root (also abs, exp, log, log10, log2, sign, round, floor, ceil)",
+    ),
+    (
+        "sin(x)",
+        "sine (also cos, tan, asin, acos, atan, sinh, cosh, tanh); degrees are taken as degrees when the units say so",
+    ),
+    ("atan2(y, x)", "angle of (x, y) in radians"),
+    ("hypot(a, b)", "√(a² + b²)"),
+    ("minimum(a, b)", "smaller of two (maximum for the larger)"),
+    ("clip(x, lo, hi)", "x limited to lo…hi"),
+    ("where(c, a, b)", "a where c is true (non-zero), else b"),
+    ("fillnan(x, v)", "missing values of x replaced by v"),
+    ("isnan(x)", "1 where x is missing, else 0"),
+    ("rad(x)", "degrees to radians (deg for the reverse)"),
+    (
+        "ddx(f)",
+        "∂f/∂x eastward in metres, on the sphere and on meshes (ddy northward)",
+    ),
+    (
+        "ddz(f)",
+        "∂f/∂ along the vertical dimension (ddt along time)",
+    ),
+    ("d(f, dim, n)", "nth derivative along any dimension"),
+    ("gradmag(f)", "|∇f|"),
+    ("laplacian(f)", "∇²f on the sphere"),
+    ("div(u, v)", "divergence (vort for the vertical vorticity)"),
+    (
+        "curl(u, v, w, x)",
+        "one component (x, y or z) of the 3-D curl",
+    ),
+    (
+        "mean(f, dim, from, to)",
+        "mean along a dimension, optionally over coordinates from…to (dates in quotes: \"1991\", \"2020-12\")",
+    ),
+    (
+        "sum(f, dim)",
+        "also std, var, median, min, max (with a dimension), over a range as for mean",
+    ),
+    (
+        "integrate(f, dim)",
+        "trapezoidal integral over the coordinate (metres on the sphere, Pa on pressure)",
+    ),
+    (
+        "anom(f, dim, from, to)",
+        "f minus its mean along a dimension",
+    ),
+];
+
 /// Draw the dialog (when open).
 pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
     let Some(form) = app.derive.as_ref() else {
@@ -560,6 +689,45 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
         })
         .collect();
     let conversions = conversions_for(var.units());
+    // For expressions: other open files on this machine, and what can be
+    // inserted.
+    let open_files: Vec<(String, Arc<DatasetMeta>)> = app
+        .datasets
+        .iter()
+        .filter(|d| d.id != form.dataset && same_machine(&location, d.source.location()))
+        .map(|d| (file_path(d.source.location()), d.meta.clone()))
+        .collect();
+    let insertable: Vec<(String, String)> = meta
+        .all_variables()
+        .filter(|v| v.dtype.is_numeric() && !v.name.starts_with("__firstlook"))
+        .map(|v| {
+            (
+                v.path.trim_start_matches('/').to_string(),
+                expr_name(&meta, v),
+            )
+        })
+        .chain(
+            app.datasets
+                .iter()
+                .filter(|d| d.id != form.dataset && same_machine(&location, d.source.location()))
+                .flat_map(|d| {
+                    let file = file_path(d.source.location());
+                    let shown = d.display_name();
+                    d.meta
+                        .all_variables()
+                        .filter(|v| v.dtype.is_numeric())
+                        .map(|v| {
+                            (
+                                format!("{} — {shown}", v.name),
+                                format!("\"{file}\":{}", expr_name(&d.meta, v)),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }),
+        )
+        .collect();
+    let mut blocked: Option<&str> = None;
+    let mut name_hint: Option<String> = None;
 
     let mut open = true;
     let mut submit = false;
@@ -629,6 +797,159 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                     });
             };
             let needs_acc = match f.kind {
+                Kind::Expression => {
+                    ui.label(RichText::new("Variables by name, numbers, + − * / % ** (power), comparisons and functions. One definition per line (speed = …); the last line is the result.").weak().small());
+                    let out = egui::TextEdit::multiline(&mut f.expr)
+                        .id_salt("derive_expr")
+                        .code_editor()
+                        .desired_rows(4)
+                        .desired_width(480.0)
+                        .hint_text("sqrt(u**2 + v**2)")
+                        .show(ui);
+                    if let Some(r) = out.cursor_range {
+                        f.expr_cursor = Some(r.primary.index.0);
+                    }
+                    let mut insert: Option<String> = None;
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("expr_var")
+                            .width(170.0)
+                            .selected_text("Insert a variable")
+                            .show_ui(ui, |ui| {
+                                for (label, text) in &insertable {
+                                    if ui.selectable_label(false, label).clicked() {
+                                        insert = Some(text.clone());
+                                    }
+                                }
+                            });
+                        egui::ComboBox::from_id_salt("expr_fn")
+                            .width(170.0)
+                            .selected_text("Insert a function")
+                            .show_ui(ui, |ui| {
+                                for (sig, what) in FUNCTION_HELP {
+                                    if ui.selectable_label(false, *sig).on_hover_text(*what).clicked() {
+                                        insert = Some(format!("{}(", sig.split('(').next().unwrap_or(sig)));
+                                    }
+                                }
+                            });
+                    });
+                    if let Some(t) = insert {
+                        let at = f
+                            .expr_cursor
+                            .and_then(|c| f.expr.char_indices().nth(c).map(|(b, _)| b))
+                            .unwrap_or(f.expr.len());
+                        f.expr.insert_str(at, &t);
+                        // Carry on typing after what was inserted.
+                        let pos = f.expr[..at].chars().count() + t.chars().count();
+                        f.expr_cursor = Some(pos);
+                        let id = out.response.id;
+                        if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
+                            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(pos))));
+                            st.store(ui.ctx(), id);
+                        }
+                        out.response.request_focus();
+                    }
+                    // Check as it is typed (against metadata only).
+                    let other = |p: &str| open_files.iter().find(|(f, _)| f == p).map(|(_, m)| m.clone());
+                    let plain = expr::check_meta(&f.expr, &meta, &other, &[]);
+                    if f.late_mismatch.as_ref().is_some_and(|(src, _)| *src != f.expr) {
+                        f.late_mismatch = None;
+                    }
+                    let mut mism: Vec<Mismatch> = match &plain {
+                        Err(e) => e.mismatches.clone(),
+                        Ok(_) => vec![],
+                    };
+                    if let Some((_, m)) = &f.late_mismatch {
+                        for x in m {
+                            if !mism.iter().any(|y| y.dim == x.dim) {
+                                mism.push(x.clone());
+                            }
+                        }
+                    }
+                    f.align.retain(|a| mism.iter().any(|m| m.dim == a.dim));
+                    for m in &mism {
+                        if !f.align.iter().any(|a| a.dim == m.dim) {
+                            f.align.push(AlignDim { dim: m.dim.clone(), how: AlignHow::Linear });
+                        }
+                    }
+                    if mism.is_empty() {
+                        f.align_ok = false;
+                    }
+                    let summary = if mism.is_empty() {
+                        plain
+                    } else {
+                        expr::check_meta(&f.expr, &meta, &other, &f.align)
+                    };
+                    let mut worked_units = None;
+                    match &summary {
+                        Ok(s) => {
+                            let dims = if s.dims.is_empty() {
+                                "a single value".to_string()
+                            } else {
+                                s.dims.iter().map(|(n, l)| format!("{n} {l}")).collect::<Vec<_>>().join(" × ")
+                            };
+                            ui.label(RichText::new(format!(
+                                "Result: {dims}{}",
+                                s.units.as_deref().map(|u| format!(" · {u}")).unwrap_or_default()
+                            )).small());
+                            for n in &s.notes {
+                                ui.label(RichText::new(n).weak().small());
+                            }
+                            name_hint = s.name.clone();
+                            worked_units = s.units.clone();
+                        }
+                        Err(e) if e.mismatches.is_empty() => {
+                            ui.colored_label(ui.visuals().error_fg_color, RichText::new(e.describe(&f.expr)).small());
+                        }
+                        Err(_) => {}
+                    }
+                    if !mism.is_empty() {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.label(RichText::new("The inputs are on different grids").strong());
+                            for m in &mism {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(format!("{}:", m.dim));
+                                    ui.label(RichText::new(&m.detail).weak());
+                                });
+                                if let Some(a) = f.align.iter_mut().find(|a| a.dim == m.dim) {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(12.0);
+                                        for h in [AlignHow::Linear, AlignHow::Nearest, AlignHow::Index] {
+                                            if h == AlignHow::Index && !m.same_len {
+                                                continue;
+                                            }
+                                            ui.radio_value(&mut a.how, h, h.label());
+                                        }
+                                    });
+                                }
+                            }
+                            ui.label(RichText::new("The other inputs are brought onto the grid of the first variable of this file, and are missing where they do not reach. Nearest point suits masks and categories; by position pairs points one to one (two runs over different years).").weak().small());
+                            ui.checkbox(&mut f.align_ok, "Line them up as chosen");
+                        });
+                        if !f.align_ok {
+                            blocked = Some("The inputs are on different grids: choose how to line them up and tick “Line them up as chosen”");
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Units");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut f.expr_units)
+                                .hint_text(worked_units.unwrap_or_else(|| "none".into()))
+                                .desired_width(160.0),
+                        )
+                        .on_hover_text("Label the result with these units instead of the worked-out ones");
+                    });
+                    egui::CollapsingHeader::new("Functions").id_salt("expr_help").show(ui, |ui| {
+                        egui::Grid::new("expr_fns").num_columns(2).spacing([10.0, 2.0]).show(ui, |ui| {
+                            for (sig, what) in FUNCTION_HELP {
+                                ui.label(RichText::new(*sig).monospace().small());
+                                ui.label(RichText::new(*what).weak().small());
+                                ui.end_row();
+                            }
+                        });
+                        ui.label(RichText::new("Constants pi, nan, inf. Another open file's variable: \"path/to/file.nc\":name. Odd names in backticks: `my var`. Dimensions are matched by name, so tas − mean(tas, time) subtracts the time mean at every time.").weak().small());
+                    });
+                    false
+                }
                 Kind::Derivative => {
                     let mut remove = None;
                     let n = f.steps.len();
@@ -831,7 +1152,7 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label("Name");
-                ui.add(egui::TextEdit::singleline(&mut f.name).hint_text("automatic").desired_width(200.0));
+                ui.add(egui::TextEdit::singleline(&mut f.name).hint_text(name_hint.clone().unwrap_or_else(|| "automatic".into())).desired_width(200.0));
             });
             if let Some(e) = &f.error {
                 ui.add_space(4.0);
@@ -840,10 +1161,12 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let label = if f.busy { "Computing…" } else { "Create and plot" };
-                if ui
-                    .add_enabled(!f.busy, egui::Button::new(RichText::new(label).strong()))
-                    .clicked()
-                {
+                let mut resp = ui
+                    .add_enabled(!f.busy && blocked.is_none(), egui::Button::new(RichText::new(label).strong()));
+                if let Some(why) = blocked {
+                    resp = resp.on_disabled_hover_text(why);
+                }
+                if resp.clicked() {
                     submit = true;
                 }
                 if ui.button("Cancel").clicked() {

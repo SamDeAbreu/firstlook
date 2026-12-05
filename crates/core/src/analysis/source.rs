@@ -11,12 +11,17 @@
 //! packing attributes, and keep the chunk shape of their input so blocks
 //! line up.
 
+use super::expr::{self, Bound, Compiled, DimSrc, Env, Helper, LeafRef, VarInfo};
 use super::fd;
 use super::geometry::{AxisGeom, AxisPhys, EARTH_RADIUS_M, axes_for};
 use super::mesh_ops::MeshOps;
 use super::spectral;
 use super::units::{self, Units};
-use super::{Component, DERIVED_ATTR, DerivedSpec, Field, Method, Op, Step};
+use super::{
+    AlignDim, AlignHow, Axes, Component, DERIVED_ATTR, DerivedSpec, Field, Method, Op, Reduction,
+    Step,
+};
+use crate::cf::{AxisKind, VarCf};
 use crate::error::{Error, Result};
 use crate::mesh::MeshSpec;
 use crate::model::{
@@ -66,7 +71,26 @@ pub struct DerivedSource {
     mesh_specs: Mutex<HashMap<String, Option<MeshSpec>>>,
     /// Least-squares stencils per grid, built once.
     mesh_ops: Mutex<HashMap<String, MeshSlot>>,
+    /// Checked expressions, by the path of their variable.
+    exprs: Mutex<HashMap<String, Arc<Prepared>>>,
     seq: std::sync::atomic::AtomicU64,
+}
+
+/// An expression ready to evaluate: how each leaf lines up with the result.
+struct Prepared {
+    c: Compiled,
+    maps: Vec<Vec<Map>>,
+}
+
+/// How one dimension of a leaf reaches the result.
+enum Map {
+    /// The same positions as the result's dimension `r`.
+    Direct(usize),
+    /// Length 1 (a reduced dimension): broadcast.
+    Broadcast,
+    /// Interpolated onto the result's dimension `r`: per result index,
+    /// `(i0, i1, w)`.
+    Interp(usize, Arc<Vec<Option<(usize, usize, f64)>>>),
 }
 
 type MeshSlot = Arc<OnceLock<std::result::Result<Arc<MeshOps>, String>>>;
@@ -104,6 +128,7 @@ impl DerivedSource {
             geoms: Mutex::new(HashMap::new()),
             mesh_specs: Mutex::new(HashMap::new()),
             mesh_ops: Mutex::new(HashMap::new()),
+            exprs: Mutex::new(HashMap::new()),
             seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -210,6 +235,9 @@ impl DerivedSource {
 
     /// Add a derived variable; returns its metadata.
     pub fn define(&self, spec: &DerivedSpec) -> Result<Variable> {
+        if let Op::Expr { .. } = &spec.op {
+            return self.define_expr(spec);
+        }
         let meta = self.meta();
         let mut spec = spec.clone();
         let inputs: Vec<Variable> = spec
@@ -498,6 +526,39 @@ impl DerivedSource {
                     in_units.clone().unwrap_or_default(),
                 )
             }
+            Op::Reduce {
+                var,
+                dim,
+                kind,
+                range,
+            } => {
+                let d = dim_index(dim)?;
+                check_range(*range, primary.dims[d].len)?;
+                let k = kind.name();
+                dims[d] = Dimension {
+                    name: format!("{dim}_{k}"),
+                    len: 1,
+                    unlimited: false,
+                };
+                if let Some(c) = &mut chunks {
+                    c[d] = 1;
+                }
+                let units = match kind {
+                    Reduction::Var => in_units
+                        .as_deref()
+                        .and_then(Units::parse)
+                        .map(|u| u.pow(2).to_string())
+                        .unwrap_or_default(),
+                    Reduction::Integral => units::times(in_units.as_deref(), &integral_unit(&g[d])),
+                    _ => in_units.clone().unwrap_or_default(),
+                };
+                (
+                    format!("{}_{k}_{dim}{}", short(var), range_suffix(*range)),
+                    format!("{}, {k} over {dim}{}", short(var), range_text(*range)),
+                    units,
+                )
+            }
+            Op::Expr { .. } => unreachable!("defined by define_expr"),
             Op::Anomaly { var, dim, range } => {
                 let d = dim_index(dim)?;
                 check_range(*range, primary.dims[d].len)?;
@@ -767,12 +828,21 @@ impl DerivedSource {
         let Some(d) = st.derived.get(path).cloned() else {
             return Err(Error::NoSuchVariable(path.to_string()));
         };
+        let exprs = self.exprs.lock();
         let users: Vec<String> = st
             .derived
             .values()
-            .filter(|o| o.var.path != path && !o.hidden && o.spec.op.inputs().contains(&path))
+            .filter(|o| {
+                o.var.path != path
+                    && !o.hidden
+                    && (o.spec.op.inputs().contains(&path)
+                        || exprs
+                            .get(&o.var.path)
+                            .is_some_and(|c| c.c.inputs.iter().any(|i| i == path)))
+            })
             .map(|o| o.var.name.clone())
             .collect();
+        drop(exprs);
         if !users.is_empty() {
             return Err(Error::Other(format!(
                 "{} is used by {}",
@@ -782,21 +852,33 @@ impl DerivedSource {
         }
         st.derived.remove(path);
         let mut meta = (*st.meta).clone();
-        for h in &d.helpers {
-            let used = st.derived.values().any(|o| o.helpers.contains(h));
-            if !used {
-                st.derived.remove(h);
-                remove_var(&mut meta, h);
+        // Helpers nothing else uses go too, and theirs in turn.
+        let mut gone = vec![path.to_string()];
+        let mut queue = d.helpers.clone();
+        while let Some(h) = queue.pop() {
+            let Some(hd) = st.derived.get(&h).cloned() else {
+                continue;
+            };
+            if st.derived.values().any(|o| o.helpers.contains(&h)) {
+                continue;
             }
+            st.derived.remove(&h);
+            remove_var(&mut meta, &h);
+            queue.extend(hd.helpers.iter().cloned());
+            gone.push(h);
         }
         remove_var(&mut meta, path);
         st.meta = Arc::new(meta);
         drop(st);
         let uid = self.uid();
-        self.cache.retain(|k| {
-            !(k.source == uid && (&*k.var == path || d.helpers.iter().any(|h| **h == *k.var)))
-        });
-        self.geoms.lock().remove(path);
+        self.cache
+            .retain(|k| !(k.source == uid && gone.iter().any(|g| **g == *k.var)));
+        let mut geoms = self.geoms.lock();
+        let mut exprs = self.exprs.lock();
+        for g in &gone {
+            geoms.remove(g);
+            exprs.remove(g);
+        }
         Ok(())
     }
 
@@ -992,6 +1074,45 @@ impl DerivedSource {
                 n,
             } => self.eval_section(var, x_dim, y_dim, *a, *b, *n, region, cancel),
             Op::SectionDistance { .. } => unreachable!("evaluated above"),
+            Op::Reduce {
+                var,
+                dim: name,
+                kind,
+                range,
+            } => {
+                let ig = self.geom(var)?;
+                let d = self
+                    .variable(var)?
+                    .dims
+                    .iter()
+                    .position(|x| x.name == *name)
+                    .ok_or_else(|| Error::Other(format!("no dimension {name}")))?;
+                let mut r = region.clone();
+                let (a, b) = range.unwrap_or((0, ig[d].len()));
+                r[d] = (a as isize..b.min(ig[d].len()) as isize).collect();
+                let vals = self.input(var, &r, cancel)?;
+                let rshape = shape_of(&r);
+                let mut out = reduce_along(&vals, &rshape, d, *kind, &ig[d], &r[d]);
+                if *kind == Reduction::Integral {
+                    let a = self.radius;
+                    match ig[d].phys {
+                        AxisPhys::Latitude => out.iter_mut().for_each(|x| *x *= a),
+                        AxisPhys::Longitude => match lat_dim(&ig) {
+                            Some(y) => {
+                                let f: Vec<f64> =
+                                    r[y].iter().map(|&k| a * ig[y].position(k).cos()).collect();
+                                let mut oshape = rshape.clone();
+                                oshape[d] = 1;
+                                scale_along(&mut out, &oshape, y, &f);
+                            }
+                            None => out.iter_mut().for_each(|x| *x *= a),
+                        },
+                        _ => {}
+                    }
+                }
+                Ok(out)
+            }
+            Op::Expr { .. } => self.eval_expr(d, region, cancel),
             Op::Convert {
                 var, scale, offset, ..
             } => Ok(self
@@ -1346,6 +1467,543 @@ impl DerivedSource {
             .map(|&k| inv_or_nan(self.radius * g[y].position(k).cos()))
             .collect();
         scale_along(&mut out, &shape_of(region), y, &factors);
+        Ok(out)
+    }
+
+    // ---- expressions ----
+
+    fn define_expr(&self, spec: &DerivedSpec) -> Result<Variable> {
+        let Op::Expr { src, units, align } = &spec.op else {
+            unreachable!()
+        };
+        let mut env = DefEnv {
+            s: self,
+            align: align.clone(),
+            used: vec![],
+            created: vec![],
+        };
+        let compiled = expr::compile(src, &mut env, align);
+        let (used, created) = (env.used, env.created);
+        let undo = || {
+            for p in created.iter().rev() {
+                let _ = self.remove(p);
+            }
+        };
+        let c = match compiled {
+            Ok(c) => c,
+            Err(e) => {
+                undo();
+                return Err(Error::Other(e.describe(src)));
+            }
+        };
+        let r = &c.leaves[c.reference];
+        let rvar = match self.variable(&r.path) {
+            Ok(v) => v,
+            Err(e) => {
+                undo();
+                return Err(e);
+            }
+        };
+        let dims: Vec<Dimension> = c
+            .dims
+            .iter()
+            .map(|d| Dimension {
+                name: d.name.clone(),
+                len: d.len,
+                unlimited: false,
+            })
+            .collect();
+        let chunks = rvar.storage.chunks.as_ref().map(|ch| {
+            c.dims
+                .iter()
+                .map(|d| {
+                    rvar.dims
+                        .iter()
+                        .position(|x| x.name == d.name)
+                        .map(|i| ch[i])
+                        .unwrap_or(d.len.clamp(1, 4096))
+                })
+                .collect()
+        });
+        let mut spec = spec.clone();
+        let name = if !spec.name.trim().is_empty() {
+            spec.name.clone()
+        } else {
+            c.name.clone().unwrap_or_else(|| "expr".into())
+        };
+        let name = sanitize(&name);
+        let group = parent_path(&rvar.path);
+        let name = unique_name(&self.meta(), &group, &name);
+        spec.name = name.clone();
+        let one_line: String = src
+            .lines()
+            .map(|l| l.split('#').next().unwrap_or("").trim())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ");
+        // Other files by their name only.
+        let one_line = short_paths(&one_line);
+        let long_name = if one_line.chars().count() > 100 {
+            format!("{}…", one_line.chars().take(99).collect::<String>())
+        } else {
+            one_line
+        };
+        let mut attrs = vec![
+            Attribute {
+                name: "long_name".into(),
+                value: AttrValue::Str(long_name),
+            },
+            Attribute {
+                name: DERIVED_ATTR.into(),
+                value: AttrValue::Str(src.trim().to_string()),
+            },
+        ];
+        let units = units
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+            .or(c.units.clone());
+        if let Some(u) = units.filter(|u| !u.is_empty()) {
+            attrs.push(Attribute {
+                name: "units".into(),
+                value: AttrValue::Str(u),
+            });
+        }
+        if c.signed {
+            attrs.push(Attribute {
+                name: super::SIGNED_ATTR.into(),
+                value: AttrValue::Str("true".into()),
+            });
+        }
+        // On the reference's grid: keep how to place it.
+        let same_grid = r.drop.iter().all(|d| !*d)
+            && rvar.dims.len() == c.dims.len()
+            && rvar.dims.iter().zip(&c.dims).all(|(a, b)| a.name == b.name);
+        if same_grid {
+            for keep in ["coordinates", "grid_mapping", "mesh", "location"] {
+                if let Some(a) = rvar.attr(keep) {
+                    attrs.push(Attribute {
+                        name: keep.into(),
+                        value: a.clone(),
+                    });
+                }
+            }
+        }
+        let var = Variable {
+            name: name.clone(),
+            path: join_path(&group, &name),
+            dims,
+            dtype: DType::F32,
+            attrs,
+            storage: Storage {
+                chunks,
+                filters: vec![],
+            },
+        };
+        let prepared = match self.prepare(c, align) {
+            Ok(p) => p,
+            Err(e) => {
+                undo();
+                return Err(e);
+            }
+        };
+        self.exprs
+            .lock()
+            .insert(var.path.clone(), Arc::new(prepared));
+        self.insert(spec, var.clone(), false, used);
+        Ok(var)
+    }
+
+    /// Work out how each leaf lines up with the result.
+    fn prepare(&self, c: Compiled, align: &[AlignDim]) -> Result<Prepared> {
+        let how = |a: &str, b: &str| {
+            align
+                .iter()
+                .find(|x| x.dim == a || x.dim == b)
+                .map(|x| x.how)
+        };
+        let mut maps = Vec::with_capacity(c.leaves.len());
+        for l in &c.leaves {
+            let mut m = Vec::with_capacity(l.dims.len());
+            for (j, ld) in l.dims.iter().enumerate() {
+                if l.drop[j] {
+                    m.push(Map::Broadcast);
+                    continue;
+                }
+                let r = c.dims.iter().position(|d| d.name == ld.name).or_else(|| {
+                    c.dims.iter().position(|d| {
+                        ld.kind != AxisKind::Other
+                            && std::mem::discriminant(&d.kind) == std::mem::discriminant(&ld.kind)
+                            && how(&d.name, &ld.name).is_some()
+                    })
+                });
+                let Some(r) = r else {
+                    if ld.len == 1 {
+                        m.push(Map::Broadcast);
+                        continue;
+                    }
+                    return Err(Error::Other(format!(
+                        "{} has no place in the result",
+                        ld.name
+                    )));
+                };
+                let rd = &c.dims[r];
+                if ld.src.file == rd.src.file && ld.name == rd.name && ld.len == rd.len {
+                    m.push(Map::Direct(r));
+                    continue;
+                }
+                match how(&rd.name, &ld.name) {
+                    Some(AlignHow::Index) | None if ld.len == rd.len => m.push(Map::Direct(r)),
+                    Some(AlignHow::Index) => {
+                        return Err(Error::Other(format!(
+                            "{} cannot be matched by position: {} points against {}",
+                            rd.name, ld.len, rd.len
+                        )));
+                    }
+                    None => {
+                        return Err(Error::Other(format!(
+                            "{} differs between the inputs",
+                            rd.name
+                        )));
+                    }
+                    Some(h) => {
+                        let (from, phys, period) = self.comparable(&ld.src)?;
+                        let (mut to, _, _) = self.comparable(&rd.src)?;
+                        if phys == AxisPhys::Longitude && period.is_none() {
+                            // Bring each target within reach of the source's
+                            // longitudes (−180…180 against 0…360).
+                            let lo = from.iter().copied().fold(f64::INFINITY, f64::min);
+                            let hi = from.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                            let tau = std::f64::consts::TAU;
+                            for t in &mut to {
+                                for c in [*t, *t - tau, *t + tau] {
+                                    if c >= lo - 1e-9 && c <= hi + 1e-9 {
+                                        *t = c;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let table = expr::align_table(&from, &to, period, h);
+                        m.push(Map::Interp(r, Arc::new(table)));
+                    }
+                }
+            }
+            maps.push(m);
+        }
+        Ok(Prepared { c, maps })
+    }
+
+    /// Positions along a dimension that compare across files: radians on
+    /// longitude and latitude, seconds from 1970 on time (by date), metres
+    /// or pascals on levels, raw values otherwise. Also the physical kind and
+    /// the period of a global longitude.
+    fn comparable(&self, d: &DimSrc) -> Result<(Vec<f64>, AxisPhys, Option<f64>)> {
+        let (src, meta, var): (SharedSource, Arc<DatasetMeta>, Variable) = match &d.file {
+            None => {
+                let meta = Arc::new(self.meta_with_hidden());
+                let var = self.variable(&d.var)?;
+                let g = self.geom(&d.var)?;
+                let ax = g
+                    .get(d.index)
+                    .ok_or_else(|| Error::Other("no such dimension".into()))?;
+                if ax.phys != AxisPhys::Time {
+                    return Ok((ax.pos.to_vec(), ax.phys, ax.period));
+                }
+                (self.base.clone(), meta, var)
+            }
+            Some(f) => {
+                let src = self.other(f)?;
+                let meta = src.metadata();
+                let var = meta
+                    .variable(&d.var)
+                    .cloned()
+                    .ok_or_else(|| Error::NoSuchVariable(d.var.clone()))?;
+                (src, meta, var)
+            }
+        };
+        let g = axes_for(src.as_ref(), &meta, &var)?;
+        let ax = g
+            .get(d.index)
+            .ok_or_else(|| Error::Other("no such dimension".into()))?;
+        if ax.phys == AxisPhys::Time {
+            let cf = VarCf::analyze(&meta, &var);
+            let dc = &cf.dims[d.index];
+            if let Some(t) = dc.time {
+                let coord = crate::coords::read_coord(src.as_ref(), &meta, dc)?;
+                if let Some(v) = coord.values {
+                    let secs: Vec<f64> = v
+                        .iter()
+                        .map(|&x| t.absolute_seconds(x).unwrap_or(f64::NAN))
+                        .collect();
+                    return Ok((secs, AxisPhys::Time, None));
+                }
+            }
+        }
+        Ok((ax.pos.to_vec(), ax.phys, ax.period))
+    }
+
+    fn same_coords(&self, a: &DimSrc, b: &DimSrc) -> Option<bool> {
+        let (x, px, _) = self.comparable(a).ok()?;
+        let (y, py, _) = self.comparable(b).ok()?;
+        if px == AxisPhys::Index || py == AxisPhys::Index {
+            return Some(x.len() == y.len());
+        }
+        Some(
+            x.len() == y.len()
+                && x.iter()
+                    .zip(&y)
+                    .all(|(a, b)| (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0)),
+        )
+    }
+
+    /// Horizontal (and vertical) dimensions of a variable for vector
+    /// operators: by axis kind, else its last two dimensions; on meshes the
+    /// cells.
+    fn axes_of(&self, path: &str) -> Result<Axes> {
+        let var = self.variable(path)?;
+        let meta = self.meta_with_hidden();
+        let cf = VarCf::analyze(&meta, &var);
+        let find = |f: &dyn Fn(AxisKind) -> bool| {
+            cf.dims.iter().find(|d| f(d.kind)).map(|d| d.dim.clone())
+        };
+        let z = find(&|k| matches!(k, AxisKind::Vertical { .. }));
+        if self.mesh_spec(&var).is_some() {
+            return Ok(Axes {
+                x: String::new(),
+                y: String::new(),
+                z,
+            });
+        }
+        let n = var.dims.len();
+        let x = find(&|k| matches!(k, AxisKind::Longitude | AxisKind::ProjX))
+            .or_else(|| (n >= 1).then(|| var.dims[n - 1].name.clone()));
+        let y = find(&|k| matches!(k, AxisKind::Latitude | AxisKind::ProjY))
+            .or_else(|| (n >= 2).then(|| var.dims[n - 2].name.clone()));
+        match (x, y) {
+            (Some(x), Some(y)) if x != y => Ok(Axes { x, y, z }),
+            _ => Err(Error::Other(format!(
+                "{} has no two horizontal dimensions",
+                var.name
+            ))),
+        }
+    }
+
+    /// The index range `a..b` of the coordinates of `dim` between two bounds
+    /// (values in the coordinate's units, or dates).
+    fn index_range(&self, path: &str, dim: &str, lo: &Bound, hi: &Bound) -> Result<(usize, usize)> {
+        let var = self.variable(path)?;
+        let meta = self.meta_with_hidden();
+        let cf = VarCf::analyze(&meta, &var);
+        let dc = cf
+            .dims
+            .iter()
+            .find(|d| d.dim == dim)
+            .ok_or_else(|| Error::Other(format!("no dimension {dim}")))?;
+        let coord = crate::coords::read_coord(self, &meta, dc)?;
+        let values: Vec<f64> = match &coord.values {
+            Some(v) => v.to_vec(),
+            None => (0..dc.len).map(|i| i as f64).collect(),
+        };
+        let (a, b, inclusive) = match (lo, hi) {
+            (Bound::Value(a), Bound::Value(b)) => (a.min(*b), a.max(*b), true),
+            (Bound::Date(a), Bound::Date(b)) => {
+                let t = dc
+                    .time
+                    .ok_or_else(|| Error::Other(format!("{dim} has no dates (no time units)")))?;
+                let (a0, _) = expr::date_bounds(a)
+                    .ok_or_else(|| Error::Other(format!("\"{a}\" is not a date")))?;
+                let (b0, b1) = expr::date_bounds(b)
+                    .ok_or_else(|| Error::Other(format!("\"{b}\" is not a date")))?;
+                let (x, y) = (t.encode(&a0), t.encode(&b1));
+                if b0 == b1 {
+                    (x, y, true)
+                } else {
+                    (x, y, false)
+                }
+            }
+            _ => {
+                return Err(Error::Other(
+                    "give both ends of a range as dates, or both as numbers".into(),
+                ));
+            }
+        };
+        let tol = 1e-9 * a.abs().max(b.abs()).max(1.0);
+        let hits: Vec<usize> = values
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| {
+                **v >= a - tol
+                    && if inclusive {
+                        **v <= b + tol
+                    } else {
+                        **v < b - tol
+                    }
+            })
+            .map(|(i, _)| i)
+            .collect();
+        match (hits.first(), hits.last()) {
+            (Some(&f), Some(&l)) => Ok((f, l + 1)),
+            _ => Err(Error::Other(format!(
+                "no {dim} in that range ({} to {})",
+                bound_text(lo),
+                bound_text(hi)
+            ))),
+        }
+    }
+
+    fn eval_expr(&self, d: &Derived, region: &Region, cancel: &CancelToken) -> Result<Vec<f64>> {
+        let p = self
+            .exprs
+            .lock()
+            .get(&d.var.path)
+            .cloned()
+            .ok_or_else(|| Error::Other(format!("{} is not ready", d.var.name)))?;
+        let g = self.geom(&d.var.path)?;
+        let ridx = real_indices(&g, region)?;
+        let shape = shape_of(region);
+        let n: usize = shape.iter().product();
+        let mut vals = Vec::with_capacity(p.c.leaves.len());
+        for (l, m) in p.c.leaves.iter().zip(&p.maps) {
+            vals.push(self.leaf_values(l, m, &ridx, &shape, cancel)?);
+        }
+        Ok(expr::eval(&p.c.ir, &vals, n))
+    }
+
+    /// A leaf's values at every point of the result's region (broadcast,
+    /// and interpolated where its grid differs).
+    fn leaf_values(
+        &self,
+        l: &LeafRef,
+        maps: &[Map],
+        ridx: &[Vec<usize>],
+        shape: &[usize],
+        cancel: &CancelToken,
+    ) -> Result<Vec<f64>> {
+        let lists: Vec<Vec<usize>> = maps
+            .iter()
+            .map(|m| match m {
+                Map::Direct(r) => ridx[*r].clone(),
+                Map::Broadcast => vec![0],
+                Map::Interp(r, t) => {
+                    let mut s: Vec<usize> = ridx[*r]
+                        .iter()
+                        .filter_map(|&k| t[k])
+                        .flat_map(|(a, b, _)| [a, b])
+                        .collect();
+                    s.sort_unstable();
+                    s.dedup();
+                    if s.is_empty() {
+                        s.push(0);
+                    }
+                    s
+                }
+            })
+            .collect();
+        let data = match &l.file {
+            None => {
+                let var = self.variable(&l.path)?;
+                gather(self, &self.cache, &var, &lists, cancel)?
+            }
+            Some(f) => {
+                let src = self.other(f)?;
+                let var = src
+                    .metadata()
+                    .variable(&l.path)
+                    .cloned()
+                    .ok_or_else(|| Error::NoSuchVariable(format!("{f}:{}", l.path)))?;
+                gather(src.as_ref(), &self.cache, &var, &lists, cancel)?
+            }
+        };
+        let rank = lists.len();
+        let mut lstride = vec![1usize; rank];
+        for j in (0..rank.saturating_sub(1)).rev() {
+            lstride[j] = lstride[j + 1] * lists[j + 1].len();
+        }
+        // Per result dimension and position: (offset in `data`, weight).
+        let mut per: Vec<Vec<Vec<(usize, f64)>>> =
+            shape.iter().map(|&s| vec![vec![(0, 1.0)]; s]).collect();
+        let mut interp = false;
+        for (j, m) in maps.iter().enumerate() {
+            match m {
+                Map::Direct(r) => {
+                    for (p, slot) in per[*r].iter_mut().enumerate() {
+                        *slot = vec![(p * lstride[j], 1.0)];
+                    }
+                }
+                Map::Broadcast => {}
+                Map::Interp(r, t) => {
+                    interp = true;
+                    let at = |i: usize| lists[j].binary_search(&i).unwrap_or(0) * lstride[j];
+                    for (p, slot) in per[*r].iter_mut().enumerate() {
+                        *slot = match t[ridx[*r][p]] {
+                            None => vec![],
+                            Some((a, _, 0.0)) => vec![(at(a), 1.0)],
+                            Some((a, b, w)) => vec![(at(a), 1.0 - w), (at(b), w)],
+                        };
+                    }
+                }
+            }
+        }
+        let n: usize = shape.iter().product();
+        let mut out = vec![f64::NAN; n];
+        if shape.is_empty() {
+            out.fill(data.first().copied().unwrap_or(f64::NAN));
+            return Ok(out);
+        }
+        let rr = shape.len();
+        let mut idx = vec![0usize; rr];
+        for o in out.iter_mut() {
+            if !interp {
+                let off: usize = (0..rr).map(|r| per[r][idx[r]][0].0).sum();
+                *o = data[off];
+            } else {
+                // Every combination of the corners along each dimension.
+                let lists: Vec<&Vec<(usize, f64)>> = (0..rr).map(|r| &per[r][idx[r]]).collect();
+                if lists.iter().all(|l| !l.is_empty()) {
+                    let mut c = vec![0usize; rr];
+                    let (mut sum, mut wsum) = (0.0, 0.0);
+                    'corners: loop {
+                        let (mut off, mut w) = (0usize, 1.0);
+                        for r in 0..rr {
+                            let (dof, dw) = lists[r][c[r]];
+                            off += dof;
+                            w *= dw;
+                        }
+                        let v = data[off];
+                        if w > 0.0 && !v.is_nan() {
+                            sum += w * v;
+                            wsum += w;
+                        }
+                        let mut r = rr;
+                        loop {
+                            if r == 0 {
+                                break 'corners;
+                            }
+                            r -= 1;
+                            c[r] += 1;
+                            if c[r] < lists[r].len() {
+                                break;
+                            }
+                            c[r] = 0;
+                        }
+                    }
+                    // Missing neighbours are left out while at least half
+                    // the weight remains.
+                    if wsum >= 0.5 - 1e-12 {
+                        *o = sum / wsum;
+                    }
+                }
+            }
+            let mut r = rr;
+            while r > 0 {
+                r -= 1;
+                idx[r] += 1;
+                if idx[r] < shape[r] {
+                    break;
+                }
+                idx[r] = 0;
+            }
+        }
         Ok(out)
     }
 
@@ -1866,4 +2524,271 @@ fn sup(n: u8) -> String {
             _ => '⁹',
         })
         .collect()
+}
+
+/// The checker's view of a [`DerivedSource`]: helpers are defined as hidden
+/// derived variables (and reused when they exist).
+struct DefEnv<'a> {
+    s: &'a DerivedSource,
+    align: Vec<AlignDim>,
+    /// Hidden helpers the expression reads directly.
+    used: Vec<String>,
+    /// Hidden helpers defined for it (removed again if it fails).
+    created: Vec<String>,
+}
+
+impl DefEnv<'_> {
+    fn hidden(&mut self, spec: DerivedSpec) -> std::result::Result<VarInfo, String> {
+        let existing = self
+            .s
+            .state
+            .read()
+            .derived
+            .values()
+            .find(|d| d.hidden && d.spec.name == spec.name)
+            .map(|d| d.var.clone());
+        let var = match existing {
+            Some(v) => v,
+            None => {
+                let v = self
+                    .s
+                    .define_inner(&spec, true)
+                    .map_err(|e| e.to_string())?;
+                self.created.push(v.path.clone());
+                v
+            }
+        };
+        if !self.used.contains(&var.path) {
+            self.used.push(var.path.clone());
+        }
+        let meta = self.s.meta_with_hidden();
+        let mut info = VarInfo::of(&meta, &var, None);
+        // A reduction's dimension (length 1, renamed) is broadcast.
+        if let Op::Mean { .. } | Op::Reduce { .. } = spec.op {
+            for (i, d) in var.dims.iter().enumerate() {
+                if d.len == 1
+                    && (d.name.ends_with("_mean")
+                        || Reduction::ALL
+                            .iter()
+                            .any(|k| d.name.ends_with(&format!("_{}", k.name()))))
+                {
+                    info.drop[i] = true;
+                }
+            }
+        }
+        Ok(info)
+    }
+}
+
+impl Env for DefEnv<'_> {
+    fn var(&mut self, file: Option<&str>, name: &str) -> std::result::Result<VarInfo, String> {
+        match file {
+            None => {
+                let meta = self.s.meta_with_hidden();
+                let v = expr::find_var(&meta, name)?;
+                Ok(VarInfo::of(&meta, v, None))
+            }
+            Some(f) => {
+                let src = self.s.other(f).map_err(|e| e.to_string())?;
+                let meta = src.metadata();
+                let v = expr::find_var(&meta, name)?;
+                Ok(VarInfo::of(&meta, v, Some(f)))
+            }
+        }
+    }
+
+    fn same_coords(&mut self, a: &DimSrc, b: &DimSrc) -> Option<bool> {
+        self.s.same_coords(a, b)
+    }
+
+    fn materialize(&mut self, src: &str, _like: &VarInfo) -> std::result::Result<VarInfo, String> {
+        let key = format!("{src}{:?}", self.align);
+        self.hidden(DerivedSpec {
+            name: format!("__firstlook_e_{:016x}", fnv(&key)),
+            op: Op::Expr {
+                src: src.to_string(),
+                units: None,
+                align: self.align.clone(),
+            },
+        })
+    }
+
+    fn helper(&mut self, h: &Helper) -> std::result::Result<VarInfo, String> {
+        let s = self.s;
+        let err = |e: Error| e.to_string();
+        let acc = 2;
+        let op = match h {
+            Helper::Deriv { var, dim, order } => Op::Derivative {
+                var: var.path.clone(),
+                steps: vec![Step {
+                    dim: dim.clone(),
+                    order: *order,
+                }],
+                method: Method::FiniteDifference,
+                accuracy: acc,
+            },
+            Helper::Grad { var, y } => Op::Gradient {
+                var: var.path.clone(),
+                axes: s.axes_of(&var.path).map_err(err)?,
+                y: *y,
+                accuracy: acc,
+            },
+            Helper::GradMag { var } => Op::GradientMagnitude {
+                var: var.path.clone(),
+                axes: s.axes_of(&var.path).map_err(err)?,
+                accuracy: acc,
+            },
+            Helper::Div { u, v } => Op::Divergence {
+                u: u.path.clone(),
+                v: v.path.clone(),
+                axes: s.axes_of(&u.path).map_err(err)?,
+                accuracy: acc,
+            },
+            Helper::Vort { u, v } => Op::Vorticity {
+                u: u.path.clone(),
+                v: v.path.clone(),
+                axes: s.axes_of(&u.path).map_err(err)?,
+                accuracy: acc,
+            },
+            Helper::Curl { u, v, w, component } => Op::Curl {
+                u: u.path.clone(),
+                v: v.path.clone(),
+                w: w.path.clone(),
+                axes: s.axes_of(&u.path).map_err(err)?,
+                component: *component,
+                accuracy: acc,
+            },
+            Helper::Reduce {
+                var,
+                dim,
+                kind,
+                range,
+            } => {
+                let range = match range {
+                    None => None,
+                    Some((a, b)) => Some(s.index_range(&var.path, dim, a, b).map_err(err)?),
+                };
+                match kind {
+                    None => Op::Mean {
+                        var: var.path.clone(),
+                        dim: dim.clone(),
+                        range,
+                    },
+                    Some(k) => Op::Reduce {
+                        var: var.path.clone(),
+                        dim: dim.clone(),
+                        kind: *k,
+                        range,
+                    },
+                }
+            }
+        };
+        self.hidden(DerivedSpec {
+            name: format!("__firstlook_h_{:016x}", fnv(&format!("{op:?}"))),
+            op,
+        })
+    }
+}
+
+/// `"/long/path/run2.nc":tas` → `"run2.nc":tas`.
+fn short_paths(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(a) = rest.find('"') {
+        out.push_str(&rest[..=a]);
+        rest = &rest[a + 1..];
+        match rest.find('"') {
+            Some(b) => {
+                let q = &rest[..b];
+                out.push_str(q.rsplit(['/', '\\']).next().unwrap_or(q));
+                out.push('"');
+                rest = &rest[b + 1..];
+            }
+            None => break,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A stable 64-bit hash (FNV-1a) for helper names.
+fn fnv(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn bound_text(b: &Bound) -> String {
+    match b {
+        Bound::Value(v) => crate::model::format_g(*v),
+        Bound::Date(d) => d.clone(),
+    }
+}
+
+/// Units of one step along an axis for an integral over it.
+fn integral_unit(g: &AxisGeom) -> Units {
+    g.unit.clone()
+}
+
+/// A reduction along `dim` (missing values skipped; the result has length 1
+/// there). `idx` are the indices taken along `dim`, for integrals.
+fn reduce_along(
+    vals: &[f64],
+    shape: &[usize],
+    dim: usize,
+    kind: Reduction,
+    g: &AxisGeom,
+    idx: &[isize],
+) -> Vec<f64> {
+    let inner: usize = shape[dim + 1..].iter().product();
+    let len = shape[dim];
+    let outer: usize = shape[..dim].iter().product();
+    let pos: Vec<f64> = idx.iter().map(|&k| g.position(k)).collect();
+    let mut out = vec![f64::NAN; outer * inner];
+    let mut buf: Vec<(f64, f64)> = Vec::with_capacity(len);
+    for o in 0..outer {
+        for j in 0..inner {
+            buf.clear();
+            for i in 0..len {
+                let v = vals[(o * len + i) * inner + j];
+                if !v.is_nan() {
+                    buf.push((pos[i], v));
+                }
+            }
+            if buf.is_empty() {
+                continue;
+            }
+            let n = buf.len() as f64;
+            let mean = buf.iter().map(|x| x.1).sum::<f64>() / n;
+            out[o * inner + j] = match kind {
+                Reduction::Sum => buf.iter().map(|x| x.1).sum(),
+                Reduction::Min => buf.iter().map(|x| x.1).fold(f64::INFINITY, f64::min),
+                Reduction::Max => buf.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max),
+                Reduction::Var | Reduction::Std => {
+                    let v = buf.iter().map(|x| (x.1 - mean).powi(2)).sum::<f64>() / n;
+                    if kind == Reduction::Std { v.sqrt() } else { v }
+                }
+                Reduction::Median => {
+                    let mut v: Vec<f64> = buf.iter().map(|x| x.1).collect();
+                    v.sort_by(f64::total_cmp);
+                    let m = v.len() / 2;
+                    if v.len() % 2 == 1 {
+                        v[m]
+                    } else {
+                        (v[m - 1] + v[m]) / 2.0
+                    }
+                }
+                // Trapezoids between neighbouring valid points; a single
+                // point has no extent.
+                Reduction::Integral => buf
+                    .windows(2)
+                    .map(|w| (w[1].0 - w[0].0).abs() * (w[0].1 + w[1].1) / 2.0)
+                    .sum(),
+            };
+        }
+    }
+    out
 }

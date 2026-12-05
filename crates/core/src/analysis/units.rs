@@ -92,6 +92,26 @@ impl Units {
         self.pow(-1)
     }
 
+    /// The `n`th root, when every power divides by `n`.
+    pub fn root(&self, n: i32) -> Option<Units> {
+        if n == 0 || self.terms.iter().any(|t| t.1 % n != 0) {
+            return None;
+        }
+        Some(Units {
+            terms: self.terms.iter().map(|(s, p)| (s.clone(), p / n)).collect(),
+        })
+    }
+
+    /// Angle in degrees (`degrees_north`, `degree_east`, `deg`, `°`).
+    pub fn is_degrees(&self) -> bool {
+        matches!(self.terms.as_slice(), [(s, 1)] if {
+            let s = s.to_ascii_lowercase();
+            (s.starts_with("degree") && !s.contains('c') && !s.contains('k') && !s.contains('f'))
+                || s == "deg"
+                || s == "°"
+        })
+    }
+
     pub fn is_one(&self) -> bool {
         self.terms.is_empty()
     }

@@ -266,7 +266,7 @@ fn derive_button(app: &mut FirstLookApp, ui: &mut Ui) {
         });
     let tip = match &target {
         Some((_, p)) => format!(
-            "Derive a new variable from {}: derivatives, gradient, divergence, vorticity, curl, mean, anomaly, difference, unit conversion. Or right-click any variable.",
+            "Derive a new variable from {}: any expression of variables (sqrt(u**2 + v**2), tas − mean(tas, time), …), derivatives, vector operators, means, differences, unit conversions. Or right-click any variable.",
             p.trim_start_matches('/')
         ),
         None => "Select a variable to derive from, or right-click one".to_string(),
@@ -278,7 +278,7 @@ fn derive_button(app: &mut FirstLookApp, ui: &mut Ui) {
     if resp.inner.clicked()
         && let Some((d, p)) = target
     {
-        app.open_derive(d, &p);
+        app.open_expression(d, &p);
     }
     resp.response.on_disabled_hover_text(tip);
 }
@@ -405,7 +405,7 @@ fn variable_row(
         ui.separator();
         if ui
             .button(format!("Derive from {}…", v.name))
-            .on_hover_text("Derivatives, gradient, divergence, vorticity, curl, mean, anomaly, difference, units")
+            .on_hover_text("An expression, derivatives, gradient, divergence, vorticity, curl, mean, anomaly, difference, units")
             .clicked()
         {
             *action = Some(Action::Derive(id, path.clone()));

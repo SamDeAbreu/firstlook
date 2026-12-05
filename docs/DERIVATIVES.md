@@ -138,3 +138,9 @@ On the ROMS sample (land masked, 0.65–3 km cells), |∇ζ| is defined for more
 ### Performance
 
 On a 4-core machine with 327,680 triangles, the stencils are built and the first vorticity plane computed in 0.6 s; further planes take about 0.25 s. Stencils are built once per grid, in parallel, and shared by every derived variable on that grid. A point time series reads only the picked cell and its neighbours. For remote files all of this runs on the agent.
+
+## Expressions
+
+Calculus functions inside an expression (`ddx`, `ddy`, `ddz`, `ddt`, `d`, `gradmag`, `laplacian`, `div`, `vort`, `curl`) use the same engine as the operations above, at second order. Each call becomes a hidden helper variable. When a call takes a sub-expression (`ddx(u * t)`), that sub-expression is also a hidden helper, so the stencil reads it block by block like a stored variable. Helpers with the same content are shared between expressions, and removed when no derived variable uses them any more. Reductions (`mean`, `sum`, `std`, `var`, `median`, `min`, `max`, `integrate`) work the same way. `integrate` is trapezoidal over the coordinate, in metres along longitude and latitude (with the cos φ factor along longitude).
+
+When the inputs are on different grids and the user agrees to line them up, every input is read on the result's grid. Positions are compared as absolute time (seconds since 1970, in each file's calendar), and as angles for latitude and longitude, with longitude wrap-around. Linear interpolation uses only the corners that have values, and renormalises when they hold at least half the weight; otherwise the point is missing.
