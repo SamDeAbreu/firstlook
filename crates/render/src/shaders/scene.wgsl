@@ -16,7 +16,8 @@ struct Uniforms {
     linthresh: f32,
     scale: u32,   // 0 linear, 1 log, 2 symlog
     levels: u32,
-    // bit0 reversed, bit1 sRGB target (blit only), bit4 solid cut faces
+    // bit0 reversed, bit1 sRGB target (blit only), bit4 solid cut faces,
+    // bit5 the volume is a spherical shell (globe)
     flags: u32,
     mode: u32,    // volume: 0 DVR, 1 MIP, 2 MinIP, 3 average
     steps: u32,
@@ -33,6 +34,12 @@ struct Uniforms {
     // Volume texel to value: v = texel * y + x (the texture holds the
     // data normalized to its own range, for half-float precision).
     vol_xform: vec4<f32>,
+    // Globe (flags bit5): longitude and latitude of the first texel and the
+    // step per texel, in degrees (both ascending).
+    geo: vec4<f32>,
+    // Globe: inner and outer radius, 1 when longitude goes all the way
+    // round, and 360 / step (texels per turn).
+    shell: vec4<f32>,
     // Opacity transfer function: 256 values, 4 per vec4.
     opacity_lut: array<vec4<f32>, 64>,
 };
@@ -208,12 +215,243 @@ fn unproject(ndc: vec3<f32>) -> vec3<f32> {
     return p.xyz / p.w;
 }
 
+// ---- Globe: the volume as a spherical shell ----
+//
+// World: the north pole is +y, longitude 0 is +x and 90°E is −z (east
+// runs anticlockwise seen from above the north pole). Levels are layers
+// of equal thickness between the inner and outer radius, the first one
+// innermost. The crop box holds fractions (longitude, latitude, level).
+
+fn globe_at(lon: f32, lat: f32, r: f32) -> vec3<f32> {
+    let l = radians(lon);
+    let p = radians(lat);
+    return r * vec3<f32>(cos(p) * cos(l), sin(p), -cos(p) * sin(l));
+}
+
+/// Fractional texel indices (longitude, latitude) and the level fraction
+/// of a world point.
+fn globe_coords(p: vec3<f32>) -> vec3<f32> {
+    let r = max(length(p), 1.0e-9);
+    let lat = degrees(asin(clamp(p.y / r, -1.0, 1.0)));
+    let lon = degrees(atan2(-p.z, p.x));
+    let d = u.geo.y;
+    // Turned into [first − half a step, first − half a step + 360).
+    var x = lon - u.geo.x + 0.5 * d;
+    x = x - 360.0 * floor(x / 360.0);
+    let fi = x / d - 0.5;
+    let fj = (lat - u.geo.z) / u.geo.w;
+    let fw = (r - u.shell.x) / max(u.shell.y - u.shell.x, 1.0e-9);
+    return vec3<f32>(fi, fj, fw);
+}
+
+fn globe_in_data(c: vec3<f32>) -> bool {
+    let lon_ok = u.shell.z > 0.5 || c.x <= u.grid.x - 0.5;
+    return lon_ok && c.y >= -0.5 && c.y <= u.grid.y - 0.5 && c.z >= 0.0 && c.z <= 1.0;
+}
+
+/// Fractions along the three axes, as the crop holds them.
+fn globe_fracs(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(min((c.x + 0.5) / u.grid.x, 1.0), (c.y + 0.5) / u.grid.y, c.z);
+}
+
+fn globe_in_crop(c: vec3<f32>) -> bool {
+    if (!globe_in_data(c)) {
+        return false;
+    }
+    // Half a texel of slack, so a crop to one plane still shows it.
+    let e = vec3<f32>(0.5) / max(u.grid.xyz, vec3<f32>(1.0));
+    let f = globe_fracs(c);
+    return all(f >= u.clip_lo.xyz - e) && all(f <= u.clip_hi.xyz + e);
+}
+
+fn vol_sample(q: vec3<f32>) -> f32 {
+    return textureSampleLevel(vol_tex, lin_sampler, q, 0.0).r * u.vol_xform.y + u.vol_xform.x;
+}
+
+fn globe_value(c: vec3<f32>) -> f32 {
+    let nx = u.grid.x;
+    let v = (c.y + 0.5) / u.grid.y;
+    // Between the last longitude and the first one, round the back.
+    if (c.x > nx - 1.0 && u.shell.z > 0.5) {
+        let t = clamp((c.x - (nx - 1.0)) / max(u.shell.w - (nx - 1.0), 1.0e-6), 0.0, 1.0);
+        let a = vol_sample(vec3<f32>((nx - 0.5) / nx, v, c.z));
+        let b = vol_sample(vec3<f32>(0.5 / nx, v, c.z));
+        return mix(a, b, t);
+    }
+    return vol_sample(vec3<f32>((c.x + 0.5) / nx, v, c.z));
+}
+
+/// Where a ray meets a sphere of radius `r` at the origin: (near, far),
+/// or near > far when it misses.
+fn sphere_hits(a: vec3<f32>, dir: vec3<f32>, r: f32) -> vec2<f32> {
+    let b = dot(a, dir);
+    let c = dot(a, a) - r * r;
+    let disc = b * b - c;
+    if (disc < 0.0) {
+        return vec2<f32>(1.0, -1.0);
+    }
+    let s = sqrt(disc);
+    return vec2<f32>(-b - s, -b + s);
+}
+
+fn globe_volume(a: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
+    let outer = sphere_hits(a, dir, u.shell.y);
+    if (outer.x > outer.y || outer.y < 0.0) {
+        discard;
+    }
+    var end = outer.y;
+    // The Earth inside stops the ray (it is drawn before the volume).
+    let core = sphere_hits(a, dir, u.shell.x);
+    if (core.x <= core.y && core.x > 0.0) {
+        end = min(end, core.x);
+    }
+    let start = max(outer.x, 0.0);
+    let len = max(end - start, 0.0);
+    let n = max(u.steps, 8u);
+    let dt = len / f32(n);
+    let unit = dt / (2.0 * u.shell.y);
+    let solid = (u.flags & 16u) != 0u;
+    var col = vec3<f32>(0.0);
+    var alpha = 0.0;
+    var best = -1.0;
+    var worst = 2.0;
+    var sum = 0.0;
+    var count = 0.0;
+    var prev_p = a + dir * start;
+    var prev_data = false;
+    var prev_crop = false;
+    for (var k = 0u; k < n; k++) {
+        let p = a + dir * (start + (f32(k) + 0.5) * dt);
+        let c = globe_coords(p);
+        let in_data = globe_in_data(c);
+        let in_crop = in_data && globe_in_crop(c);
+        // Solid cut faces: the ray passes from data the crop removed into
+        // data it keeps (or through a crop one plane thin).
+        if (solid && prev_data && !prev_crop && in_data) {
+            var lo = prev_p;
+            var hi = p;
+            var hit = in_crop;
+            if (!hit) {
+                // A thin crop between two samples: look between them.
+                for (var j = 1u; j < 8u; j++) {
+                    let q = mix(prev_p, p, f32(j) / 8.0);
+                    if (globe_in_crop(globe_coords(q))) {
+                        hi = q;
+                        hit = true;
+                        break;
+                    }
+                    lo = q;
+                }
+            }
+            if (hit) {
+                for (var j = 0u; j < 8u; j++) {
+                    let m = 0.5 * (lo + hi);
+                    if (globe_in_crop(globe_coords(m))) {
+                        hi = m;
+                    } else {
+                        lo = m;
+                    }
+                }
+                let v = globe_value(globe_coords(hi));
+                if (shown(v)) {
+                    let face = vec4<f32>(cmap(normalize_value(v)), 1.0) * u.opacity;
+                    if (u.mode == 0u) {
+                        return vec4<f32>(col, alpha) * u.opacity + face * (1.0 - alpha);
+                    }
+                    return face;
+                }
+            }
+        }
+        prev_p = p;
+        prev_data = in_data;
+        prev_crop = in_crop;
+        if (!in_crop) {
+            continue;
+        }
+        let v = globe_value(c);
+        if (!shown(v)) {
+            continue;
+        }
+        let t = normalize_value(v);
+        if (u.mode == 0u) {
+            let s = 1.0 - pow(1.0 - clamp(opacity_at(t), 0.0, 0.999), u.density * unit * 100.0);
+            col += (1.0 - alpha) * s * cmap(t);
+            alpha += (1.0 - alpha) * s;
+            if (alpha > 0.995) {
+                break;
+            }
+        } else {
+            best = max(best, t);
+            worst = min(worst, t);
+            sum += t;
+            count += 1.0;
+        }
+    }
+    if (u.mode == 0u) {
+        return vec4<f32>(col, alpha) * u.opacity;
+    }
+    if (count == 0.0) {
+        discard;
+    }
+    var t = sum / count;
+    if (u.mode == 1u) {
+        t = best;
+    } else if (u.mode == 2u) {
+        t = worst;
+    }
+    return vec4<f32>(cmap(t), 1.0) * u.opacity;
+}
+
+/// The Earth under a globe volume: a shaded sphere at the inner radius.
+@fragment
+fn fs_core(in: FullOut) -> @location(0) vec4<f32> {
+    let ndc = vec2<f32>(in.pos.x / u.viewport_w * 2.0 - 1.0, 1.0 - in.pos.y / u.viewport_h * 2.0);
+    let a = unproject(vec3<f32>(ndc, 0.0));
+    let dir = normalize(unproject(vec3<f32>(ndc, 1.0)) - a);
+    let h = sphere_hits(a, dir, u.shell.x);
+    if (h.x > h.y || h.x < 0.0) {
+        discard;
+    }
+    let p = a + dir * h.x;
+    let n = normalize(p);
+    let light = normalize(vec3<f32>(0.4, 1.0, 0.3));
+    let shade = 0.3 + 0.35 * max(dot(n, light), 0.0) + 0.35 * max(dot(n, -dir), 0.0);
+    return vec4<f32>(vec3<f32>(0.42, 0.44, 0.47) * shade, 1.0);
+}
+
+// Coastlines on the Earth's surface (pairs of longitude, latitude).
+struct CoastOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) world: vec3<f32>,
+};
+
+@vertex
+fn vs_coast(@location(0) ll: vec2<f32>) -> CoastOut {
+    let w = globe_at(ll.x, ll.y, u.shell.x * 1.002);
+    var out: CoastOut;
+    out.pos = u.view_proj * vec4<f32>(w, 1.0);
+    out.world = w;
+    return out;
+}
+
+@fragment
+fn fs_coast(in: CoastOut) -> @location(0) vec4<f32> {
+    // Only the side facing the camera.
+    if (dot(in.world, u.eye.xyz - in.world) < 0.0) {
+        discard;
+    }
+    return vec4<f32>(u.line_color.rgb * u.line_color.a, u.line_color.a);
+}
+
 @fragment
 fn fs_volume(in: FullOut) -> @location(0) vec4<f32> {
     let ndc = vec2<f32>(in.pos.x / u.viewport_w * 2.0 - 1.0, 1.0 - in.pos.y / u.viewport_h * 2.0);
     let a = unproject(vec3<f32>(ndc, 0.0));
     let b = unproject(vec3<f32>(ndc, 1.0));
     let dir = normalize(b - a);
+    if ((u.flags & 32u) != 0u) {
+        return globe_volume(a, dir);
+    }
     // Slab intersection with the crop box.
     let inv = 1.0 / dir;
     let t0 = (u.clip_lo.xyz - a) * inv;

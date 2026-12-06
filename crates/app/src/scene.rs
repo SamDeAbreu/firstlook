@@ -8,7 +8,7 @@ use firstlook_core::cf::{AxisKind, VarCf, classify};
 use firstlook_core::coords::{Coord, read_decoded_f32, read_display_f32};
 use firstlook_core::model::DatasetMeta;
 use firstlook_core::{CancelToken, DataSource, DimSlice, Hyperslab, Variable};
-use firstlook_render::{Grid2D, OrbitCamera, Volume3D, VolumeMode};
+use firstlook_render::{GlobeGeom, Grid2D, OrbitCamera, Volume3D, VolumeMode};
 use std::sync::Arc;
 
 /// Largest surface grid side and volume side after downsampling, and the
@@ -151,6 +151,20 @@ pub struct ScenePane {
     pub crop: [[f32; 2]; 3],
     /// Draw the crop's cut faces of a volume as solid slices.
     pub solid_cuts: bool,
+    /// A volume on longitude, latitude and a level drawn as a spherical
+    /// shell around the Earth (levels as layers) instead of a box.
+    pub globe: bool,
+    /// The shell's thickness as a fraction of the globe's radius.
+    pub shell: f32,
+}
+
+/// Outer radius of a globe volume in world units (about the size of the
+/// default box in view).
+pub const GLOBE_RADIUS: f32 = 0.62;
+
+/// The default shell thickness (a fraction of the radius).
+pub fn default_shell() -> f32 {
+    0.3
 }
 
 /// The whole box.
@@ -225,7 +239,73 @@ impl ScenePane {
             keep_aspect: false,
             crop: FULL_CROP,
             solid_cuts: true,
+            globe: false,
+            shell: default_shell(),
         }
+    }
+
+    /// Whether this can be drawn on the globe: a volume over longitude and
+    /// latitude (with coordinates) and a third dimension.
+    pub fn can_globe(&self) -> bool {
+        let has = |d: usize, k: AxisKind| {
+            self.cf.dims.get(d).is_some_and(|c| c.kind == k)
+                && self
+                    .coords
+                    .get(d)
+                    .is_none_or(|c| c.values.is_none() || !c.is_empty())
+        };
+        self.kind == SceneKind::Volume
+            && self.z_dim.is_some()
+            && has(self.x_dim, AxisKind::Longitude)
+            && has(self.y_dim, AxisKind::Latitude)
+    }
+
+    /// Where the loaded volume sits on the globe, when drawn there.
+    pub fn globe_geom(&self) -> Option<GlobeGeom> {
+        if !self.globe || !self.can_globe() {
+            return None;
+        }
+        let Some(SceneData::Volume(vol)) = &self.data else {
+            return None;
+        };
+        let z = self.z_dim?;
+        let shape = self.var.shape();
+        let strides = volume_strides(&shape, &[self.x_dim, self.y_dim, z]);
+        // Coordinates of the first and last texel (after the flips that
+        // make them ascend), and the step between texels.
+        let ends = |k: usize, d: usize, n: u32| -> Option<(f64, f64)> {
+            let c = self.coords.get(d)?;
+            let v = c.values.as_ref()?;
+            let count = shape[d].div_ceil(strides[k]);
+            if n as usize != count || count == 0 {
+                return None;
+            }
+            let (a, b) = (v.first()?, v.get((count - 1) * strides[k])?);
+            let (lo, hi) = if a <= b { (*a, *b) } else { (*b, *a) };
+            let step = if count > 1 {
+                (hi - lo) / (count - 1) as f64
+            } else {
+                1.0
+            };
+            Some((lo, step))
+        };
+        let (lon0, dlon) = ends(0, self.x_dim, vol.nx)?;
+        let (lat0, dlat) = ends(1, self.y_dim, vol.ny)?;
+        if dlon <= 0.0 || dlat <= 0.0 {
+            return None;
+        }
+        // All the way round when the texels cover 360° (within a step).
+        let global = (dlon * vol.nx as f64 - 360.0).abs() < dlon;
+        let r_out = GLOBE_RADIUS;
+        Some(GlobeGeom {
+            lon0: lon0 as f32,
+            dlon: dlon as f32,
+            lat0: lat0 as f32,
+            dlat: dlat as f32,
+            global,
+            r_in: r_out * (1.0 - self.shell.clamp(0.01, 0.95)),
+            r_out,
+        })
     }
 
     pub fn title(&self) -> String {
@@ -385,6 +465,18 @@ impl ScenePane {
 
     /// The camera's turning point in data coordinates (east, north, up).
     pub fn target_coords(&self) -> [Option<f64>; 3] {
+        if let Some(g) = self.globe_geom() {
+            let (lon, lat, r) = GlobeGeom::coords(self.camera.target);
+            let f = (r - g.r_in) / (g.r_out - g.r_in);
+            return [
+                Some(lon),
+                Some(lat),
+                (0.0..=1.0)
+                    .contains(&f)
+                    .then(|| self.value_of(2, f))
+                    .flatten(),
+            ];
+        }
         let h = self.half();
         let t = self.camera.target;
         let fr = [
@@ -401,6 +493,16 @@ impl ScenePane {
 
     /// Move the turning point along world axis `k` to coordinate value `v`.
     pub fn set_target_coord(&mut self, k: usize, v: f64) {
+        if self.globe_geom().is_some() {
+            let [lon, lat, z] = self.target_coords();
+            let mut c = [lon.unwrap_or(0.0), lat.unwrap_or(0.0), 0.0];
+            c[k] = v;
+            let z = if k == 2 { Some(v) } else { z };
+            if let Some(w) = self.world_of(c[0], c[1], z) {
+                self.camera.target = w;
+            }
+            return;
+        }
         let Some(f) = self.frac_of(k, v) else { return };
         let h = self.half();
         match k {
@@ -413,6 +515,12 @@ impl ScenePane {
     /// World position of data coordinates (x, y) and an optional vertical
     /// coordinate (the bottom of the box when absent or not applicable).
     pub fn world_of(&self, x: f64, y: f64, z: Option<f64>) -> Option<[f32; 3]> {
+        if let Some(g) = self.globe_geom() {
+            // On the globe: at the level given, else on the outer surface.
+            let f = z.and_then(|z| self.frac_of(2, z)).unwrap_or(1.0);
+            let r = g.r_in + (g.r_out - g.r_in) * f;
+            return Some(GlobeGeom::world(x, y, r).into());
+        }
         let h = self.half();
         let (fx, fy) = (self.frac_of(0, x)?, self.frac_of(1, y)?);
         let fz = match (z, self.kind) {
@@ -507,6 +615,9 @@ impl ScenePane {
     }
 
     pub fn half(&self) -> [f32; 3] {
+        if self.globe && self.can_globe() {
+            return [GLOBE_RADIUS; 3];
+        }
         let s = self.var.shape();
         // A volume in its true proportions: distances, or cells.
         if self.kind == SceneKind::Volume
@@ -855,22 +966,14 @@ pub fn load(
             } else {
                 VOLUME_MAX
             };
-            let mut stride: Vec<usize> = drawn
-                .iter()
-                .map(|&d| shape[d].div_ceil(max_side).max(1))
-                .collect();
-            if req.kind == SceneKind::Volume {
-                while drawn
+            let stride: Vec<usize> = if req.kind == SceneKind::Volume {
+                volume_strides(&shape, &drawn)
+            } else {
+                drawn
                     .iter()
-                    .zip(&stride)
-                    .map(|(&d, &s)| shape[d].div_ceil(s))
-                    .product::<usize>()
-                    > VOLUME_VOXELS
-                {
-                    let k = (0..3).max_by_key(|&k| shape[drawn[k]] / stride[k]).unwrap();
-                    stride[k] += 1;
-                }
-            }
+                    .map(|&d| shape[d].div_ceil(max_side).max(1))
+                    .collect()
+            };
             let slab = Hyperslab(
                 (0..shape.len())
                     .map(|d| match drawn.iter().position(|&x| x == d) {
@@ -944,6 +1047,28 @@ pub fn load(
             Ok(out)
         }
     }
+}
+
+/// Strides along the drawn dimensions (x, y, z) of a volume that bring
+/// every side and the voxel count under the limits.
+pub fn volume_strides(shape: &[usize], drawn: &[usize]) -> Vec<usize> {
+    let mut stride: Vec<usize> = drawn
+        .iter()
+        .map(|&d| shape[d].div_ceil(VOLUME_MAX).max(1))
+        .collect();
+    while drawn
+        .iter()
+        .zip(&stride)
+        .map(|(&d, &s)| shape[d].div_ceil(s))
+        .product::<usize>()
+        > VOLUME_VOXELS
+    {
+        let k = (0..drawn.len())
+            .max_by_key(|&k| shape[drawn[k]] / stride[k])
+            .unwrap();
+        stride[k] += 1;
+    }
+    stride
 }
 
 /// [`reorder`], without copying when the order is already right, and with

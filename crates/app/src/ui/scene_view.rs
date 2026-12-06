@@ -75,6 +75,7 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
     ) {
         s.range = r;
     }
+    let globe = s.globe_geom();
     if let Some(data) = &s.data {
         let content = match data {
             SceneData::Surface(g) => SceneContent::Surface { grid: g.clone() },
@@ -115,6 +116,7 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
                 },
                 reversed: s.color.reversed,
                 content: &content,
+                globe,
             });
             if let Some(t) = hit {
                 // Keep the eye where it is: only what it turns around moves.
@@ -160,6 +162,7 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
                 box_color: if s.show_box { line } else { [0.0; 4] },
                 crop: s.crop,
                 solid_cuts: s.solid_cuts,
+                globe,
             },
         ));
         // Annotations, projected through the camera (drawn on top).
@@ -186,7 +189,8 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
             };
             a.paint(&painter, &map);
         }
-        if !ctx.print {
+        // The globe shows its own orientation (pole up, coastlines).
+        if !ctx.print && globe.is_none() {
             orientation(&painter, rect, s, dark);
         }
         // Compact colorbar.

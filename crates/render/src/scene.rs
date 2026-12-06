@@ -158,9 +158,14 @@ pub struct PickInput<'a> {
     /// The colormap is reversed (the opacity curve follows the color).
     pub reversed: bool,
     pub content: &'a SceneContent,
+    /// A volume drawn on the globe.
+    pub globe: Option<GlobeGeom>,
 }
 
 pub fn pick(p: &PickInput) -> Option<[f32; 3]> {
+    if let (Some(g), SceneContent::Volume { .. }) = (p.globe, p.content) {
+        return pick_globe(p, &g);
+    }
     let (o, d) = p.camera.ray(p.aspect, p.ndc);
     let (lo, hi) = crop_box(p.half, p.crop);
     let h = Vec3::from(p.half);
@@ -276,6 +281,99 @@ pub fn pick(p: &PickInput) -> Option<[f32; 3]> {
             best.filter(|b| b.0 < 0.02).map(|b| b.1.into())
         }
     }
+}
+
+/// [`pick`] for a volume on the globe: the same march as the shader, ending
+/// on the Earth's surface when nothing in front of it shows.
+fn pick_globe(p: &PickInput, g: &GlobeGeom) -> Option<[f32; 3]> {
+    let SceneContent::Volume {
+        vol,
+        mode,
+        steps,
+        density,
+        opacity,
+    } = p.content
+    else {
+        return None;
+    };
+    let (o, d) = p.camera.ray(p.aspect, p.ndc);
+    let (t0, mut t1) = sphere_hits(o, d, g.r_out).filter(|h| h.1 > 0.0)?;
+    let core = sphere_hits(o, d, g.r_in).filter(|h| h.0 > 0.0);
+    if let Some((c, _)) = core {
+        t1 = t1.min(c);
+    }
+    let start = t0.max(0.0);
+    let n = (*steps).max(64) as usize;
+    let dt = (t1 - start) / n as f32;
+    let unit = dt / (2.0 * g.r_out);
+    let (nx, ny, nz) = (vol.nx as usize, vol.ny as usize, vol.nz as usize);
+    let per = g.per_turn();
+    let sample = |w: Vec3| -> Option<f32> {
+        let [fi, fj, fw] = g.texel(w);
+        let lon_ok = g.global || fi <= nx as f32 - 0.5;
+        if !lon_ok || fj < -0.5 || fj > ny as f32 - 0.5 || !(0.0..=1.0).contains(&fw) {
+            return None;
+        }
+        let f = [
+            ((fi + 0.5) / nx as f32).min(1.0),
+            (fj + 0.5) / ny as f32,
+            fw,
+        ];
+        let e = [0.5 / nx as f32, 0.5 / ny as f32, 0.5 / nz as f32];
+        for k in 0..3 {
+            let [lo, hi] = p.crop[k];
+            if f[k] < lo.min(hi) - e[k] || f[k] > lo.max(hi) + e[k] {
+                return None;
+            }
+        }
+        let i = if fi > nx as f32 - 0.5 && g.global {
+            // Round the back: the nearer of the last and first texels.
+            if fi - (nx as f32 - 1.0) < (per - fi) {
+                nx - 1
+            } else {
+                0
+            }
+        } else {
+            (fi.round().max(0.0) as usize).min(nx - 1)
+        };
+        let j = (fj.round().max(0.0) as usize).min(ny - 1);
+        let k = ((fw * nz as f32) as usize).min(nz - 1);
+        let v = *vol.data.get((k * ny + j) * nx + i)?;
+        v.is_finite().then_some(v)
+    };
+    let mut alpha = 0.0f32;
+    let mut best: Option<(f32, Vec3)> = None;
+    for k in 0..n {
+        let w = o + d * (start + (k as f32 + 0.5) * dt);
+        let Some(v) = sample(w) else { continue };
+        let mut t = p.norm.apply(v as f64) as f32;
+        if p.reversed {
+            t = 1.0 - t;
+        }
+        match mode {
+            VolumeMode::Dvr => {
+                let x = (t * 255.0).clamp(0.0, 255.0) as usize;
+                let a = opacity.get(x).copied().unwrap_or(0.0).clamp(0.0, 0.999);
+                alpha += (1.0 - alpha) * (1.0 - (1.0 - a).powf(density * unit * 100.0));
+                if alpha > 0.5 {
+                    return Some(w.into());
+                }
+            }
+            VolumeMode::Mip | VolumeMode::Average => {
+                if best.is_none_or(|b| t > b.0) {
+                    best = Some((t, w));
+                }
+            }
+            VolumeMode::MinIp => {
+                if best.is_none_or(|b| t < b.0) {
+                    best = Some((t, w));
+                }
+            }
+        }
+    }
+    best.map(|b| b.1.into())
+        .or_else(|| core.map(|(c, _)| (o + d * c).into()))
+        .or_else(|| Some((o + d * start).into()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -494,6 +592,74 @@ pub struct ScenePaint {
     pub crop: [[f32; 2]; 3],
     /// Draw where the crop box cuts the volume as solid slices.
     pub solid_cuts: bool,
+    /// Draw a volume as a spherical shell around the Earth.
+    pub globe: Option<GlobeGeom>,
+}
+
+/// How a volume on longitude, latitude and level sits on the globe. Texel
+/// `i` along x is at longitude `lon0 + i · dlon` (and likewise latitude),
+/// both ascending; levels are layers of equal thickness from `r_in` (the
+/// first) to `r_out`, in world units around the origin.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlobeGeom {
+    pub lon0: f32,
+    pub dlon: f32,
+    pub lat0: f32,
+    pub dlat: f32,
+    /// Longitude goes all the way round (the last texel meets the first).
+    pub global: bool,
+    pub r_in: f32,
+    pub r_out: f32,
+}
+
+impl GlobeGeom {
+    /// World position of (longitude, latitude) at radius `r`: the north
+    /// pole up (+y), longitude 0 along +x, 90°E along −z.
+    pub fn world(lon: f64, lat: f64, r: f32) -> Vec3 {
+        let (l, p) = (lon.to_radians(), lat.to_radians());
+        Vec3::new(
+            (p.cos() * l.cos()) as f32,
+            p.sin() as f32,
+            (-p.cos() * l.sin()) as f32,
+        ) * r
+    }
+
+    /// (longitude, latitude, radius) of a world position.
+    pub fn coords(w: impl Into<Vec3>) -> (f64, f64, f32) {
+        let w: Vec3 = w.into();
+        let r = w.length();
+        let lat = ((w.y / r.max(1e-9)).clamp(-1.0, 1.0) as f64)
+            .asin()
+            .to_degrees();
+        let lon = ((-w.z) as f64).atan2(w.x as f64).to_degrees();
+        (lon, lat, r)
+    }
+
+    /// Fractional texel indices along longitude and latitude and the
+    /// level fraction of a world position (as the shader works them out).
+    fn texel(&self, w: Vec3) -> [f32; 3] {
+        let (lon, lat, r) = Self::coords(w);
+        let d = self.dlon as f64;
+        let x = (lon - self.lon0 as f64 + 0.5 * d).rem_euclid(360.0);
+        [
+            (x / d - 0.5) as f32,
+            ((lat - self.lat0 as f64) / self.dlat as f64) as f32,
+            (r - self.r_in) / (self.r_out - self.r_in).max(1e-9),
+        ]
+    }
+
+    /// Texels per full turn of longitude.
+    fn per_turn(&self) -> f32 {
+        360.0 / self.dlon.abs().max(1e-9)
+    }
+}
+
+/// Where a ray meets a sphere of radius `r` at the origin (near, far).
+fn sphere_hits(o: Vec3, d: Vec3, r: f32) -> Option<(f32, f32)> {
+    let b = o.dot(d);
+    let c = o.dot(o) - r * r;
+    let disc = b * b - c;
+    (disc >= 0.0).then(|| (-b - disc.sqrt(), -b + disc.sqrt()))
 }
 
 #[repr(C)]
@@ -524,6 +690,12 @@ struct Uniforms {
     clip_hi: [f32; 4],
     /// Volume texture to value: v = texel · x[1] + x[0].
     vol_xform: [f32; 4],
+    /// Globe: first longitude, longitude step, first latitude, latitude
+    /// step (degrees per texel).
+    geo: [f32; 4],
+    /// Globe: inner radius, outer radius, 1 if longitude goes all round,
+    /// texels per turn.
+    shell: [f32; 4],
     opacity_lut: [[f32; 4]; 64],
 }
 
@@ -575,6 +747,11 @@ pub struct SceneRenderer {
     volume: wgpu::RenderPipeline,
     points: wgpu::RenderPipeline,
     bbox: wgpu::RenderPipeline,
+    core: wgpu::RenderPipeline,
+    coast: wgpu::RenderPipeline,
+    /// Coastline segments as (longitude, latitude) pairs.
+    coast_lines: wgpu::Buffer,
+    coast_count: u32,
     blit: wgpu::RenderPipeline,
     shared_layout: wgpu::BindGroupLayout,
     tex2d_layout: wgpu::BindGroupLayout,
@@ -792,6 +969,50 @@ impl SceneRenderer {
             COLOR_FORMAT,
             depth(false, wgpu::CompareFunction::LessEqual),
         );
+        let core = pipeline(
+            "scene globe core",
+            &simple_layout,
+            &shader,
+            "vs_full",
+            "fs_core",
+            &[],
+            tl,
+            COLOR_FORMAT,
+            depth(false, wgpu::CompareFunction::Always),
+        );
+        let coast_attrs = [wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x2,
+            offset: 0,
+            shader_location: 0,
+        }];
+        let coast = pipeline(
+            "scene globe coastlines",
+            &simple_layout,
+            &shader,
+            "vs_coast",
+            "fs_coast",
+            &[Some(wgpu::VertexBufferLayout {
+                array_stride: 8,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &coast_attrs,
+            })],
+            wgpu::PrimitiveTopology::LineList,
+            COLOR_FORMAT,
+            depth(false, wgpu::CompareFunction::Always),
+        );
+        let segments = coast_segments();
+        let coast_lines = {
+            use wgpu::util::DeviceExt;
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("scene coastlines"),
+                contents: bytemuck::cast_slice(if segments.is_empty() {
+                    &[[0f32; 2]; 2][..]
+                } else {
+                    &segments
+                }),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        };
         let blit = pipeline(
             "scene blit",
             &blit_pl,
@@ -861,6 +1082,10 @@ impl SceneRenderer {
             volume,
             points,
             bbox,
+            core,
+            coast,
+            coast_lines,
+            coast_count: segments.len() as u32,
             blit,
             shared_layout,
             tex2d_layout,
@@ -1107,6 +1332,22 @@ impl SceneRenderer {
     }
 }
 
+/// Coastlines as line-list vertices (longitude, latitude), with segments
+/// that jump across the antimeridian left out.
+fn coast_segments() -> Vec<[f32; 2]> {
+    let mut out = Vec::new();
+    for line in crate::coast::coastlines(crate::coast::Detail::Coarse) {
+        for w in line.windows(2) {
+            if (w[0][0] - w[1][0]).abs() > 180.0 {
+                continue;
+            }
+            out.push([w[0][0] as f32, w[0][1] as f32]);
+            out.push([w[1][0] as f32, w[1][1] as f32]);
+        }
+    }
+    out
+}
+
 fn content_key(c: &SceneContent) -> u64 {
     match c {
         SceneContent::Surface { grid } => grid.version,
@@ -1183,9 +1424,33 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
         };
         let eye = self.camera.eye();
         // Crop box in world space: x east, y up, z south (north is -z).
-        let (lo, hi) = crop_box(self.half, self.crop);
-        let clip_lo = [lo.x, lo.y, lo.z, 0.0];
-        let clip_hi = [hi.x, hi.y, hi.z, 0.0];
+        let globe = match &self.content {
+            SceneContent::Volume { .. } => self.globe,
+            _ => None,
+        };
+        let (clip_lo, clip_hi) = match globe {
+            // On the globe the crop stays in fractions (longitude,
+            // latitude, level).
+            Some(_) => {
+                let c = |k: usize| {
+                    let [a, b] = self.crop[k];
+                    (a.min(b).clamp(0.0, 1.0), a.max(b).clamp(0.0, 1.0))
+                };
+                let (x, y, z) = (c(0), c(1), c(2));
+                ([x.0, y.0, z.0, 0.0], [x.1, y.1, z.1, 0.0])
+            }
+            None => {
+                let (lo, hi) = crop_box(self.half, self.crop);
+                ([lo.x, lo.y, lo.z, 0.0], [hi.x, hi.y, hi.z, 0.0])
+            }
+        };
+        let (geo, shell) = match globe {
+            Some(g) => (
+                [g.lon0, g.dlon, g.lat0, g.dlat],
+                [g.r_in, g.r_out, g.global as u32 as f32, g.per_turn()],
+            ),
+            None => ([0.0, 1.0, 0.0, 1.0], [0.0; 4]),
+        };
         let u = Uniforms {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: inv.to_cols_array_2d(),
@@ -1198,7 +1463,9 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
             linthresh: n.linthresh.max(1e-30) as f32,
             scale: n.kind.as_u32(),
             levels: n.levels,
-            flags: self.style.reversed as u32 | (self.solid_cuts as u32) << 4,
+            flags: self.style.reversed as u32
+                | (self.solid_cuts as u32) << 4
+                | (globe.is_some() as u32) << 5,
             mode,
             steps,
             density,
@@ -1211,6 +1478,8 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
             clip_lo,
             clip_hi,
             vol_xform,
+            geo,
+            shell,
             opacity_lut: lut,
         };
         let Some(t) = r.targets.get_mut(&self.paint_id) else {
@@ -1253,6 +1522,16 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
                 }
             }
             (SceneContent::Volume { .. }, Some(DataRes::Texture { bind, .. })) => {
+                if globe.is_some() {
+                    // The Earth and its coastlines, then the shell over them.
+                    pass.set_pipeline(&r.core);
+                    pass.draw(0..3, 0..1);
+                    if self.box_color[3] > 0.0 && r.coast_count > 0 {
+                        pass.set_pipeline(&r.coast);
+                        pass.set_vertex_buffer(0, r.coast_lines.slice(..));
+                        pass.draw(0..r.coast_count, 0..1);
+                    }
+                }
                 pass.set_pipeline(&r.volume);
                 pass.set_bind_group(1, bind, &[]);
                 pass.draw(0..3, 0..1);
@@ -1266,7 +1545,7 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
             }
             _ => {}
         }
-        if self.box_color[3] > 0.0 {
+        if self.box_color[3] > 0.0 && globe.is_none() {
             pass.set_pipeline(&r.bbox);
             pass.draw(0..24, 0..1);
         }
@@ -1337,7 +1616,7 @@ mod tests {
 
     #[test]
     fn uniform_size() {
-        assert_eq!(std::mem::size_of::<Uniforms>(), 1328);
+        assert_eq!(std::mem::size_of::<Uniforms>(), 1360);
     }
 
     #[test]
@@ -1466,6 +1745,7 @@ mod tests {
             norm: crate::Norm::linear(0.0, 1.0),
             reversed: false,
             content: &content,
+            globe: None,
         })
         .expect("a hit");
         // Inside that voxel (the ray meets it at its surface).
@@ -1480,6 +1760,66 @@ mod tests {
         c2.orbit(120.0, -40.0);
         let p = c2.project(1.0, hit).unwrap();
         assert!(p[0].abs() < 1e-4 && p[1].abs() < 1e-4);
+    }
+
+    #[test]
+    fn globe_positions_round_trip_and_pick_a_bright_level() {
+        // Longitude 0 on +x, 90°E on −z, the north pole up.
+        let w = GlobeGeom::world(90.0, 0.0, 1.0);
+        assert!((w - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-6);
+        assert!((GlobeGeom::world(0.0, 90.0, 2.0) - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-6);
+        let (lon, lat, r) = GlobeGeom::coords(GlobeGeom::world(-120.0, 35.0, 0.7));
+        assert!((lon + 120.0).abs() < 1e-4 && (lat - 35.0).abs() < 1e-4 && (r - 0.7).abs() < 1e-6);
+        // A global 10° grid, four levels: only the top level is bright.
+        let (nx, ny, nz) = (36usize, 18usize, 4usize);
+        let mut data = vec![0.0f32; nx * ny * nz];
+        for v in &mut data[(nz - 1) * nx * ny..] {
+            *v = 1.0;
+        }
+        let g = GlobeGeom {
+            lon0: 5.0,
+            dlon: 10.0,
+            lat0: -85.0,
+            dlat: 10.0,
+            global: true,
+            r_in: 0.4,
+            r_out: 0.6,
+        };
+        // Texel indices of a point: longitude 25°E is texel 2, latitude 5°N
+        // is texel 9, half-way up is level fraction 0.5.
+        let t = g.texel(GlobeGeom::world(25.0, 5.0, 0.5));
+        assert!(
+            (t[0] - 2.0).abs() < 1e-4 && (t[1] - 9.0).abs() < 1e-4 && (t[2] - 0.5).abs() < 1e-4
+        );
+        // West of the first texel centre wraps round to the end.
+        assert!((g.texel(GlobeGeom::world(-5.0, 0.0, 0.5))[0] - 35.0).abs() < 1e-4);
+        let content = SceneContent::Volume {
+            vol: Volume3D::new(nx as u32, ny as u32, nz as u32, data.into(), 1),
+            mode: VolumeMode::Mip,
+            steps: 512,
+            density: 1.0,
+            opacity: vec![1.0f32; 256].into(),
+        };
+        let camera = OrbitCamera::default();
+        let input = |crop: [[f32; 2]; 3]| PickInput {
+            camera,
+            aspect: 1.0,
+            ndc: [0.0, 0.0],
+            half: [0.6; 3],
+            crop,
+            norm: crate::Norm::linear(0.0, 1.0),
+            reversed: false,
+            content: &content,
+            globe: Some(g),
+        };
+        // Looking at the centre: the brightest sample is in the top level.
+        let hit = Vec3::from(pick(&input([[0.0, 1.0]; 3])).expect("a hit"));
+        let r = hit.length();
+        assert!(r > 0.55 - 1e-3 && r <= 0.6 + 1e-3, "{r}");
+        // With the top level cropped away, nothing is bright: the first
+        // sample is picked, below the top level.
+        let hit = Vec3::from(pick(&input([[0.0, 1.0], [0.0, 1.0], [0.0, 0.5]])).unwrap());
+        assert!(hit.length() < 0.55, "{}", hit.length());
     }
 
     #[test]

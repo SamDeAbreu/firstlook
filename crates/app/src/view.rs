@@ -169,6 +169,11 @@ pub enum PaneState {
         link_view: bool,
         #[serde(default)]
         keep_aspect: bool,
+        /// A volume drawn as a shell around the globe.
+        #[serde(default)]
+        globe: bool,
+        #[serde(default = "crate::scene::default_shell")]
+        shell: f32,
     },
     Mesh {
         dataset: usize,
@@ -396,6 +401,8 @@ impl FirstLookApp {
                 linked: e.linked,
                 link_view: s.link_view,
                 keep_aspect: s.keep_aspect,
+                globe: s.globe,
+                shell: s.shell,
             }),
             Pane::Mesh(m) => ds(m.dataset).map(|dataset| PaneState::Mesh {
                 dataset,
@@ -773,6 +780,8 @@ impl FirstLookApp {
                 linked,
                 link_view,
                 keep_aspect,
+                globe,
+                shell,
             } => {
                 let Some((id, uid, meta, v)) = lookup(*dataset, var) else {
                     return (Pane::Empty, *linked);
@@ -804,6 +813,8 @@ impl FirstLookApp {
                 s.show_box = *show_box;
                 s.link_view = *link_view;
                 s.keep_aspect = *keep_aspect;
+                s.globe = *globe && s.can_globe();
+                s.shell = *shell;
                 (Pane::Scene(Box::new(s)), *linked)
             }
             PaneState::Mesh {

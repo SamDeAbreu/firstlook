@@ -1175,6 +1175,8 @@ impl FirstLookApp {
                         n.camera = s.camera;
                         n.link_view = s.link_view;
                         n.keep_aspect = s.keep_aspect;
+                        n.shell = s.shell;
+                        n.globe = s.globe && n.can_globe();
                         if let Some(e) = self.panes.get_mut(&pane) {
                             e.pane = Pane::Scene(Box::new(n));
                         }

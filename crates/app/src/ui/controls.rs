@@ -410,6 +410,15 @@ fn scene_controls_inner(
     color(ui, registry, &mut s.color, s.range);
     match s.kind {
         SceneKind::Volume => section(ui, "Volume", true, |ui| {
+            if s.can_globe()
+                && ui
+                    .checkbox(&mut s.globe, "On the globe")
+                    .on_hover_text("Draw the volume as a shell around the Earth: longitude and latitude on the sphere, levels as layers from the lowest (inside) to the highest (outside). The crop then cuts wedges (longitude), caps (latitude) and layers (levels) out of it.")
+                    .changed()
+                {
+                    // A new frame: start from the default view of it.
+                    s.camera = firstlook_render::OrbitCamera::default();
+                }
             egui::ComboBox::from_id_salt("vol_mode")
                 .width(200.0)
                 .selected_text(s.mode.label())
@@ -437,6 +446,30 @@ fn scene_controls_inner(
                 ui.label("Samples per ray");
                 ui.add(egui::Slider::new(&mut s.steps, 32..=1024).logarithmic(true));
             });
+            if s.globe && s.can_globe() {
+                ui.horizontal(|ui| {
+                    ui.label("Shell thickness");
+                    let mut pct = s.shell * 100.0;
+                    ui.add(
+                        egui::Slider::new(&mut pct, 2.0..=95.0)
+                            .logarithmic(true)
+                            .suffix(" %"),
+                    )
+                    .on_hover_text("The layers' total thickness as a share of the globe's radius. Real atmospheres and oceans are well under 1 % of it, so they are stretched to be seen; every level gets the same thickness.");
+                    s.shell = pct / 100.0;
+                });
+                if s.data.is_some() && s.globe_geom().is_none() {
+                    ui.label(
+                        RichText::new(
+                            "Needs longitude and latitude coordinate values; shown as a box.",
+                        )
+                        .weak()
+                        .small(),
+                    );
+                }
+                info_line(ui, s);
+                return;
+            }
             let by_distance = s.aspect_by_distance();
             if ui
                 .checkbox(&mut s.keep_aspect, "Keep aspect ratio")
@@ -546,7 +579,11 @@ fn scene_controls_inner(
         {
             actions.push(Action::AdoptView(id));
         }
-        ui.checkbox(&mut s.show_box, "Bounding box");
+        if s.globe_geom().is_some() {
+            ui.checkbox(&mut s.show_box, "Coastlines");
+        } else {
+            ui.checkbox(&mut s.show_box, "Bounding box");
+        }
         ui.label(RichText::new("Turn around").strong())
             .on_hover_text("The point the camera orbits and zooms toward, in data coordinates. Double-click the view to pick a point on the data.");
         let at = s.target_coords();
@@ -684,21 +721,28 @@ fn crop_controls(ui: &mut Ui, id: PaneId, s: &mut ScenePane, actions: &mut Vec<A
                     ui.end_row();
                 }
             });
+        let on_globe = s.globe_geom().is_some();
         ui.horizontal(|ui| {
-            if ui.button("Whole box").clicked() {
+            if ui
+                .button(if on_globe { "Whole globe" } else { "Whole box" })
+                .clicked()
+            {
                 s.crop = crate::scene::FULL_CROP;
             }
             if s.kind == SceneKind::Volume {
-                for (k, label) in [
-                    (2usize, "Mid-level slice"),
-                    (1, "Mid north slice"),
-                    (0, "Mid east slice"),
-                ] {
+                let labels = if on_globe {
+                    ["Middle level", "Middle latitude", "Middle longitude"]
+                } else {
+                    ["Mid-level slice", "Mid north slice", "Mid east slice"]
+                };
+                for (k, label) in [(2usize, labels[0]), (1, labels[1]), (0, labels[2])] {
                     if ui
                         .small_button(label)
-                        .on_hover_text(
-                            "Crop to the box's middle along this axis, showing that cross-section",
-                        )
+                        .on_hover_text(if on_globe {
+                            "Crop to the middle along this axis: a sphere at one level, a cone at one latitude or a half-plane at one longitude, colored by value"
+                        } else {
+                            "Crop to the box's middle along this axis, showing that cross-section"
+                        })
                         .clicked()
                     {
                         s.crop = crate::scene::FULL_CROP;
