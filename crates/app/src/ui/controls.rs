@@ -125,7 +125,46 @@ fn plot_type_map(
         },
         actions,
     );
+    use firstlook_core::cf::AxisKind;
+    let lonlat = !m.rotated_grid
+        && m.cf.dims[m.x_dim].kind == AxisKind::Longitude
+        && m.cf.dims[m.y_dim].kind == AxisKind::Latitude;
+    if globe && lonlat && volume_ok(&m.var, m.x_dim, m.y_dim) {
+        z_levels(ui, id, false, actions, |_| {});
+    }
     false
+}
+
+/// On the globe, with a third dimension: one z level as a map, or every z
+/// level as a shell of layers (`extra` adds the shell's own controls).
+fn z_levels(
+    ui: &mut Ui,
+    id: PaneId,
+    shell: bool,
+    actions: &mut Vec<Action>,
+    extra: impl FnOnce(&mut Ui),
+) {
+    section(ui, "Z levels", true, |ui| {
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(!shell, "One z level")
+                .on_hover_text("The field at one z level, painted on the globe; pick the level under Dimensions")
+                .clicked()
+                && shell
+            {
+                actions.push(Action::PlotAs(id, PlotAs::Globe));
+            }
+            if ui
+                .selectable_label(shell, "All z levels (shell)")
+                .on_hover_text("Every z level as a layer of a shell around the Earth, from the bottom (inside) to the top (outside). Crop longitude, latitude or z level to cut it open.")
+                .clicked()
+                && !shell
+            {
+                actions.push(Action::PlotAs(id, PlotAs::GlobeShell));
+            }
+        });
+        extra(ui);
+    });
 }
 
 /// A plot type button: icon, type, enabled, tooltip, why disabled.
@@ -166,7 +205,7 @@ fn plot_types(ui: &mut Ui, id: PaneId, current: PlotAs, ok: Avail, actions: &mut
                         let label = match what {
                             PlotAs::Heatmap => "Heatmap",
                             PlotAs::Line => "Line",
-                            PlotAs::Globe => "Globe",
+                            PlotAs::Globe | PlotAs::GlobeShell => "Globe",
                             PlotAs::Scene(k) => k.label(),
                         };
                         let on = current == what;
@@ -364,10 +403,15 @@ fn scene_controls_inner(
     ui.label(RichText::new(&s.var.path).weak().small());
     ui.add_space(4.0);
     let points_ok = meta.is_some_and(|m| crate::scene::has_points(m, &s.var));
+    let shell = s.globe && s.can_globe();
     plot_types(
         ui,
         id,
-        PlotAs::Scene(s.kind),
+        if shell {
+            PlotAs::Globe
+        } else {
+            PlotAs::Scene(s.kind)
+        },
         Avail {
             heatmap: true,
             globe: true,
@@ -377,10 +421,34 @@ fn scene_controls_inner(
         },
         actions,
     );
+    if shell {
+        z_levels(ui, id, true, actions, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Shell thickness");
+                let mut pct = s.shell * 100.0;
+                ui.add(
+                    egui::Slider::new(&mut pct, 2.0..=95.0)
+                        .logarithmic(true)
+                        .suffix(" %"),
+                )
+                .on_hover_text("The layers' total thickness as a share of the globe's radius. Real atmospheres and oceans are well under 1 % of it, so they are stretched to be seen; every z level gets the same thickness.");
+                s.shell = pct / 100.0;
+            });
+            if s.data.is_some() && s.globe_geom().is_none() {
+                ui.label(
+                    RichText::new(
+                        "Needs longitude and latitude coordinate values; shown as a box.",
+                    )
+                    .weak()
+                    .small(),
+                );
+            }
+        });
+    }
     if s.kind == SceneKind::Volume {
         section(ui, "Axes", true, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Vertical");
+                ui.label(if shell { "Z level" } else { "Vertical" });
                 let cur = s.z_dim;
                 egui::ComboBox::from_id_salt("scene_z")
                     .selected_text(
@@ -410,15 +478,6 @@ fn scene_controls_inner(
     color(ui, registry, &mut s.color, s.range);
     match s.kind {
         SceneKind::Volume => section(ui, "Volume", true, |ui| {
-            if s.can_globe()
-                && ui
-                    .checkbox(&mut s.globe, "On the globe")
-                    .on_hover_text("Draw the volume as a shell around the Earth: longitude and latitude on the sphere, levels as layers from the lowest (inside) to the highest (outside). The crop then cuts wedges (longitude), caps (latitude) and layers (levels) out of it.")
-                    .changed()
-                {
-                    // A new frame: start from the default view of it.
-                    s.camera = firstlook_render::OrbitCamera::default();
-                }
             egui::ComboBox::from_id_salt("vol_mode")
                 .width(200.0)
                 .selected_text(s.mode.label())
@@ -446,27 +505,7 @@ fn scene_controls_inner(
                 ui.label("Samples per ray");
                 ui.add(egui::Slider::new(&mut s.steps, 32..=1024).logarithmic(true));
             });
-            if s.globe && s.can_globe() {
-                ui.horizontal(|ui| {
-                    ui.label("Shell thickness");
-                    let mut pct = s.shell * 100.0;
-                    ui.add(
-                        egui::Slider::new(&mut pct, 2.0..=95.0)
-                            .logarithmic(true)
-                            .suffix(" %"),
-                    )
-                    .on_hover_text("The layers' total thickness as a share of the globe's radius. Real atmospheres and oceans are well under 1 % of it, so they are stretched to be seen; every level gets the same thickness.");
-                    s.shell = pct / 100.0;
-                });
-                if s.data.is_some() && s.globe_geom().is_none() {
-                    ui.label(
-                        RichText::new(
-                            "Needs longitude and latitude coordinate values; shown as a box.",
-                        )
-                        .weak()
-                        .small(),
-                    );
-                }
+            if shell {
                 info_line(ui, s);
                 return;
             }
@@ -731,7 +770,7 @@ fn crop_controls(ui: &mut Ui, id: PaneId, s: &mut ScenePane, actions: &mut Vec<A
             }
             if s.kind == SceneKind::Volume {
                 let labels = if on_globe {
-                    ["Middle level", "Middle latitude", "Middle longitude"]
+                    ["Middle z level", "Middle latitude", "Middle longitude"]
                 } else {
                     ["Mid-level slice", "Mid north slice", "Mid east slice"]
                 };
@@ -739,7 +778,7 @@ fn crop_controls(ui: &mut Ui, id: PaneId, s: &mut ScenePane, actions: &mut Vec<A
                     if ui
                         .small_button(label)
                         .on_hover_text(if on_globe {
-                            "Crop to the middle along this axis: a sphere at one level, a cone at one latitude or a half-plane at one longitude, colored by value"
+                            "Crop to the middle along this axis: a sphere at one z level, a cone at one latitude or a half-plane at one longitude, colored by value"
                         } else {
                             "Crop to the box's middle along this axis, showing that cross-section"
                         })
@@ -758,7 +797,7 @@ fn crop_controls(ui: &mut Ui, id: PaneId, s: &mut ScenePane, actions: &mut Vec<A
                 for (k, label, tip) in [
                     (
                         2usize,
-                        "Level",
+                        if on_globe { "Z level" } else { "Level" },
                         "The horizontal plane at the crop's lower 'up' end",
                     ),
                     (

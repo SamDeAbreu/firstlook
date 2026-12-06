@@ -170,6 +170,9 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
         for a in ctx.annotations {
             let to_screen = |p: &[f64; 2]| -> Option<egui::Pos2> {
                 let w = s.world_of(p[0], p[1], a.z)?;
+                if globe.is_some() && behind_the_globe(s.camera.eye().into(), w) {
+                    return None;
+                }
                 let n = s.camera.project(aspect, w)?;
                 Some(pos2(
                     rect.center().x + n[0] * rect.width() / 2.0,
@@ -313,5 +316,44 @@ fn orientation(painter: &egui::Painter, rect: Rect, s: &ScenePane, dark: bool) {
             egui::FontId::proportional(11.0),
             c,
         );
+    }
+}
+
+/// On the globe: whether `w` is on the far side, behind the sphere through
+/// it (the Earth and the layer it lies on), as seen from `eye`.
+fn behind_the_globe(eye: [f32; 3], w: [f32; 3]) -> bool {
+    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let d = sub(w, eye);
+    let len = dot(d, d).sqrt();
+    if len < 1e-6 {
+        return false;
+    }
+    let d = [d[0] / len, d[1] / len, d[2] / len];
+    // A sphere just inside the point's own radius.
+    let r = dot(w, w).sqrt() * 0.995;
+    let b = dot(eye, d);
+    let c = dot(eye, eye) - r * r;
+    let disc = b * b - c;
+    if disc <= 0.0 {
+        return false;
+    }
+    let t = -b - disc.sqrt();
+    t > 0.0 && t < len
+}
+
+#[cfg(test)]
+mod tests {
+    use super::behind_the_globe;
+
+    #[test]
+    fn annotations_on_the_far_side_of_the_globe_are_hidden() {
+        let eye = [0.0, 0.0, 3.0];
+        // Facing the eye: seen; on the far side: hidden.
+        assert!(!behind_the_globe(eye, [0.0, 0.0, 0.6]));
+        assert!(behind_the_globe(eye, [0.0, 0.0, -0.6]));
+        // Near the edge, still on the near side: seen.
+        assert!(!behind_the_globe(eye, [0.59, 0.0, 0.1]));
+        assert!(behind_the_globe(eye, [0.59, 0.0, -0.1]));
     }
 }

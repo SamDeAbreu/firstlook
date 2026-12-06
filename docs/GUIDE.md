@@ -22,6 +22,9 @@ Everything FirstLook does, and how. For installing it see [INSTALL.md](INSTALL.m
   - **Overlays:** Natural Earth coastlines (public domain, 1:110m and 1:50m when zoomed in) and a graticule. Coastlines also show on unprojected lon/lat maps.
   - **Navigation:** drag to pan, or to turn the globe and azimuthal views; scroll to zoom; double-click to reset. You can also set the centre longitude and latitude directly.
   - **Interaction:** hover values, point picks, area means and markers all work through the projection.
+  - **Z levels on the globe:** for a field with a third dimension (levels, depth), **Z levels** under Plot type picks **One z level** (the map painted on the globe, the level chosen under Dimensions) or **All z levels (shell)**. The shell draws every z level as a layer around the Earth, from the bottom (inside, on a grey core with coastlines: the surface for the atmosphere, the sea floor for the ocean) to the top (outside). **Shell thickness** sets how deep it is, as a share of the globe's radius. The **Crop** sliders then cut it open: longitude makes a wedge, latitude takes off polar caps, and the z level range peels layers off, with solid cut faces showing the inside. The volume controls (rendering mode, opacity curve, double-click to turn around a point) work as for a volume. Switching between the two keeps the z level, the colors and the side of the Earth in view. Z levels are spaced evenly by index, whatever their values.
+
+    ![Air temperature as a shell around the globe, with a longitude wedge kept and its cut face showing the z levels](screenshots/globe-shell.png)
 - **Any grid on a globe** (**Globe** under Plot type, from a flat map that is not on longitude/latitude). A grid with a CF `grid_mapping` is placed by it: polar stereographic, Lambert conformal conic, Mercator, transverse Mercator, Lambert azimuthal equal-area and Albers equal-area (on the mapping's ellipsoid), oblique stereographic and orthographic (spherical), and rotated-pole grids (whose rotated longitude/latitude are no longer mistaken for true ones). Each cell is then drawn like a curvilinear grid's, with coastlines, in any projection. A grid with no geography (an idealized box in km, or bare indices) is stretched over the sphere instead, x around and y pole to pole, with a notice that positions there mean nothing geographically. **Heatmap** goes back to the flat grid.
 - **Curvilinear and unstructured grids**, plotted automatically when a variable lives on one:
 
@@ -51,10 +54,6 @@ Everything FirstLook does, and how. For installing it see [INSTALL.md](INSTALL.m
   - **Volume** for fields with a third dimension (depth, level). Modes:
     - direct volume rendering, with an opacity curve you drag (presets for high values, low values, both ends and more);
     - maximum, minimum and average intensity projections.
-    - **On the globe** (when the horizontal axes are longitude and latitude): the volume becomes a shell around the Earth, with the levels as layers from the bottom (inside, on a grey core with coastlines: the surface for the atmosphere, the sea floor for the ocean) to the top (outside). **Shell thickness** sets how deep the shell is, as a share of the globe's radius. The crop then cuts the shell: longitude makes a wedge, latitude takes off polar caps, and the level range peels layers off, so solid cut faces show the inside of the atmosphere or ocean. Levels are spaced evenly by index, whatever their values.
-
-    ![Air temperature as a shell around the globe, with a longitude wedge kept and its cut face showing the levels](screenshots/globe-shell.png)
-
     The vertical axis can be scaled, and depth and pressure axes are drawn pointing down. **Keep aspect ratio** sizes the box by the true extents of its axes (degrees as distances on the Earth, metres or km on the vertical); thin layers like the ocean then look as flat as they are, and the vertical scale goes up to 10000× to lift them.
   - **Surface**: the slice as a lit 3-D surface, with height and color from the value.
   - **Points**: values placed by longitude/latitude and depth (or time) variables of the same shape, such as Argo or other point data. Use the context menu → **Open as a point cloud**, or the Points plot type.
@@ -195,7 +194,7 @@ firstlook serve ~/data/run1 ~/data/obs.nc # show these in a web browser (prints 
 | Rearrange panes | Drag a pane's tab; drag the gaps between panes to resize |
 | Globe / projections | **Globe** under Plot type, or **Map → Projection**; drag turns the globe |
 | Volume / surface / points | **Plot type** buttons in the controls; drag to orbit, scroll to zoom, double-click a point to turn around it |
-| Volume as a shell around the Earth | Volume → **On the globe**; crop longitude, latitude or level to cut it open; **Shell thickness** for depth |
+| Every z level on the globe | **Globe**, then **Z levels → All z levels (shell)**; crop longitude, latitude or z level to cut it open; **Shell thickness** for depth |
 | Fly through a 3-D view | Focus it, then W/S forward/back, A/D sideways, Q/E down/up (Shift: faster); right-drag or Alt-drag to look around |
 | Pan and zoom panes together | **Link view** in each pane's controls (maps, globes, mesh grids, line plots and 3-D views) |
 | Overlay another variable | Right-click it → **Add as an overlay on the focused map**, or **Overlays** in the controls |

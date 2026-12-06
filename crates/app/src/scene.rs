@@ -163,6 +163,24 @@ pub struct ScenePane {
 pub const GLOBE_RADIUS: f32 = 0.62;
 
 /// The default shell thickness (a fraction of the radius).
+/// Turn `camera` to look at the globe's (`lon`, `lat`) from straight above
+/// (degrees), around the globe's centre.
+pub fn face_globe(camera: &mut OrbitCamera, lon: f64, lat: f64) {
+    let (l, p) = (lon.to_radians() as f32, lat.to_radians() as f32);
+    // The eye is along (sin yaw cos p, sin p, cos yaw cos p); a point on the
+    // globe at (cos φ cos λ, sin φ, −cos φ sin λ).
+    camera.yaw = l.cos().atan2(-l.sin());
+    camera.pitch = p.clamp(-1.5, 1.5);
+    camera.target = [0.0; 3];
+}
+
+/// The longitude and latitude (degrees) the camera looks down on.
+pub fn globe_facing(camera: &OrbitCamera) -> (f64, f64) {
+    let lon = (-camera.yaw.cos()).atan2(camera.yaw.sin()).to_degrees() as f64;
+    let lat = (camera.pitch.to_degrees() as f64).clamp(-89.0, 89.0);
+    ((lon + 540.0).rem_euclid(360.0) - 180.0, lat)
+}
+
 pub fn default_shell() -> f32 {
     0.3
 }
@@ -314,7 +332,15 @@ impl ScenePane {
         } else {
             ""
         };
-        format!("{} · {}{link}", self.var.display_name(), self.kind.label())
+        format!(
+            "{} · {}{link}",
+            self.var.display_name(),
+            if self.globe && self.can_globe() {
+                "Globe (all z levels)"
+            } else {
+                self.kind.label()
+            }
+        )
     }
 
     /// Identifies the data this view needs; a change means a new read.
@@ -545,6 +571,10 @@ impl ScenePane {
             return name
                 .map(|n| n.trim_start_matches('/').to_string())
                 .unwrap_or_else(|| "—".into());
+        }
+        // On the globe the vertical is called what it is there.
+        if k == 2 && self.globe && self.can_globe() && self.z_dim.is_some() {
+            return "z level".into();
         }
         let d = match k {
             0 => Some(self.x_dim),
@@ -1268,6 +1298,20 @@ fn load_points(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shell_camera_faces_the_flat_globes_centre_and_back() {
+        for (lon, lat) in [(0.0, 20.0), (-120.0, -45.0), (170.0, 60.0), (90.0, 0.0)] {
+            let mut c = OrbitCamera::default();
+            face_globe(&mut c, lon, lat);
+            // The eye is straight above that point of the globe.
+            let eye = c.eye().normalize();
+            let p = GlobeGeom::world(lon, lat, 1.0);
+            assert!(eye.dot(p) > 0.9999, "{lon} {lat}: {eye:?} vs {p:?}");
+            let (l, b) = globe_facing(&c);
+            assert!((l - lon).abs() < 1e-3 && (b - lat).abs() < 1e-3, "{l} {b}");
+        }
+    }
 
     fn volume_source() -> firstlook_core::source::MemSource {
         // v[t][z][y][x] = 1000 t + 100 z + 10 y + x

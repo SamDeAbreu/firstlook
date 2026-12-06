@@ -254,6 +254,8 @@ pub enum PlotAs {
     Heatmap,
     Line,
     Globe,
+    /// The globe with every z level, as a shell of layers (a volume).
+    GlobeShell,
     Scene(scene::SceneKind),
 }
 
@@ -1028,8 +1030,27 @@ impl FirstLookApp {
         match self.panes.get(&pane).map(|e| &e.pane) {
             Some(Pane::Scene(s)) => {
                 let (d, p) = (s.dataset, s.var.path.clone());
+                // Keep what the 3-D view had: the steps (z level included),
+                // the axes and the colors.
+                let (indices, color, xd, yd) =
+                    (s.indices.clone(), s.color.clone(), s.x_dim, s.y_dim);
                 self.focused = Some(pane);
                 self.plot_variable(d, &p, Target::Focused);
+                if let Some(Pane::Map(m)) = self.panes.get_mut(&pane).map(|e| &mut e.pane)
+                    && m.var.path == p
+                {
+                    if indices.len() == m.indices.len()
+                        && indices.iter().zip(&m.var.dims).all(|(i, d)| *i < d.len)
+                    {
+                        m.indices = indices;
+                    }
+                    let n = m.var.ndim();
+                    if xd < n && yd < n && xd != yd {
+                        m.x_dim = xd;
+                        m.y_dim = yd;
+                    }
+                    m.color = color;
+                }
             }
             // A projected or wrapped grid's globe, back to its heatmap.
             Some(Pane::Mesh(m)) if m.spec.synth.is_some() => {
@@ -1120,6 +1141,13 @@ impl FirstLookApp {
                 }
             }
             PlotAs::Globe => {
+                // From the shell: the flat globe centred where the camera looks.
+                let centre = match self.panes.get(&pane).map(|e| &e.pane) {
+                    Some(Pane::Scene(s)) if s.globe_geom().is_some() => {
+                        Some(scene::globe_facing(&s.camera))
+                    }
+                    _ => None,
+                };
                 back_to_map(self);
                 let ortho =
                     firstlook_render::ProjParams::new(firstlook_render::Projection::Orthographic);
@@ -1129,6 +1157,10 @@ impl FirstLookApp {
                             && m.cf.dims[m.x_dim].kind == AxisKind::Longitude
                             && m.cf.dims[m.y_dim].kind == AxisKind::Latitude;
                         if lonlat {
+                            let mut ortho = ortho;
+                            if let Some((lon, lat)) = centre {
+                                (ortho.lon0, ortho.lat0) = (lon, lat);
+                            }
                             m.projection = Some(ortho);
                             m.geo_view = None;
                             m.geo_target = None;
@@ -1144,6 +1176,51 @@ impl FirstLookApp {
                         m.needs_fit = true;
                     }
                     _ => {}
+                }
+            }
+            PlotAs::GlobeShell => {
+                // Look at the shell from where the flat globe was centred.
+                let centre = match self.panes.get(&pane).map(|e| &e.pane) {
+                    Some(Pane::Map(m)) => m
+                        .projection
+                        .filter(|p| p.proj == firstlook_render::Projection::Orthographic)
+                        .map(|p| (p.lon0, p.lat0)),
+                    _ => None,
+                };
+                if let Some(Pane::Scene(s)) = self.panes.get_mut(&pane).map(|e| &mut e.pane)
+                    && s.kind == scene::SceneKind::Volume
+                {
+                    if !s.globe && s.can_globe() {
+                        s.globe = true;
+                        s.crop = scene::FULL_CROP;
+                        s.camera = firstlook_render::OrbitCamera::default();
+                    }
+                    return;
+                }
+                if self.panes.get(&pane).is_some_and(|e| native_mesh(&e.pane)) {
+                    return;
+                }
+                back_to_map(self);
+                if let Some(Pane::Map(_)) = self.panes.get(&pane).map(|e| &e.pane) {
+                    self.open_scene(pane, scene::SceneKind::Volume);
+                    self.load_map_coords(pane);
+                }
+                if let Some(Pane::Scene(s)) = self.panes.get_mut(&pane).map(|e| &mut e.pane) {
+                    s.globe = s.can_globe();
+                    if let Some((lon, lat)) = centre {
+                        scene::face_globe(&mut s.camera, lon, lat);
+                    }
+                }
+            }
+            // The shell back to a box.
+            PlotAs::Scene(kind)
+                if matches!(self.panes.get(&pane).map(|e| &e.pane),
+                    Some(Pane::Scene(s)) if s.kind == kind && s.globe) =>
+            {
+                if let Some(Pane::Scene(s)) = self.panes.get_mut(&pane).map(|e| &mut e.pane) {
+                    s.globe = false;
+                    s.crop = scene::FULL_CROP;
+                    s.camera = firstlook_render::OrbitCamera::default();
                 }
             }
             PlotAs::Scene(kind) => {
@@ -1176,7 +1253,8 @@ impl FirstLookApp {
                         n.link_view = s.link_view;
                         n.keep_aspect = s.keep_aspect;
                         n.shell = s.shell;
-                        n.globe = s.globe && n.can_globe();
+                        // The Volume, Surface and Points buttons draw boxes.
+                        n.globe = false;
                         if let Some(e) = self.panes.get_mut(&pane) {
                             e.pane = Pane::Scene(Box::new(n));
                         }
