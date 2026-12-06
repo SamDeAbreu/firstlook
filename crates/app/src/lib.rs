@@ -2344,7 +2344,7 @@ impl FirstLookApp {
         }
     }
 
-    fn remove_series(&mut self, pane: PaneId, series: u64) {
+    pub(crate) fn remove_series(&mut self, pane: PaneId, series: u64) {
         if let Some(Pane::Line(l)) = self.panes.get_mut(&pane).map(|e| &mut e.pane) {
             for s in l.series.iter().filter(|s| s.id == series) {
                 if let Some(SeriesState::Loading { cancel, .. }) = &s.state {

@@ -35,6 +35,51 @@ pub struct ViewState {
     pub annotations: Vec<Annotation>,
 }
 
+impl PaneState {
+    /// Every variable the pane shows, with its dataset index.
+    pub(crate) fn vars_mut(&mut self, f: &mut dyn FnMut(usize, &mut String)) {
+        match self {
+            PaneState::Map {
+                dataset,
+                var,
+                overlays,
+                ..
+            } => {
+                f(*dataset, var);
+                for o in overlays {
+                    f(*dataset, &mut o.var);
+                }
+            }
+            PaneState::Line { series, .. } => {
+                for s in series {
+                    f(s.dataset, &mut s.var);
+                }
+            }
+            PaneState::Scene { dataset, var, .. } | PaneState::Mesh { dataset, var, .. } => {
+                f(*dataset, var)
+            }
+            PaneState::Empty => {}
+        }
+    }
+}
+
+impl ViewState {
+    /// Point every pane showing `old` (a variable of the file at
+    /// `location`) at `new`.
+    pub(crate) fn rename_var(&mut self, location: &str, old: &str, new: &str) {
+        let at: Vec<usize> = (0..self.datasets.len())
+            .filter(|&i| self.datasets[i].location == location)
+            .collect();
+        for p in &mut self.panes {
+            p.vars_mut(&mut |d, v| {
+                if at.contains(&d) && v == old {
+                    *v = new.to_string();
+                }
+            });
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DatasetRef {
     /// A local path or `ssh://host/path`.
@@ -523,34 +568,12 @@ impl FirstLookApp {
                 continue;
             };
             let mut hit = false;
-            let mut fix = |d: usize, v: &mut String| {
+            ps.vars_mut(&mut |d, v| {
                 if d == di && paths.contains(v) {
                     *v = rename(v);
                     hit = true;
                 }
-            };
-            match &mut ps {
-                PaneState::Map {
-                    dataset,
-                    var,
-                    overlays,
-                    ..
-                } => {
-                    fix(*dataset, var);
-                    for o in overlays {
-                        fix(*dataset, &mut o.var);
-                    }
-                }
-                PaneState::Line { series, .. } => {
-                    for s in series {
-                        fix(s.dataset, &mut s.var);
-                    }
-                }
-                PaneState::Scene { dataset, var, .. } | PaneState::Mesh { dataset, var, .. } => {
-                    fix(*dataset, var)
-                }
-                PaneState::Empty => {}
-            }
+            });
             if hit {
                 redo.push((*id, ps));
             }

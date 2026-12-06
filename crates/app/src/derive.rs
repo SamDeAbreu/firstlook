@@ -618,6 +618,20 @@ impl FirstLookApp {
         let Some(ds) = self.dataset(dataset) else {
             return;
         };
+        // A name typed in must be free (the variable being edited may keep
+        // its own).
+        if !spec.name.is_empty()
+            && ds
+                .meta
+                .all_variables()
+                .any(|v| v.name == spec.name && form.editing.as_deref() != Some(v.path.as_str()))
+        {
+            let msg = format!("{} already exists: choose another name", spec.name);
+            if let Some(f) = &mut self.derive {
+                f.error = Some(msg);
+            }
+            return;
+        }
         let src = ds.source.clone();
         let editing = form.editing.clone();
         if let Some(f) = &mut self.derive {
@@ -661,6 +675,10 @@ impl FirstLookApp {
             return;
         };
         let uid = ds.source.uid();
+        if var.path != path {
+            let loc = crate::view::location_key(ds.source.location());
+            self.rename_in_history(&loc, path, &var.path);
+        }
         let mut stale = changed.clone();
         stale.push(path.to_string());
         self.store.drop_vars(uid, &stale);
@@ -765,15 +783,38 @@ impl FirstLookApp {
         match result {
             Ok(()) => {
                 self.refresh_meta(dataset);
-                let showing: Vec<_> = self
-                    .panes
-                    .iter()
-                    .filter(|(_, e)| {
-                        matches!(&e.pane, crate::panes::Pane::Map(m) if m.dataset == dataset && m.var.path == path)
-                    })
-                    .map(|(id, _)| *id)
-                    .collect();
-                for p in showing {
+                // Panes showing it close; overlays and line series of it go.
+                use crate::panes::Pane;
+                let mut close = vec![];
+                let mut series = vec![];
+                for (id, e) in self.panes.iter_mut() {
+                    match &mut e.pane {
+                        Pane::Map(m) if m.dataset == dataset => {
+                            if m.var.path == path {
+                                close.push(*id);
+                            } else {
+                                m.overlays.retain(|o| o.var.path != path);
+                            }
+                        }
+                        Pane::Scene(sc) if sc.dataset == dataset && sc.var.path == path => {
+                            close.push(*id)
+                        }
+                        Pane::Mesh(m) if m.dataset == dataset && m.var.path == path => {
+                            close.push(*id)
+                        }
+                        Pane::Line(l) => series.extend(
+                            l.series
+                                .iter()
+                                .filter(|s| s.dataset == dataset && s.var.path == path)
+                                .map(|s| (*id, s.id)),
+                        ),
+                        _ => {}
+                    }
+                }
+                for (pane, s) in series {
+                    self.remove_series(pane, s);
+                }
+                for p in close {
                     self.close_pane(p);
                 }
                 if self
@@ -947,6 +988,8 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                 .all_variables()
                 .filter(|v| v.shape() == var.shape() && v.dtype.is_numeric())
                 .filter(|v| !(d.id == form.dataset && v.path == form.var))
+                // An edited variable cannot use itself or what follows it.
+                .filter(|v| !(d.id == form.dataset && form.hide.contains(&v.path)))
                 .map(|v| {
                     (
                         d.id,

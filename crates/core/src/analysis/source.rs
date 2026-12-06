@@ -220,8 +220,14 @@ impl DerivedSource {
             removed.push(s.clone());
         }
         let mut done: Vec<String> = vec![];
+        let own = tail[0].1.name.clone();
         let mut attempt = || -> Result<Variable> {
-            let v = self.define(&new)?;
+            let v = self.define(&new).map_err(|e| match e {
+                Error::NoSuchVariable(p) if p == path => {
+                    Error::Other(format!("{own} cannot be defined from itself"))
+                }
+                e => e,
+            })?;
             done.push(v.path.clone());
             for (_, s) in &tail[1..] {
                 let w = self.define(s).map_err(|e| {
@@ -348,6 +354,7 @@ impl DerivedSource {
                 .ok_or_else(|| Error::Other("no input variable".into()))?,
         };
         let g = self.geom(&primary.path)?;
+        let periodic = |_: &str, d: usize| g[d].period.is_some();
         let dim_index = |name: &str| -> Result<usize> {
             primary
                 .dims
@@ -596,7 +603,7 @@ impl DerivedSource {
             }
             Op::Mean { var, dim, range } => {
                 let d = dim_index(dim)?;
-                check_range(*range, primary.dims[d].len)?;
+                check_range(*range, primary.dims[d].len, periodic(var, d))?;
                 dims[d] = Dimension {
                     name: format!("{dim}_mean"),
                     len: 1,
@@ -618,7 +625,7 @@ impl DerivedSource {
                 range,
             } => {
                 let d = dim_index(dim)?;
-                check_range(*range, primary.dims[d].len)?;
+                check_range(*range, primary.dims[d].len, periodic(var, d))?;
                 let k = kind.name();
                 dims[d] = Dimension {
                     name: format!("{dim}_{k}"),
@@ -646,7 +653,7 @@ impl DerivedSource {
             Op::Expr { .. } => unreachable!("defined by define_expr"),
             Op::Anomaly { var, dim, range } => {
                 let d = dim_index(dim)?;
-                check_range(*range, primary.dims[d].len)?;
+                check_range(*range, primary.dims[d].len, periodic(var, d))?;
                 (
                     format!("{}_anom_{dim}{}", short(var), range_suffix(*range)),
                     format!("{} − mean over {dim}{}", short(var), range_text(*range)),
@@ -1130,8 +1137,9 @@ impl DerivedSource {
                     .position(|x| x.name == *name)
                     .ok_or_else(|| Error::Other(format!("no dimension {name}")))?;
                 let mut r = region.clone();
+                // A range may run past the end of a periodic axis (wraps).
                 let (a, b) = range.unwrap_or((0, ig[d].len()));
-                r[d] = (a as isize..b.min(ig[d].len()) as isize).collect();
+                r[d] = (a as isize..b as isize).collect();
                 let vals = self.input(var, &r, cancel)?;
                 Ok(mean_along(&vals, &shape_of(&r), d))
             }
@@ -1175,8 +1183,9 @@ impl DerivedSource {
                     .position(|x| x.name == *name)
                     .ok_or_else(|| Error::Other(format!("no dimension {name}")))?;
                 let mut r = region.clone();
+                // A range may run past the end of a periodic axis (wraps).
                 let (a, b) = range.unwrap_or((0, ig[d].len()));
-                r[d] = (a as isize..b.min(ig[d].len()) as isize).collect();
+                r[d] = (a as isize..b as isize).collect();
                 let vals = self.input(var, &r, cancel)?;
                 let rshape = shape_of(&r);
                 let mut out = reduce_along(&vals, &rshape, d, *kind, &ig[d], &r[d]);
@@ -1915,6 +1924,42 @@ impl DerivedSource {
             }
         };
         let tol = 1e-9 * a.abs().max(b.abs()).max(1.0);
+        // Around a periodic axis (longitude) a range runs eastward from the
+        // first bound to the second, across the seam if need be: 350 to 10
+        // is 20 degrees. Indices past the end wrap.
+        if let (Bound::Value(lo), Bound::Value(hi)) = (lo, hi)
+            && let Some(d) = var.dims.iter().position(|x| x.name == dim)
+            && let Some(period) = self.geom(path)?[d].period
+            && values.len() > 1
+            && values.windows(2).all(|w| w[1] > w[0])
+        {
+            let g = self.geom(path)?;
+            let n = values.len();
+            let (p0, p1) = (g[d].pos[0], g[d].pos[n - 1]);
+            // The period in the coordinate's own units.
+            let p = period * (values[n - 1] - values[0]) / (p1 - p0);
+            let (mut a, mut b) = (*lo, *hi);
+            if b < a {
+                b += p;
+            }
+            let k = ((a - values[0]) / p).floor();
+            (a, b) = (a - k * p, b - k * p);
+            let inside = |v: f64| v >= a - tol && v <= b + tol;
+            let first: Vec<usize> = (0..n).filter(|&i| inside(values[i])).collect();
+            let wrapped: Vec<usize> = (0..n)
+                .filter(|&i| !first.contains(&i) && inside(values[i] + p))
+                .collect();
+            let start = match (first.first(), wrapped.first()) {
+                (Some(&f), _) => f,
+                (None, Some(&w)) => w,
+                (None, None) => {
+                    return Err(Error::Other(format!(
+                        "no {dim} in that range ({lo} to {hi})"
+                    )));
+                }
+            };
+            return Ok((start, start + first.len() + wrapped.len()));
+        }
         let hits: Vec<usize> = values
             .iter()
             .enumerate()
@@ -2340,12 +2385,15 @@ fn point_text(g: &[AxisGeom], x: usize, y: usize, p: [f64; 2]) -> String {
     }
 }
 
-/// A mean's index range must be non-empty and inside the dimension.
-fn check_range(range: Option<(usize, usize)>, len: usize) -> Result<()> {
+/// A mean's index range must be non-empty and inside the dimension; on a
+/// periodic axis it may run past the end (it wraps), once round at most.
+fn check_range(range: Option<(usize, usize)>, len: usize, periodic: bool) -> Result<()> {
     match range {
-        Some((a, b)) if a >= b || b > len => Err(Error::Other(format!(
-            "the range {a}..{b} is empty or outside the dimension (0..{len})"
-        ))),
+        Some((a, b)) if a >= b || a >= len || b > if periodic { a + len } else { len } => {
+            Err(Error::Other(format!(
+                "the range {a}..{b} is empty or outside the dimension (0..{len})"
+            )))
+        }
         _ => Ok(()),
     }
 }

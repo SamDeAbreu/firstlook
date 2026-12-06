@@ -1111,4 +1111,68 @@ fn redefining_updates_dependents_or_restores() {
         .unwrap();
     assert_eq!(m2.name, "m_max");
     assert!(src.metadata().variable(&mean.path).is_none());
+    // A saved view replays the specs on a fresh file: the same variables.
+    let fresh = g.source(vec![(
+        "u",
+        "m s-1",
+        g.field(|t, l, p| (t + 1.0) * p.cos() * l.sin()),
+    )]);
+    for s in src.specs() {
+        fresh.define(&s).unwrap();
+    }
+    for p in [&a.path, &b.path, &m2.path] {
+        assert_eq!(read_all(&src, p), read_all(&fresh, p), "{p}");
+    }
+}
+
+#[test]
+fn longitude_ranges_wrap_eastward() {
+    let g = Grid::new(10.0);
+    let src = g.source(vec![(
+        "u",
+        "m s-1",
+        g.field(|t, l, p| (t + 1.0) * p.cos() * l.sin()),
+    )]);
+    let first = |e: &str| {
+        let v = src.define(&expr(e)).unwrap();
+        let x = read_all(&src, &v.path)[0];
+        src.remove(&v.path).unwrap();
+        x
+    };
+    let c = |d: f64| d.to_radians().cos();
+    // 350, 0 and 10 degrees: across the seam of a 0..360 grid.
+    let seam = (c(350.0) + c(0.0) + c(10.0)) / 3.0;
+    assert!((first("mean(cos(lon) + 0*u, lon, 350, 10)") - seam).abs() < 1e-6);
+    assert!((first("mean(cos(lon) + 0*u, lon, -10, 10)") - seam).abs() < 1e-6);
+    // The other way round is the rest of the circle.
+    let rest: f64 = (1..=35).map(|k| c(10.0 * k as f64)).sum::<f64>() / 35.0;
+    assert!((first("mean(cos(lon) + 0*u, lon, 10, 350)") - rest).abs() < 1e-6);
+    // Latitude does not wrap: the order of the bounds does not matter.
+    assert_eq!(
+        first("mean(u, lat, -30, 30)"),
+        first("mean(u, lat, 30, -30)")
+    );
+}
+
+#[test]
+fn an_edited_variable_cannot_use_itself() {
+    let g = Grid::new(10.0);
+    let src = g.source(vec![("u", "m s-1", g.field(|_, l, _| l.cos()))]);
+    let a = src.define(&expr("a = u * 2")).unwrap();
+    let e = src
+        .redefine(
+            &a.path,
+            &DerivedSpec {
+                name: String::new(),
+                op: Op::Mean {
+                    var: a.path.clone(),
+                    dim: "time".into(),
+                    range: None,
+                },
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("cannot be defined from itself"), "{e}");
+    assert!(src.metadata().variable(&a.path).is_some());
 }

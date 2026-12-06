@@ -72,6 +72,16 @@ impl<T: Clone> History<T> {
         Some(s.state)
     }
 
+    /// Every state held, to change in place.
+    fn each_mut(&mut self, mut f: impl FnMut(&mut T)) {
+        for s in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            f(&mut s.state);
+        }
+        if let Some(s) = &mut self.last {
+            f(&mut s.state);
+        }
+    }
+
     fn forward(&mut self) -> Option<T> {
         let s = self.redo.pop()?;
         if let Some(cur) = self.last.replace(s.clone()) {
@@ -230,6 +240,15 @@ impl FirstLookApp {
                 self.figure_history.observe(key, f);
             }
         }
+    }
+
+    /// A variable was renamed (a derived variable edited): steps showing it
+    /// show it under its new name, rather than an empty pane.
+    pub(crate) fn rename_in_history(&mut self, location: &str, old: &str, new: &str) {
+        self.view_history
+            .each_mut(|v| v.rename_var(location, old, new));
+        self.figure_history
+            .each_mut(|f| f.view.rename_var(location, old, new));
     }
 
     pub(crate) fn undo(&mut self) {
