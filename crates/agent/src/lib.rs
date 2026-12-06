@@ -219,8 +219,15 @@ impl State {
                 // Derived variables are computed here, next to the data;
                 // differences against other files open them on this machine.
                 let roots = self.roots.clone();
+                // A relative path is relative to this file's folder.
+                let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
                 let resolver: Resolver = Arc::new(move |file: &str| {
-                    let p = check_path(roots.as_deref(), file)
+                    let full = if file.starts_with('~') {
+                        file.to_string()
+                    } else {
+                        dir.join(file).to_string_lossy().into_owned()
+                    };
+                    let p = check_path(roots.as_deref(), &full)
                         .map_err(|f| firstlook_core::Error::Other(f.1))?;
                     open_path(&p)
                 });

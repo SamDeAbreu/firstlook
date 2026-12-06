@@ -19,6 +19,11 @@ impl FigureTab {
         FigureTab { name, stash: None }
     }
 
+    /// The undo history of an inactive tab.
+    pub(crate) fn history_mut(&mut self) -> Option<&mut History<FigureFile>> {
+        self.stash.as_mut().map(|(_, h)| h)
+    }
+
     /// The figure of an inactive tab.
     pub fn figure(&self) -> Option<&super::Figure> {
         self.stash.as_ref().map(|(e, _)| &e.figure)

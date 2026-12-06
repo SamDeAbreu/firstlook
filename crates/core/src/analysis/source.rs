@@ -205,7 +205,13 @@ impl DerivedSource {
         };
         let tail = self.listed(seq);
         let mut new = spec.clone();
-        if new.name.trim().is_empty() {
+        // No name keeps the old one, unless an expression names itself
+        // (`speed = …`): then that is the name.
+        let names_itself = match &new.op {
+            Op::Expr { src, .. } => expr::parse(src).is_ok_and(|p| p.name.is_some()),
+            _ => false,
+        };
+        if new.name.trim().is_empty() && !names_itself {
             new.name = tail[0].1.name.clone();
         }
         // Later variables first: they may read earlier ones.
@@ -245,10 +251,15 @@ impl DerivedSource {
         };
         match attempt() {
             Ok(v) => {
-                let mut changed: Vec<String> = tail.into_iter().map(|(p, _)| p).collect();
-                for p in done {
-                    if !changed.contains(&p) {
-                        changed.push(p);
+                // The variable and those that read it, directly or through
+                // others (later ones are defined again but do not change).
+                let mut changed = vec![path.to_string()];
+                if v.path != path {
+                    changed.push(v.path.clone());
+                }
+                for p in &done[1..] {
+                    if self.reads(p).iter().any(|i| changed.contains(i)) {
+                        changed.push(p.clone());
                     }
                 }
                 Ok((v, changed))
@@ -265,6 +276,18 @@ impl DerivedSource {
                 Err(e)
             }
         }
+    }
+
+    /// Variables of this file that the derived variable `path` reads.
+    fn reads(&self, path: &str) -> Vec<String> {
+        let Some(d) = self.derived(path) else {
+            return vec![];
+        };
+        let mut out: Vec<String> = d.spec.op.inputs().iter().map(|p| p.to_string()).collect();
+        if let Some(c) = self.exprs.lock().get(path) {
+            out.extend(c.c.inputs.iter().cloned());
+        }
+        out
     }
 
     pub fn is_derived(&self, path: &str) -> bool {

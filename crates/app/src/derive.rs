@@ -346,6 +346,13 @@ impl DeriveForm {
             Op::Section { .. } | Op::SectionDistance { .. } | Op::Reduce { .. } => return false,
         }
         self.name = spec.name.clone();
+        // An expression that names itself (`speed = …`) keeps its name in
+        // its text, so renaming it there works: the field is for overriding.
+        if let Op::Expr { src, .. } = &spec.op
+            && expr::parse(src).ok().and_then(|p| p.name).as_deref() == Some(spec.name.as_str())
+        {
+            self.name.clear();
+        }
         true
     }
 
@@ -490,6 +497,16 @@ fn file_path(loc: &Location) -> String {
     }
 }
 
+/// `p` as written in an expression, read from the folder of `base` (a
+/// relative path is relative to the file the variable is defined on).
+fn beside(base: &str, p: &str) -> String {
+    let absolute = p.starts_with(['/', '\\', '~']) || p.get(1..2) == Some(":");
+    match base.rfind(['/', '\\']) {
+        Some(i) if !absolute => format!("{}{}", &base[..=i], p.trim_start_matches("./")),
+        _ => p.to_string(),
+    }
+}
+
 /// Whether `b` can be read where `a` is computed (same machine).
 fn same_machine(a: &Location, b: &Location) -> bool {
     match (a, b) {
@@ -618,15 +635,22 @@ impl FirstLookApp {
         let Some(ds) = self.dataset(dataset) else {
             return;
         };
-        // A name typed in must be free (the variable being edited may keep
-        // its own).
-        if !spec.name.is_empty()
+        // A name typed in, or given by the expression's last line, must be
+        // free (the variable being edited may keep its own).
+        let wanted = match &spec.op {
+            Op::Expr { src, .. } if spec.name.is_empty() => expr::parse(src)
+                .ok()
+                .and_then(|p| p.name)
+                .unwrap_or_default(),
+            _ => spec.name.clone(),
+        };
+        if !wanted.is_empty()
             && ds
                 .meta
                 .all_variables()
-                .any(|v| v.name == spec.name && form.editing.as_deref() != Some(v.path.as_str()))
+                .any(|v| v.name == wanted && form.editing.as_deref() != Some(v.path.as_str()))
         {
-            let msg = format!("{} already exists: choose another name", spec.name);
+            let msg = format!("{wanted} already exists: choose another name");
             if let Some(f) = &mut self.derive {
                 f.error = Some(msg);
             }
@@ -1003,6 +1027,7 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
     let conversions = conversions_for(var.units());
     // For expressions: other open files on this machine, and what can be
     // inserted.
+    let this_file = file_path(&location);
     let open_files: Vec<(String, Arc<DatasetMeta>)> = app
         .datasets
         .iter()
@@ -1174,7 +1199,13 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                         out.response.request_focus();
                     }
                     // Check as it is typed (against metadata only).
-                    let other = |p: &str| open_files.iter().find(|(f, _)| f == p).map(|(_, m)| m.clone());
+                    let other = |p: &str| {
+                        let full = beside(&this_file, p);
+                        open_files
+                            .iter()
+                            .find(|(f, _)| f == p || *f == full)
+                            .map(|(_, m)| m.clone())
+                    };
                     let plain = expr::check_meta(&f.expr, &meta, &other, &[]);
                     if f.late_mismatch.as_ref().is_some_and(|(src, _)| *src != f.expr) {
                         f.late_mismatch = None;

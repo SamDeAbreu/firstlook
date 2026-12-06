@@ -753,8 +753,10 @@ impl FirstLookApp {
             let t0 = Instant::now();
             // Derived variables are added on top of the file; differences
             // against other files open them by path.
+            // A relative path is relative to this file's folder.
+            let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
             let resolver: firstlook_core::analysis::Resolver =
-                Arc::new(|p: &str| firstlook_core::open::open_path(std::path::Path::new(p)));
+                Arc::new(move |p: &str| firstlook_core::open::open_path(&dir.join(p)));
             let result = firstlook_core::open::open_path(&path)
                 .map(|s| -> SharedSource {
                     Arc::new(firstlook_core::analysis::DerivedSource::new(

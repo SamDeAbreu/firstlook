@@ -498,6 +498,22 @@ fn derived_variables_are_computed_on_the_agent() {
     };
     assert_eq!(remote.redefine(&rn.path, &back).unwrap().0.path, rv.path);
 
+    // Another file by a path relative to this one's folder.
+    let beside = DerivedSpec {
+        name: "beside".into(),
+        op: Op::Expr {
+            src: "sst - \"cf_basic.nc\":sst".into(),
+            units: None,
+            align: vec![],
+        },
+    };
+    let b = remote.define(&beside).unwrap();
+    let r = remote
+        .read_f32(&b.path, &slab, &CancelToken::new())
+        .unwrap();
+    assert!(r.data.iter().all(|v| v.is_nan() || *v == 0.0));
+    remote.remove_derived(&b.path).unwrap();
+
     // Errors come back as errors.
     let bad = DerivedSpec {
         name: String::new(),

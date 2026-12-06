@@ -1176,3 +1176,29 @@ fn an_edited_variable_cannot_use_itself() {
     assert!(e.contains("cannot be defined from itself"), "{e}");
     assert!(src.metadata().variable(&a.path).is_some());
 }
+
+#[test]
+fn an_expression_renamed_in_its_text_takes_the_new_name() {
+    let g = Grid::new(10.0);
+    let src = g.source(vec![("t", "K", g.field(|t, _, _| t))]);
+    let a = src.define(&expr("a = t * 2")).unwrap();
+    let other = src.define(&expr("other = t + 1")).unwrap();
+    let user = src.define(&expr("user = a / 2")).unwrap();
+    let user2 = src.define(&expr("user2 = mean(user, time)")).unwrap();
+    // Only it and what reads it change (not `other`, defined after it).
+    let (_, changed) = src.redefine(&a.path, &expr("a = t * 5")).unwrap();
+    assert_eq!(
+        changed,
+        vec![a.path.clone(), user.path.clone(), user2.path.clone()]
+    );
+    for p in [&user2.path, &user.path, &other.path] {
+        src.remove(p).unwrap();
+    }
+    let (b, changed) = src.redefine(&a.path, &expr("b = t * 3")).unwrap();
+    assert_eq!(b.name, "b");
+    assert_eq!(changed, vec![a.path.clone(), b.path.clone()]);
+    assert!(src.metadata().variable(&a.path).is_none());
+    // Without a name of its own, an edit keeps the old one.
+    let (c, _) = src.redefine(&b.path, &expr("t * 4")).unwrap();
+    assert_eq!(c.name, "b");
+}

@@ -249,6 +249,12 @@ impl FirstLookApp {
             .each_mut(|v| v.rename_var(location, old, new));
         self.figure_history
             .each_mut(|f| f.view.rename_var(location, old, new));
+        // Figures in other tabs keep histories of their own.
+        for t in &mut self.figure_tabs {
+            if let Some(h) = t.history_mut() {
+                h.each_mut(|f| f.view.rename_var(location, old, new));
+            }
+        }
     }
 
     pub(crate) fn undo(&mut self) {
