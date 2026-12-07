@@ -272,6 +272,16 @@ fn mesh_controls(
             actions,
         );
     }
+    // A stretched grid with a third dimension can be a shell too.
+    if m.spec.kind == firstlook_core::mesh::MeshKind::Wrapped
+        && m.projection.proj == Projection::Orthographic
+        && m.spec.synth.as_ref().is_some_and(|g| {
+            let (x, y) = g.dims();
+            volume_ok(&m.var, x, y)
+        })
+    {
+        z_levels(ui, id, false, actions, |_| {});
+    }
     if m.spec.synth.is_some() {
         if m.spec.kind == firstlook_core::mesh::MeshKind::Wrapped {
             ui.label(
@@ -456,7 +466,7 @@ fn scene_controls_inner(
             if s.data.is_some() && s.globe_geom().is_none() {
                 ui.label(
                     RichText::new(
-                        "Needs longitude and latitude coordinate values; shown as a box.",
+                        "Needs longitude and latitude coordinate values (or none at all); shown as a box.",
                     )
                     .weak()
                     .small(),
@@ -662,7 +672,10 @@ fn scene_controls_inner(
             actions.push(Action::AdoptView(id));
         }
         if s.globe_geom().is_some() {
-            ui.checkbox(&mut s.show_box, "Coastlines");
+            // A stretched grid has no coastlines to show.
+            if !s.wrapped() {
+                ui.checkbox(&mut s.show_box, "Coastlines");
+            }
         } else {
             ui.checkbox(&mut s.show_box, "Bounding box");
         }

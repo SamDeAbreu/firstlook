@@ -86,12 +86,16 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
                     for p in &app.opening {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(format!(
-                                "Opening {}",
-                                p.file_name()
-                                    .map(|f| f.to_string_lossy())
-                                    .unwrap_or_default()
-                            ));
+                            // Cut short, so a long name does not widen the panel.
+                            ui.add(
+                                egui::Label::new(format!(
+                                    "Opening {}",
+                                    p.file_name()
+                                        .map(|f| f.to_string_lossy())
+                                        .unwrap_or_default()
+                                ))
+                                .truncate(),
+                            );
                         });
                     }
                     let query = app.search.trim().to_lowercase();
@@ -153,23 +157,35 @@ fn dataset_node(
         .show_header(ui, |ui| {
             let icon = if remote.is_some() { Icon::Remote } else { Icon::Dataset };
             icons::inline(ui, icon, 14.0, ui.visuals().text_color());
-            let r = ui.selectable_label(header_selected, RichText::new(name).strong());
-            if let Some(h) = remote {
-                super::widgets::badge(ui, h, "On a remote machine: read there by the FirstLook agent; only what is on screen is sent");
-            }
-            if r.clicked() {
-                *action = Some(Action::Select(id, String::new()));
-            }
-            r.on_hover_text(format!(
-                "{}\n{} · {} variables\nClick for global attributes",
-                meta.title,
-                meta.format,
-                meta.total_variables()
-            ));
+            // The close button and host badge take their room first, from
+            // the right; a long file name is cut short (with …) to fit the
+            // rest instead of running under them.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icons::small(ui, Icon::Close, "Close this file").clicked() {
                     *action = Some(Action::Close(id));
                 }
+                if let Some(h) = remote {
+                    super::widgets::badge(ui, h, "On a remote machine: read there by the FirstLook agent; only what is on screen is sent");
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let r = ui.add(
+                        egui::Button::selectable(header_selected, RichText::new(name).strong())
+                            .truncate(),
+                    );
+                    if r.clicked() {
+                        *action = Some(Action::Select(id, String::new()));
+                    }
+                    let title = if meta.title == name {
+                        String::new()
+                    } else {
+                        format!("{}\n", meta.title)
+                    };
+                    r.on_hover_text(format!(
+                        "{name}\n{title}{} · {} variables\nClick for global attributes",
+                        meta.format,
+                        meta.total_variables()
+                    ));
+                });
             });
         })
         .body(|ui| {

@@ -353,8 +353,19 @@ impl ScenePane {
         };
         self.kind == SceneKind::Volume
             && self.z_dim.is_some()
-            && has(self.x_dim, AxisKind::Longitude)
-            && has(self.y_dim, AxisKind::Latitude)
+            && ((has(self.x_dim, AxisKind::Longitude) && has(self.y_dim, AxisKind::Latitude))
+                || self.wrapped())
+    }
+
+    /// A grid with no geographic coordinates (and no grid mapping): on the
+    /// globe it is stretched over the sphere, x all the way round and y
+    /// from pole to pole, as the flat globe draws it.
+    pub fn wrapped(&self) -> bool {
+        let kind = |d: usize| self.cf.dims.get(d).map(|c| c.kind);
+        !(kind(self.x_dim) == Some(AxisKind::Longitude)
+            && kind(self.y_dim) == Some(AxisKind::Latitude))
+            && self.cf.grid_mapping.is_none()
+            && self.x_dim != self.y_dim
     }
 
     /// Where the loaded volume sits on the globe, when drawn there.
@@ -366,6 +377,23 @@ impl ScenePane {
             return None;
         };
         let z = self.z_dim?;
+        let r_out = GLOBE_RADIUS;
+        let r_in = r_out * (1.0 - self.shell.clamp(0.01, 0.95));
+        let zmap = self.z_map(vol.nz).unwrap_or(firstlook_render::EVEN_Z);
+        if self.wrapped() {
+            // Texels spread evenly over the sphere, centred in their cells.
+            let (nx, ny) = (vol.nx.max(1) as f32, vol.ny.max(1) as f32);
+            return Some(GlobeGeom {
+                lon0: -180.0 + 180.0 / nx,
+                dlon: 360.0 / nx,
+                lat0: -90.0 + 90.0 / ny,
+                dlat: 180.0 / ny,
+                global: true,
+                r_in,
+                r_out,
+                zmap,
+            });
+        }
         let shape = self.var.shape();
         let strides = volume_strides(&shape, &[self.x_dim, self.y_dim, z]);
         // Coordinates of the first and last texel (after the flips that
@@ -393,16 +421,15 @@ impl ScenePane {
         }
         // All the way round when the texels cover 360° (within a step).
         let global = (dlon * vol.nx as f64 - 360.0).abs() < dlon;
-        let r_out = GLOBE_RADIUS;
         Some(GlobeGeom {
             lon0: lon0 as f32,
             dlon: dlon as f32,
             lat0: lat0 as f32,
             dlat: dlat as f32,
             global,
-            r_in: r_out * (1.0 - self.shell.clamp(0.01, 0.95)),
+            r_in,
             r_out,
-            zmap: self.z_map(vol.nz).unwrap_or(firstlook_render::EVEN_Z),
+            zmap,
         })
     }
 
@@ -660,6 +687,25 @@ impl ScenePane {
         self.coords_at(self.camera.target)
     }
 
+    /// On a wrapped globe: the fraction between the first and last cell
+    /// centres (as [`Self::value_of`] takes it) of a point a fraction `t` of
+    /// the way round (or from pole to pole), where cells fill the sphere.
+    fn cell_frac(&self, k: usize, t: f64) -> f32 {
+        let n = self.axis_len(k) as f64;
+        ((t * n - 0.5) / (n - 1.0).max(1.0)) as f32
+    }
+
+    /// The inverse of [`Self::cell_frac`].
+    fn sphere_frac(&self, k: usize, f: f32) -> f64 {
+        let n = self.axis_len(k) as f64;
+        (f as f64 * (n - 1.0).max(1.0) + 0.5) / n.max(1.0)
+    }
+
+    fn axis_len(&self, k: usize) -> usize {
+        let d = if k == 0 { self.x_dim } else { self.y_dim };
+        self.var.dims.get(d).map_or(1, |d| d.len.max(1))
+    }
+
     /// Data coordinates (x, y and the vertical) of world point `t`.
     pub fn coords_at(&self, t: [f32; 3]) -> [Option<f64>; 3] {
         if let Some(g) = self.globe_geom() {
@@ -670,6 +716,16 @@ impl ScenePane {
                 let f = g.level_frac(gf);
                 self.value_of(2, self.texel_frac(f * nz as f32, nz))
             });
+            if self.wrapped() {
+                // Back from the sphere to the grid's own coordinates.
+                let lon = (lon + 180.0).rem_euclid(360.0) / 360.0;
+                let lat = ((lat + 90.0) / 180.0).clamp(0.0, 1.0);
+                return [
+                    self.value_of(0, self.cell_frac(0, lon)),
+                    self.value_of(1, self.cell_frac(1, lat)),
+                    z.flatten(),
+                ];
+            }
             return [Some(lon), Some(lat), z.flatten()];
         }
         let h = self.half();
@@ -717,6 +773,14 @@ impl ScenePane {
                 .map(|f| (f * (nz.max(2) - 1) as f32 + 0.5) / nz.max(1) as f32)
                 .map_or(1.0, |f| g.radius_frac(f));
             let r = g.r_in + (g.r_out - g.r_in) * f;
+            let (x, y) = if self.wrapped() {
+                // The grid's coordinates to their place on the sphere.
+                let fx = self.sphere_frac(0, self.frac_of(0, x)?);
+                let fy = self.sphere_frac(1, self.frac_of(1, y)?);
+                (-180.0 + 360.0 * fx, -90.0 + 180.0 * fy)
+            } else {
+                (x, y)
+            };
             return Some(GlobeGeom::world(x, y, r).into());
         }
         let h = self.half();
@@ -1511,6 +1575,48 @@ mod tests {
             let (l, b) = globe_facing(&c);
             assert!((l - lon).abs() < 1e-3 && (b - lat).abs() < 1e-3, "{l} {b}");
         }
+    }
+
+    #[test]
+    fn a_grid_without_geography_is_stretched_over_the_shell() {
+        // x, y and z with no longitude or latitude: the shell wraps x all
+        // the way round and y from pole to pole, like the flat globe.
+        let src = volume_source();
+        let meta = src.metadata();
+        let var = meta.variable("/v").unwrap().clone();
+        let mut s = ScenePane::new(
+            1,
+            src.uid(),
+            &meta,
+            &var,
+            SceneKind::Volume,
+            3,
+            2,
+            vec![0; 4],
+            ColorSettings::default(),
+        );
+        assert!(s.wrapped() && s.can_globe());
+        s.globe = true;
+        s.data = Some(SceneData::Volume(Volume3D::new(
+            4,
+            3,
+            2,
+            vec![0.0f32; 24].into(),
+            1,
+        )));
+        let g = s.globe_geom().expect("on the globe");
+        assert!(g.global);
+        assert!((g.lon0 + 135.0).abs() < 1e-4 && (g.dlon - 90.0).abs() < 1e-4);
+        assert!((g.lat0 + 60.0).abs() < 1e-4 && (g.dlat - 60.0).abs() < 1e-4);
+        // Each cell's centre goes to its place on the sphere and back.
+        for (x, y) in [(0.0, 0.0), (3.0, 2.0), (1.0, 1.0)] {
+            let w = s.world_of(x, y, None).unwrap();
+            let [cx, cy, _] = s.coords_at(w);
+            assert!((cx.unwrap() - x).abs() < 1e-3, "x {x}: {cx:?}");
+            assert!((cy.unwrap() - y).abs() < 1e-3, "y {y}: {cy:?}");
+        }
+        let (lon, lat, _) = GlobeGeom::coords(s.world_of(0.0, 0.0, None).unwrap());
+        assert!((lon + 135.0).abs() < 1e-3 && (lat + 60.0).abs() < 1e-3);
     }
 
     fn volume_source() -> firstlook_core::source::MemSource {

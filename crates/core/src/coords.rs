@@ -75,7 +75,10 @@ impl Coord {
     /// Fractional index of a coordinate value (inverse of `value_at`), for
     /// monotonic coordinates.
     pub fn index_of(&self, x: f64) -> Option<f64> {
-        let v = self.values.as_ref()?;
+        // Without values the coordinate is the index itself (as in `value_at`).
+        let Some(v) = self.values.as_ref() else {
+            return Some(x);
+        };
         let n = v.len();
         if n < 2 {
             return Some(0.0);

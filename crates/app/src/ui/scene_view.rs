@@ -171,7 +171,12 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
                     nan_color: [0.0; 4],
                 },
                 content,
-                box_color: if s.show_box { line } else { [0.0; 4] },
+                // On a grid stretched over the sphere the coastlines mean nothing.
+                box_color: if s.show_box && !(globe.is_some() && s.wrapped()) {
+                    line
+                } else {
+                    [0.0; 4]
+                },
                 crop: s.crop,
                 solid_cuts: s.solid_cuts,
                 crop_out: s.crop_out,
@@ -438,6 +443,7 @@ fn readout(
         value,
         value_text: match value {
             Some(v) => format_data_value(v),
+            None if on_earth && s.wrapped() => "inside the shell".into(),
             None if on_earth => "the Earth's surface".into(),
             None => "nothing drawn here".into(),
         },
