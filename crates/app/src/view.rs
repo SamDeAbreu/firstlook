@@ -163,6 +163,8 @@ pub enum PaneState {
         points: Option<PointsSpec>,
         crop: [[f32; 2]; 3],
         solid_cuts: bool,
+        #[serde(default)]
+        crop_out: bool,
         show_box: bool,
         linked: bool,
         #[serde(default)]
@@ -174,6 +176,8 @@ pub enum PaneState {
         globe: bool,
         #[serde(default = "crate::scene::default_shell")]
         shell: f32,
+        #[serde(default)]
+        z_spacing: crate::scene::ZSpacing,
     },
     Mesh {
         dataset: usize,
@@ -397,12 +401,14 @@ impl FirstLookApp {
                 points: s.points.clone(),
                 crop: s.crop,
                 solid_cuts: s.solid_cuts,
+                crop_out: s.crop_out,
                 show_box: s.show_box,
                 linked: e.linked,
                 link_view: s.link_view,
                 keep_aspect: s.keep_aspect,
                 globe: s.globe,
                 shell: s.shell,
+                z_spacing: s.z_spacing,
             }),
             Pane::Mesh(m) => ds(m.dataset).map(|dataset| PaneState::Mesh {
                 dataset,
@@ -776,12 +782,14 @@ impl FirstLookApp {
                 points,
                 crop,
                 solid_cuts,
+                crop_out,
                 show_box,
                 linked,
                 link_view,
                 keep_aspect,
                 globe,
                 shell,
+                z_spacing,
             } => {
                 let Some((id, uid, meta, v)) = lookup(*dataset, var) else {
                     return (Pane::Empty, *linked);
@@ -810,11 +818,13 @@ impl FirstLookApp {
                 }
                 s.crop = *crop;
                 s.solid_cuts = *solid_cuts;
+                s.crop_out = *crop_out;
                 s.show_box = *show_box;
                 s.link_view = *link_view;
                 s.keep_aspect = *keep_aspect;
                 s.globe = *globe && s.can_globe();
                 s.shell = *shell;
+                s.z_spacing = *z_spacing;
                 (Pane::Scene(Box::new(s)), *linked)
             }
             PaneState::Mesh {

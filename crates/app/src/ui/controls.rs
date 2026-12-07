@@ -431,8 +431,26 @@ fn scene_controls_inner(
                         .logarithmic(true)
                         .suffix(" %"),
                 )
-                .on_hover_text("The layers' total thickness as a share of the globe's radius. Real atmospheres and oceans are well under 1 % of it, so they are stretched to be seen; every z level gets the same thickness.");
+                .on_hover_text("The layers' total thickness as a share of the globe's radius. Real atmospheres and oceans are well under 1 % of it, so they are stretched to be seen.");
                 s.shell = pct / 100.0;
+            });
+            ui.horizontal(|ui| {
+                ui.label("Spacing");
+                egui::ComboBox::from_id_salt(("z_spacing", id))
+                    .selected_text(s.z_spacing.label())
+                    .show_ui(ui, |ui| {
+                        for z in [
+                            crate::scene::ZSpacing::Even,
+                            crate::scene::ZSpacing::Value,
+                            crate::scene::ZSpacing::Log,
+                        ] {
+                            ui.add_enabled_ui(s.z_spacing_ok(z), |ui| {
+                                ui.selectable_value(&mut s.z_spacing, z, z.label());
+                            });
+                        }
+                    })
+                    .response
+                    .on_hover_text("How thick each z level's layer is. Even: all the same. By value: in proportion to the z coordinate (true heights or depths). By log of value: in proportion to its logarithm (log-pressure, close to height for pressure levels).");
             });
             if s.data.is_some() && s.globe_geom().is_none() {
                 ui.label(
@@ -749,7 +767,10 @@ fn crop_controls(ui: &mut Ui, id: PaneId, s: &mut ScenePane, actions: &mut Vec<A
                         ui.label(RichText::new(thi).small());
                     });
                     // Keep the two ends apart; equal ends give a single slice.
-                    if lo > hi {
+                    // Longitude round the whole globe may run across the
+                    // seam (the start after the end).
+                    let wraps = k == 0 && s.globe_geom().is_some_and(|g| g.global);
+                    if lo > hi && !wraps {
                         if lo != s.crop[k][0] {
                             hi = lo;
                         } else {
@@ -761,14 +782,26 @@ fn crop_controls(ui: &mut Ui, id: PaneId, s: &mut ScenePane, actions: &mut Vec<A
                 }
             });
         let on_globe = s.globe_geom().is_some();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .button(if on_globe { "Whole globe" } else { "Whole box" })
                 .clicked()
             {
                 s.crop = crate::scene::FULL_CROP;
+                s.crop_out = false;
             }
             if s.kind == SceneKind::Volume {
+                if ui
+                    .small_button(if on_globe { "Cut a wedge" } else { "Cut a corner" })
+                    .on_hover_text(if on_globe {
+                        "Cut a 90° wedge of longitude out of the side facing you, showing the inside"
+                    } else {
+                        "Cut the eighth of the box nearest you out, showing the inside"
+                    })
+                    .clicked()
+                {
+                    s.cut_wedge();
+                }
                 let labels = if on_globe {
                     ["Middle z level", "Middle latitude", "Middle longitude"]
                 } else {
@@ -785,6 +818,7 @@ fn crop_controls(ui: &mut Ui, id: PaneId, s: &mut ScenePane, actions: &mut Vec<A
                         .clicked()
                     {
                         s.crop = crate::scene::FULL_CROP;
+                        s.crop_out = false;
                         s.crop[k] = [0.5, 0.5];
                         s.solid_cuts = true;
                     }
@@ -822,6 +856,12 @@ fn crop_controls(ui: &mut Ui, id: PaneId, s: &mut ScenePane, actions: &mut Vec<A
                 }
             });
         }
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut s.crop_out, false, "Keep inside")
+                .on_hover_text("Show what is inside the crop");
+            ui.selectable_value(&mut s.crop_out, true, "Cut out")
+                .on_hover_text("Remove what is inside the crop and show the rest, to cut a wedge or a corner out");
+        });
         if s.kind == SceneKind::Volume {
             ui.checkbox(&mut s.solid_cuts, "Show cut faces as solid slices")
                 .on_hover_text("Where the crop cuts into the volume, color the cut surface by value, like a cross-section");

@@ -154,6 +154,8 @@ pub struct PickInput<'a> {
     pub ndc: [f32; 2],
     pub half: [f32; 3],
     pub crop: [[f32; 2]; 3],
+    /// The crop removes what is inside it instead of keeping it.
+    pub crop_out: bool,
     pub norm: crate::Norm,
     /// The colormap is reversed (the opacity curve follows the color).
     pub reversed: bool,
@@ -196,12 +198,21 @@ pub fn probe(p: &PickInput) -> Option<Probe> {
             density,
             opacity,
         } => {
-            let (t0, t1) = slab(o, d, lo, hi)?;
+            // Cutting out, the whole box is marched (skipping the crop).
+            let (t0, t1) = if p.crop_out {
+                slab(o, d, -h, h)?
+            } else {
+                slab(o, d, lo, hi)?
+            };
             let n = (*steps).max(64) as usize;
             let dt = (t1 - t0) / n as f32;
             let unit = dt / (2.0 * h.max_element());
             let (nx, ny, nz) = (vol.nx as usize, vol.ny as usize, vol.nz as usize);
+            let e = Vec3::splat(1e-4);
             let sample = |w: Vec3| -> Option<f32> {
+                if p.crop_out && w.cmpge(lo - e).all() && w.cmple(hi + e).all() {
+                    return None;
+                }
                 let q = w / h * 0.5 + Vec3::splat(0.5);
                 let idx =
                     |f: f32, n: usize| ((f * n as f32) as isize).clamp(0, n as isize - 1) as usize;
@@ -350,11 +361,16 @@ fn probe_globe(p: &PickInput, g: &GlobeGeom) -> Option<Probe> {
             fw,
         ];
         let e = [0.5 / nx as f32, 0.5 / ny as f32, 0.5 / nz as f32];
-        for k in 0..3 {
+        let inside = (0..3).all(|k| {
             let [lo, hi] = p.crop[k];
-            if f[k] < lo.min(hi) - e[k] || f[k] > lo.max(hi) + e[k] {
-                return None;
+            if k == 0 && g.global && lo > hi {
+                // Longitude across the seam.
+                return f[k] >= lo - e[k] || f[k] <= hi + e[k];
             }
+            f[k] >= lo.min(hi) - e[k] && f[k] <= lo.max(hi) + e[k]
+        });
+        if inside == p.crop_out {
+            return None;
         }
         let i = if fi > nx as f32 - 0.5 && g.global {
             // Round the back: the nearer of the last and first texels.
@@ -622,6 +638,8 @@ pub struct ScenePaint {
     pub crop: [[f32; 2]; 3],
     /// Draw where the crop box cuts the volume as solid slices.
     pub solid_cuts: bool,
+    /// The crop removes what is inside it instead of keeping it.
+    pub crop_out: bool,
     /// Draw a volume as a spherical shell around the Earth.
     pub globe: Option<GlobeGeom>,
 }
@@ -640,9 +658,52 @@ pub struct GlobeGeom {
     pub global: bool,
     pub r_in: f32,
     pub r_out: f32,
+    /// Where the levels sit between `r_in` and `r_out`: entry `k` is the
+    /// level fraction (texture depth, 0–1) at radius fraction
+    /// `k / (ZMAP_N − 1)`. [`EVEN_Z`] spaces the levels evenly.
+    pub zmap: [f32; ZMAP_N],
 }
 
+/// Entries in [`GlobeGeom::zmap`].
+pub const ZMAP_N: usize = 128;
+
+/// A [`GlobeGeom::zmap`] that spaces the levels evenly.
+pub const EVEN_Z: [f32; ZMAP_N] = {
+    let mut z = [0.0f32; ZMAP_N];
+    let mut k = 0;
+    while k < ZMAP_N {
+        z[k] = k as f32 / (ZMAP_N - 1) as f32;
+        k += 1;
+    }
+    z
+};
+
 impl GlobeGeom {
+    /// Level fraction (texture depth) at radius fraction `g` (0 at `r_in`,
+    /// 1 at `r_out`). Outside 0–1 it carries on evenly.
+    pub fn level_frac(&self, g: f32) -> f32 {
+        if !(0.0..=1.0).contains(&g) {
+            return g;
+        }
+        let x = g * (ZMAP_N - 1) as f32;
+        let i = (x.floor() as usize).min(ZMAP_N - 2);
+        let t = x - i as f32;
+        self.zmap[i] + (self.zmap[i + 1] - self.zmap[i]) * t
+    }
+
+    /// Inverse of [`Self::level_frac`]: the radius fraction of level
+    /// fraction `f`.
+    pub fn radius_frac(&self, f: f32) -> f32 {
+        if !(0.0..=1.0).contains(&f) {
+            return f;
+        }
+        let z = &self.zmap;
+        let i = z.partition_point(|&v| v < f).clamp(1, ZMAP_N - 1);
+        let (a, b) = (z[i - 1], z[i]);
+        let t = if b > a { (f - a) / (b - a) } else { 0.0 };
+        ((i - 1) as f32 + t.clamp(0.0, 1.0)) / (ZMAP_N - 1) as f32
+    }
+
     /// World position of (longitude, latitude) at radius `r`: the north
     /// pole up (+y), longitude 0 along +x, 90°E along −z.
     pub fn world(lon: f64, lat: f64, r: f32) -> Vec3 {
@@ -674,7 +735,7 @@ impl GlobeGeom {
         [
             (x / d - 0.5) as f32,
             ((lat - self.lat0 as f64) / self.dlat as f64) as f32,
-            (r - self.r_in) / (self.r_out - self.r_in).max(1e-9),
+            self.level_frac((r - self.r_in) / (self.r_out - self.r_in).max(1e-9)),
         ]
     }
 
@@ -714,7 +775,8 @@ struct Uniforms {
     point_px: f32,
     viewport_w: f32,
     viewport_h: f32,
-    _pad: f32,
+    /// Globe: radius of the top of the layers the crop keeps.
+    top_r: f32,
     line_color: [f32; 4],
     clip_lo: [f32; 4],
     clip_hi: [f32; 4],
@@ -727,6 +789,8 @@ struct Uniforms {
     /// texels per turn.
     shell: [f32; 4],
     opacity_lut: [[f32; 4]; 64],
+    /// Globe: [`GlobeGeom::zmap`], 4 per vec4.
+    zmap: [[f32; 4]; ZMAP_N / 4],
 }
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -1479,10 +1543,16 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
         let (clip_lo, clip_hi) = match globe {
             // On the globe the crop stays in fractions (longitude,
             // latitude, level).
-            Some(_) => {
+            // Longitude round the whole globe may wrap: a start after the
+            // end runs across the seam.
+            Some(g) => {
                 let c = |k: usize| {
                     let [a, b] = self.crop[k];
-                    (a.min(b).clamp(0.0, 1.0), a.max(b).clamp(0.0, 1.0))
+                    if k == 0 && g.global {
+                        (a.clamp(0.0, 1.0), b.clamp(0.0, 1.0))
+                    } else {
+                        (a.min(b).clamp(0.0, 1.0), a.max(b).clamp(0.0, 1.0))
+                    }
                 };
                 let (x, y, z) = (c(0), c(1), c(2));
                 ([x.0, y.0, z.0, 0.0], [x.1, y.1, z.1, 0.0])
@@ -1499,6 +1569,20 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
             ),
             None => ([0.0, 1.0, 0.0, 1.0], [0.0; 4]),
         };
+        let zm = globe.map_or(EVEN_Z, |g| g.zmap);
+        let mut zmap = [[0.0f32; 4]; ZMAP_N / 4];
+        for (k, v) in zm.iter().enumerate() {
+            zmap[k / 4][k % 4] = *v;
+        }
+        let top_r = globe.map_or(0.0, |g| {
+            // A crop that cuts out leaves the outer surface on top.
+            let top = if self.crop_out {
+                1.0
+            } else {
+                clip_lo[2].max(clip_hi[2]).clamp(0.0, 1.0)
+            };
+            g.r_in + (g.r_out - g.r_in) * g.radius_frac(top)
+        });
         let u = Uniforms {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: inv.to_cols_array_2d(),
@@ -1513,7 +1597,8 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
             levels: n.levels,
             flags: self.style.reversed as u32
                 | (self.solid_cuts as u32) << 4
-                | (globe.is_some() as u32) << 5,
+                | (globe.is_some() as u32) << 5
+                | (self.crop_out as u32) << 6,
             mode,
             steps,
             density,
@@ -1521,7 +1606,7 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
             point_px,
             viewport_w: size[0] as f32,
             viewport_h: size[1] as f32,
-            _pad: 0.0,
+            top_r,
             line_color: self.box_color,
             clip_lo,
             clip_hi,
@@ -1529,6 +1614,7 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
             geo,
             shell,
             opacity_lut: lut,
+            zmap,
         };
         let Some(t) = r.targets.get_mut(&self.paint_id) else {
             return vec![];
@@ -1670,7 +1756,7 @@ mod tests {
 
     #[test]
     fn uniform_size() {
-        assert_eq!(std::mem::size_of::<Uniforms>(), 1360);
+        assert_eq!(std::mem::size_of::<Uniforms>(), 1872);
     }
 
     #[test]
@@ -1796,6 +1882,7 @@ mod tests {
             ndc: [0.0, 0.0],
             half,
             crop: [[0.0, 1.0]; 3],
+            crop_out: false,
             norm: crate::Norm::linear(0.0, 1.0),
             reversed: false,
             content: &content,
@@ -1838,6 +1925,7 @@ mod tests {
             global: true,
             r_in: 0.4,
             r_out: 0.6,
+            zmap: EVEN_Z,
         };
         // Texel indices of a point: longitude 25°E is texel 2, latitude 5°N
         // is texel 9, half-way up is level fraction 0.5.
@@ -1861,6 +1949,7 @@ mod tests {
             ndc: [0.0, 0.0],
             half: [0.6; 3],
             crop,
+            crop_out: false,
             norm: crate::Norm::linear(0.0, 1.0),
             reversed: false,
             content: &content,
@@ -1873,6 +1962,13 @@ mod tests {
         // With the top level cropped away, nothing is bright: the first
         // sample is picked, below the top level.
         let hit = Vec3::from(pick(&input([[0.0, 1.0], [0.0, 1.0], [0.0, 0.5]])).unwrap());
+        assert!(hit.length() < 0.55, "{}", hit.length());
+        // Cutting the top half out does the same.
+        let out = PickInput {
+            crop_out: true,
+            ..input([[0.0, 1.0], [0.0, 1.0], [0.5, 1.0]])
+        };
+        let hit = Vec3::from(pick(&out).unwrap());
         assert!(hit.length() < 0.55, "{}", hit.length());
     }
 

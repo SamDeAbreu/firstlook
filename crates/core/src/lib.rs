@@ -14,6 +14,7 @@ pub mod coords;
 pub mod error;
 pub mod mesh;
 pub mod model;
+pub mod multi;
 pub mod open;
 pub mod resume;
 pub mod selection;

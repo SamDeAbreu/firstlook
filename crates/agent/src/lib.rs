@@ -75,6 +75,17 @@ impl Roots {
     /// root directory. Symbolic links are resolved first, so a link cannot
     /// lead outside.
     pub fn allow(&self, path: &Path) -> Option<PathBuf> {
+        // A pattern (`/data/tas_*.nc`): its folder must be allowed.
+        if firstlook_core::multi::is_pattern(path) {
+            let name = path.file_name()?;
+            let dir = path.parent().filter(|d| !d.as_os_str().is_empty())?;
+            let dir = std::fs::canonicalize(dir).ok()?;
+            return self
+                .0
+                .iter()
+                .any(|r| r.is_dir() && dir.starts_with(r))
+                .then(|| dir.join(name));
+        }
         let c = std::fs::canonicalize(path).ok()?;
         self.0
             .iter()
@@ -658,4 +669,24 @@ pub fn run_stdio(cache_bytes: Option<usize>) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     out.flush().map_err(|e| e.to_string())?;
     serve(std::io::stdin(), out, cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patterns_are_allowed_inside_served_folders_only() {
+        let base = std::env::temp_dir().join(format!("fl-roots-{}", std::process::id()));
+        let inside = base.join("in");
+        let outside = base.join("out");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let roots = Roots::new(std::slice::from_ref(&inside)).unwrap();
+        let ok = roots.allow(&inside.join("tas_*.nc")).expect("allowed");
+        assert!(ok.ends_with("tas_*.nc"));
+        assert!(roots.allow(&outside.join("tas_*.nc")).is_none());
+        assert!(roots.allow(&inside.join("../out/*.nc")).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

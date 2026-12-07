@@ -133,6 +133,14 @@ fn view_items(app: &mut FirstLookApp, ui: &mut Ui) {
             ui.close();
         }
         if ui
+            .button("Open folder as one dataset…")
+            .on_hover_text("Join the NetCDF/HDF5 files of a folder along time, as one dataset. To pick some of a folder's files, type a pattern in the path box, like /data/tas_*.nc")
+            .clicked()
+        {
+            app.open_folder_dialog(ui.ctx());
+            ui.close();
+        }
+        if ui
             .button("Open remote…")
             .on_hover_text("Browse and open files on a remote machine (e.g. Bouchet)")
             .clicked()
@@ -284,7 +292,7 @@ fn path_field(app: &mut FirstLookApp, ui: &mut Ui) {
             .hint_text("Path or ssh://host/path, then Enter")
             .desired_width(w),
     );
-    resp.clone().on_hover_text("Type or paste a local path, or ssh://host/path for a file on a remote machine, and press Enter.");
+    resp.clone().on_hover_text("Type or paste a local path, or ssh://host/path for a file on a remote machine, and press Enter. A folder, or a pattern like /data/tas_*.nc, opens its files joined along time as one dataset.");
     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
         let text = app.path_input.trim().trim_matches('"').to_string();
         if !text.is_empty() {

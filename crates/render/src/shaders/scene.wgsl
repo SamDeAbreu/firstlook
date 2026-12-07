@@ -17,7 +17,8 @@ struct Uniforms {
     scale: u32,   // 0 linear, 1 log, 2 symlog
     levels: u32,
     // bit0 reversed, bit1 sRGB target (blit only), bit4 solid cut faces,
-    // bit5 the volume is a spherical shell (globe)
+    // bit5 the volume is a spherical shell (globe), bit6 the crop removes
+    // what is inside it
     flags: u32,
     mode: u32,    // volume: 0 DVR, 1 MIP, 2 MinIP, 3 average
     steps: u32,
@@ -26,7 +27,8 @@ struct Uniforms {
     point_px: f32,
     viewport_w: f32,
     viewport_h: f32,
-    _pad: f32,
+    // Globe: radius of the top of the layers the crop keeps.
+    top_r: f32,
     line_color: vec4<f32>,
     // Crop box in world space.
     clip_lo: vec4<f32>,
@@ -42,6 +44,8 @@ struct Uniforms {
     shell: vec4<f32>,
     // Opacity transfer function: 256 values, 4 per vec4.
     opacity_lut: array<vec4<f32>, 64>,
+    // Globe: level fraction (texture depth) at radius fraction k / 127.
+    zmap: array<vec4<f32>, 32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -70,7 +74,8 @@ fn shown(v: f32) -> bool {
 /// Whether a world position is inside the crop box (with a little slack).
 fn in_crop(p: vec3<f32>) -> bool {
     let e = 1.0e-4;
-    return all(p >= u.clip_lo.xyz - vec3<f32>(e)) && all(p <= u.clip_hi.xyz + vec3<f32>(e));
+    let inside = all(p >= u.clip_lo.xyz - vec3<f32>(e)) && all(p <= u.clip_hi.xyz + vec3<f32>(e));
+    return inside != ((u.flags & 64u) != 0u);
 }
 
 fn normalize_value(v: f32) -> f32 {
@@ -177,7 +182,9 @@ fn fs_surface(in: SurfOut) -> @location(0) vec4<f32> {
         discard;
     }
     let w = in.world;
-    if (w.x < u.clip_lo.x - 1.0e-4 || w.x > u.clip_hi.x + 1.0e-4 || w.z < u.clip_lo.z - 1.0e-4 || w.z > u.clip_hi.z + 1.0e-4) {
+    let outside = w.x < u.clip_lo.x - 1.0e-4 || w.x > u.clip_hi.x + 1.0e-4 || w.z < u.clip_lo.z - 1.0e-4 || w.z > u.clip_hi.z + 1.0e-4;
+    // With the crop cutting out, a surface keeps what is outside it.
+    if (outside != ((u.flags & 64u) != 0u)) {
         discard;
     }
     let base = cmap(normalize_value(in.value));
@@ -219,8 +226,8 @@ fn unproject(ndc: vec3<f32>) -> vec3<f32> {
 //
 // World: the north pole is +y, longitude 0 is +x and 90°E is −z (east
 // runs anticlockwise seen from above the north pole). Levels are layers
-// of equal thickness between the inner and outer radius, the first one
-// innermost. The crop box holds fractions (longitude, latitude, level).
+// between the inner and outer radius, the first one innermost, spaced as
+// `zmap` says (evenly by default). The crop box holds fractions (longitude, latitude, level).
 
 fn globe_at(lon: f32, lat: f32, r: f32) -> vec3<f32> {
     let l = radians(lon);
@@ -240,8 +247,23 @@ fn globe_coords(p: vec3<f32>) -> vec3<f32> {
     x = x - 360.0 * floor(x / 360.0);
     let fi = x / d - 0.5;
     let fj = (lat - u.geo.z) / u.geo.w;
-    let fw = (r - u.shell.x) / max(u.shell.y - u.shell.x, 1.0e-9);
-    return vec3<f32>(fi, fj, fw);
+    let g = (r - u.shell.x) / max(u.shell.y - u.shell.x, 1.0e-9);
+    return vec3<f32>(fi, fj, level_frac(g));
+}
+
+fn zmap_at(k: u32) -> f32 {
+    return u.zmap[k / 4u][k % 4u];
+}
+
+/// Level fraction (texture depth) at radius fraction `g` of the shell.
+fn level_frac(g: f32) -> f32 {
+    if (g < 0.0 || g > 1.0) {
+        return g;
+    }
+    let x = g * 127.0;
+    let i = min(u32(floor(x)), 126u);
+    let a = zmap_at(i);
+    return a + (zmap_at(i + 1u) - a) * (x - f32(i));
 }
 
 fn globe_in_data(c: vec3<f32>) -> bool {
@@ -261,7 +283,14 @@ fn globe_in_crop(c: vec3<f32>) -> bool {
     // Half a texel of slack, so a crop to one plane still shows it.
     let e = vec3<f32>(0.5) / max(u.grid.xyz, vec3<f32>(1.0));
     let f = globe_fracs(c);
-    return all(f >= u.clip_lo.xyz - e) && all(f <= u.clip_hi.xyz + e);
+    var inside = all(f.yz >= u.clip_lo.yz - e.yz) && all(f.yz <= u.clip_hi.yz + e.yz);
+    if (u.clip_lo.x <= u.clip_hi.x) {
+        inside = inside && f.x >= u.clip_lo.x - e.x && f.x <= u.clip_hi.x + e.x;
+    } else {
+        // Longitude across the seam (round the whole globe).
+        inside = inside && (f.x >= u.clip_lo.x - e.x || f.x <= u.clip_hi.x + e.x);
+    }
+    return inside != ((u.flags & 64u) != 0u);
 }
 
 fn vol_sample(q: vec3<f32>) -> f32 {
@@ -306,10 +335,51 @@ fn globe_volume(a: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
         end = min(end, core.x);
     }
     let start = max(outer.x, 0.0);
+    return march(a, dir, start, end, 2.0 * u.shell.y);
+}
+
+// ---- Ray marching (box and globe) ----
+
+/// The crop removes what is inside it instead of keeping it (flags bit6).
+fn cut_out() -> bool {
+    return (u.flags & 64u) != 0u;
+}
+
+/// Whether a world point is inside the data (the box, or the shell).
+fn data_at(p: vec3<f32>) -> bool {
+    if ((u.flags & 32u) != 0u) {
+        return globe_in_data(globe_coords(p));
+    }
+    let e = 1.0e-4;
+    return all(abs(p) <= u.half.xyz + vec3<f32>(e));
+}
+
+/// Whether a world point is in data the crop keeps.
+fn kept_at(p: vec3<f32>) -> bool {
+    if ((u.flags & 32u) != 0u) {
+        return globe_in_crop(globe_coords(p));
+    }
+    return data_at(p) && in_crop(p);
+}
+
+/// The data value at a world point.
+fn value_at(p: vec3<f32>) -> f32 {
+    if ((u.flags & 32u) != 0u) {
+        return globe_value(globe_coords(p));
+    }
+    let q = p / u.half.xyz * 0.5 + vec3<f32>(0.5);
+    // Texture axes: x = data x, y = data y (world -z), z = vertical (world y).
+    return vol_sample(vec3<f32>(q.x, 1.0 - q.z, q.y));
+}
+
+/// March the ray from `start` to `end`, compositing what the crop keeps.
+/// `size` is the length opacity is defined over (so the look does not
+/// depend on the step count).
+fn march(a: vec3<f32>, dir: vec3<f32>, start: f32, end: f32, size: f32) -> vec4<f32> {
     let len = max(end - start, 0.0);
     let n = max(u.steps, 8u);
     let dt = len / f32(n);
-    let unit = dt / (2.0 * u.shell.y);
+    let unit = dt / size;
     let solid = (u.flags & 16u) != 0u;
     var col = vec3<f32>(0.0);
     var alpha = 0.0;
@@ -319,23 +389,22 @@ fn globe_volume(a: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
     var count = 0.0;
     var prev_p = a + dir * start;
     var prev_data = false;
-    var prev_crop = false;
+    var prev_kept = false;
     for (var k = 0u; k < n; k++) {
         let p = a + dir * (start + (f32(k) + 0.5) * dt);
-        let c = globe_coords(p);
-        let in_data = globe_in_data(c);
-        let in_crop = in_data && globe_in_crop(c);
+        let in_data = data_at(p);
+        let kept = in_data && kept_at(p);
         // Solid cut faces: the ray passes from data the crop removed into
         // data it keeps (or through a crop one plane thin).
-        if (solid && prev_data && !prev_crop && in_data) {
+        if (solid && prev_data && !prev_kept && in_data) {
             var lo = prev_p;
             var hi = p;
-            var hit = in_crop;
+            var hit = kept;
             if (!hit) {
                 // A thin crop between two samples: look between them.
                 for (var j = 1u; j < 8u; j++) {
                     let q = mix(prev_p, p, f32(j) / 8.0);
-                    if (globe_in_crop(globe_coords(q))) {
+                    if (kept_at(q)) {
                         hi = q;
                         hit = true;
                         break;
@@ -346,13 +415,13 @@ fn globe_volume(a: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
             if (hit) {
                 for (var j = 0u; j < 8u; j++) {
                     let m = 0.5 * (lo + hi);
-                    if (globe_in_crop(globe_coords(m))) {
+                    if (kept_at(m)) {
                         hi = m;
                     } else {
                         lo = m;
                     }
                 }
-                let v = globe_value(globe_coords(hi));
+                let v = value_at(hi);
                 if (shown(v)) {
                     let face = vec4<f32>(cmap(normalize_value(v)), 1.0) * u.opacity;
                     if (u.mode == 0u) {
@@ -364,11 +433,11 @@ fn globe_volume(a: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
         }
         prev_p = p;
         prev_data = in_data;
-        prev_crop = in_crop;
-        if (!in_crop) {
+        prev_kept = kept;
+        if (!kept) {
             continue;
         }
-        let v = globe_value(c);
+        let v = value_at(p);
         if (!shown(v)) {
             continue;
         }
@@ -446,8 +515,7 @@ fn fs_coast(in: CoastOut) -> @location(0) vec4<f32> {
 /// The top of the kept layers: the outer surface, or lower when the crop
 /// peels layers off.
 fn shell_top() -> f32 {
-    let top = clamp(max(u.clip_lo.z, u.clip_hi.z), 0.0, 1.0);
-    return mix(u.shell.x, u.shell.y, top);
+    return u.top_r;
 }
 
 /// Faint coastlines on the top of the shell, drawn over the volume.
@@ -483,8 +551,21 @@ fn fs_volume(in: FullOut) -> @location(0) vec4<f32> {
     if ((u.flags & 32u) != 0u) {
         return globe_volume(a, dir);
     }
-    // Slab intersection with the crop box.
+    let size = 2.0 * max(max(u.half.x, u.half.y), u.half.z);
     let inv = 1.0 / dir;
+    if (cut_out()) {
+        // The crop removes a box from inside: march the whole data box.
+        let d0 = (-u.half.xyz - a) * inv;
+        let d1 = (u.half.xyz - a) * inv;
+        let dn = min(d0, d1);
+        let dmin = max(max(dn.x, dn.y), dn.z);
+        let dmax = min(min(max(d0.x, d1.x), max(d0.y, d1.y)), max(d0.z, d1.z));
+        if (dmax < max(dmin, 0.0)) {
+            discard;
+        }
+        return march(a, dir, max(dmin, 0.0), dmax, size);
+    }
+    // Slab intersection with the crop box.
     let t0 = (u.clip_lo.xyz - a) * inv;
     let t1 = (u.clip_hi.xyz - a) * inv;
     let tn = min(t0, t1);
@@ -495,7 +576,6 @@ fn fs_volume(in: FullOut) -> @location(0) vec4<f32> {
         discard;
     }
     let start = max(tmin, 0.0);
-    let len = max(tmax - start, 0.0);
     // Solid cut faces: where the ray enters through a face the crop moved
     // inward, show the value there, opaque.
     if ((u.flags & 16u) != 0u && tmin > 0.0) {
@@ -509,62 +589,13 @@ fn fs_volume(in: FullOut) -> @location(0) vec4<f32> {
             cut = (dir.z > 0.0 && u.clip_lo.z > -u.half.z + e) || (dir.z < 0.0 && u.clip_hi.z < u.half.z - e);
         }
         if (cut) {
-            let p = a + dir * (tmin + 1.0e-5);
-            let q = p / u.half.xyz * 0.5 + vec3<f32>(0.5);
-            let v = textureSampleLevel(vol_tex, lin_sampler, vec3<f32>(q.x, 1.0 - q.z, q.y), 0.0).r * u.vol_xform.y + u.vol_xform.x;
+            let v = value_at(a + dir * (tmin + 1.0e-5));
             if (shown(v)) {
                 return vec4<f32>(cmap(normalize_value(v)), 1.0) * u.opacity;
             }
         }
     }
-    let n = max(u.steps, 8u);
-    let dt = len / f32(n);
-    // Opacity is defined per unit of the box's largest side, so the look
-    // does not depend on the step count.
-    let unit = dt / (2.0 * max(max(u.half.x, u.half.y), u.half.z));
-    var col = vec3<f32>(0.0);
-    var alpha = 0.0;
-    var best = -1.0;
-    var worst = 2.0;
-    var sum = 0.0;
-    var count = 0.0;
-    for (var k = 0u; k < n; k++) {
-        let p = a + dir * (start + (f32(k) + 0.5) * dt);
-        let q = p / u.half.xyz * 0.5 + vec3<f32>(0.5);
-        // Texture axes: x = data x, y = data y (world -z), z = vertical (world y).
-        let uvw = vec3<f32>(q.x, 1.0 - q.z, q.y);
-        let v = textureSampleLevel(vol_tex, lin_sampler, uvw, 0.0).r * u.vol_xform.y + u.vol_xform.x;
-        if (!shown(v)) {
-            continue;
-        }
-        let t = normalize_value(v);
-        if (u.mode == 0u) {
-            let s = 1.0 - pow(1.0 - clamp(opacity_at(t), 0.0, 0.999), u.density * unit * 100.0);
-            col += (1.0 - alpha) * s * cmap(t);
-            alpha += (1.0 - alpha) * s;
-            if (alpha > 0.995) {
-                break;
-            }
-        } else {
-            best = max(best, t);
-            worst = min(worst, t);
-            sum += t;
-            count += 1.0;
-        }
-    }
-    if (u.mode == 0u) {
-        return vec4<f32>(col, alpha) * u.opacity;
-    }
-    if (count == 0.0) {
-        discard;
-    }
-    var t = sum / count;
-    if (u.mode == 1u) {
-        t = best;
-    } else if (u.mode == 2u) {
-        t = worst;
-    }
-    return vec4<f32>(cmap(t), 1.0) * u.opacity;
+    return march(a, dir, start, tmax, size);
 }
 
 // ---- Points ----

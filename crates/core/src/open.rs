@@ -50,16 +50,14 @@ pub const EXTENSIONS: &[&str] = &[
 
 /// Open a local dataset.
 pub fn open_path(path: &Path) -> Result<SharedSource> {
+    // A folder or a pattern: its files as one dataset.
+    if crate::multi::is_pattern(path) || path.is_dir() {
+        return crate::multi::open_many(path, open_path);
+    }
     if !path.exists() {
         return Err(Error::Open {
             path: path.display().to_string(),
             reason: "file not found".into(),
-        });
-    }
-    if path.is_dir() {
-        return Err(Error::Open {
-            path: path.display().to_string(),
-            reason: "is a directory (Zarr stores are not supported yet)".into(),
         });
     }
     let kind = sniff(path)?;

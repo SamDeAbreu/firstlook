@@ -822,6 +822,32 @@ impl FirstLookApp {
         let _ = ctx;
     }
 
+    /// Pick a folder whose files open joined as one dataset.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn open_folder_dialog(&mut self, ctx: &egui::Context) {
+        {
+            let tx = self.dialog_tx.clone();
+            let ctx = ctx.clone();
+            let spawned = std::thread::Builder::new()
+                .name("folder-dialog".into())
+                .spawn(move || {
+                    if let Some(dir) = rfd::FileDialog::new()
+                        .set_title("Open a folder of files as one dataset")
+                        .pick_folder()
+                    {
+                        let _ = tx.send(vec![dir]);
+                        ctx.request_repaint();
+                    }
+                });
+            if let Err(e) = spawned {
+                self.notify(
+                    NoticeKind::Error,
+                    format!("Cannot show the folder dialog: {e}"),
+                );
+            }
+        }
+    }
+
     fn remember_recent(&mut self, path: &str) {
         self.settings.recent.retain(|p| p != path);
         self.settings.recent.insert(0, path.to_string());
@@ -1215,6 +1241,7 @@ impl FirstLookApp {
                     if !s.globe && s.can_globe() {
                         s.globe = true;
                         s.crop = scene::FULL_CROP;
+                        s.crop_out = false;
                         s.camera = firstlook_render::OrbitCamera::default();
                     }
                     return;
@@ -1242,6 +1269,7 @@ impl FirstLookApp {
                 if let Some(Pane::Scene(s)) = self.panes.get_mut(&pane).map(|e| &mut e.pane) {
                     s.globe = false;
                     s.crop = scene::FULL_CROP;
+                    s.crop_out = false;
                     s.camera = firstlook_render::OrbitCamera::default();
                 }
             }
@@ -1276,6 +1304,7 @@ impl FirstLookApp {
                         n.link_view = s.link_view;
                         n.keep_aspect = s.keep_aspect;
                         n.shell = s.shell;
+                        n.z_spacing = s.z_spacing;
                         // The Volume, Surface and Points buttons draw boxes.
                         n.globe = false;
                         if let Some(e) = self.panes.get_mut(&pane) {

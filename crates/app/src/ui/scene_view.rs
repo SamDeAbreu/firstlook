@@ -113,7 +113,12 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
                 rect,
                 ptr,
                 s.var.display_name(),
-                s.var.units().unwrap_or(""),
+                // No units on "the Earth's surface" or "nothing drawn here".
+                if readout.value.is_some() {
+                    s.var.units().unwrap_or("")
+                } else {
+                    ""
+                },
                 swatch,
                 &readout,
             );
@@ -168,6 +173,7 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
                 box_color: if s.show_box { line } else { [0.0; 4] },
                 crop: s.crop,
                 solid_cuts: s.solid_cuts,
+                crop_out: s.crop_out,
                 globe,
             },
         ));
@@ -348,7 +354,6 @@ fn behind_the_globe(eye: [f32; 3], w: [f32; 3]) -> bool {
     t > 0.0 && t < len
 }
 
-
 fn scene_norm(s: &ScenePane) -> Norm {
     Norm {
         kind: s.color.norm,
@@ -376,6 +381,7 @@ fn pick_input<'a>(
         ],
         half: s.half(),
         crop: s.crop,
+        crop_out: s.crop_out,
         norm: scene_norm(s),
         reversed: s.color.reversed,
         content,

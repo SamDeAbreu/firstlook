@@ -286,7 +286,7 @@ impl TimeUnit {
         })
     }
 
-    fn seconds(self) -> f64 {
+    pub(crate) fn seconds(self) -> f64 {
         match self {
             TimeUnit::Seconds => 1.0,
             TimeUnit::Minutes => 60.0,

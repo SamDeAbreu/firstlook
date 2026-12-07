@@ -154,11 +154,80 @@ pub struct ScenePane {
     pub crop: [[f32; 2]; 3],
     /// Draw the crop's cut faces of a volume as solid slices.
     pub solid_cuts: bool,
+    /// The crop removes what is inside it (cuts a wedge or corner out)
+    /// instead of keeping it.
+    pub crop_out: bool,
     /// A volume on longitude, latitude and a level drawn as a spherical
     /// shell around the Earth (levels as layers) instead of a box.
     pub globe: bool,
     /// The shell's thickness as a fraction of the globe's radius.
     pub shell: f32,
+    /// How the shell's levels are spaced between its inner and outer
+    /// surface.
+    pub z_spacing: ZSpacing,
+}
+
+/// How a shell's levels are spaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum ZSpacing {
+    /// Every level equally thick.
+    #[default]
+    Even,
+    /// In proportion to the vertical coordinate (height, depth, pressure).
+    Value,
+    /// In proportion to its logarithm (log-pressure, close to height).
+    Log,
+}
+
+impl ZSpacing {
+    pub fn label(self) -> &'static str {
+        match self {
+            ZSpacing::Even => "Even",
+            ZSpacing::Value => "By value",
+            ZSpacing::Log => "By log of value",
+        }
+    }
+}
+
+/// The level fraction at each of [`firstlook_render::ZMAP_N`] radius
+/// fractions, for levels at transformed heights `h` (one per texel, in
+/// texel order, strictly monotonic); `None` when they are not.
+pub fn zmap_of(h: &[f64]) -> Option<[f32; firstlook_render::ZMAP_N]> {
+    use firstlook_render::ZMAP_N;
+    let n = h.len();
+    if n < 2 || h.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let sign = if h[n - 1] > h[0] { 1.0 } else { -1.0 };
+    let h: Vec<f64> = h.iter().map(|v| v * sign).collect();
+    if h.windows(2).any(|w| w[1] <= w[0]) {
+        return None;
+    }
+    // Layer edges half-way between levels, and half a spacing past the
+    // first and last.
+    let e0 = h[0] - 0.5 * (h[1] - h[0]);
+    let e1 = h[n - 1] + 0.5 * (h[n - 1] - h[n - 2]);
+    let mut knots = vec![(0.0, 0.0)];
+    for (k, v) in h.iter().enumerate() {
+        knots.push(((v - e0) / (e1 - e0), (k as f64 + 0.5) / n as f64));
+    }
+    knots.push((1.0, 1.0));
+    let mut z = [0.0f32; ZMAP_N];
+    let mut j = 0;
+    for (k, out) in z.iter_mut().enumerate() {
+        let g = k as f64 / (ZMAP_N - 1) as f64;
+        while j + 2 < knots.len() && knots[j + 1].0 < g {
+            j += 1;
+        }
+        let ((g0, f0), (g1, f1)) = (knots[j], knots[j + 1]);
+        let t = if g1 > g0 {
+            ((g - g0) / (g1 - g0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        *out = (f0 + (f1 - f0) * t) as f32;
+    }
+    Some(z)
 }
 
 /// Outer radius of a globe volume in world units (about the size of the
@@ -261,8 +330,10 @@ impl ScenePane {
             keep_aspect: false,
             crop: FULL_CROP,
             solid_cuts: true,
+            crop_out: false,
             globe: false,
             shell: default_shell(),
+            z_spacing: ZSpacing::Even,
         }
     }
 
@@ -327,7 +398,87 @@ impl ScenePane {
             global,
             r_in: r_out * (1.0 - self.shell.clamp(0.01, 0.95)),
             r_out,
+            zmap: self.z_map(vol.nz).unwrap_or(firstlook_render::EVEN_Z),
         })
+    }
+
+    /// The shell's level spacing for `nz` texels, when not even (and the
+    /// vertical coordinate allows it).
+    fn z_map(&self, nz: u32) -> Option<[f32; firstlook_render::ZMAP_N]> {
+        if self.z_spacing == ZSpacing::Even || nz < 2 {
+            return None;
+        }
+        let h: Vec<f64> = (0..nz)
+            .map(|k| {
+                let v = self.value_of(2, self.texel_frac(k as f32 + 0.5, nz))?;
+                match self.z_spacing {
+                    ZSpacing::Log => (v > 0.0).then(|| v.ln()),
+                    _ => Some(v),
+                }
+            })
+            .collect::<Option<_>>()?;
+        zmap_of(&h)
+    }
+
+    /// Whether the shell's levels can be spaced by `z` (the vertical
+    /// coordinate has values, all positive for the logarithm).
+    pub fn z_spacing_ok(&self, z: ZSpacing) -> bool {
+        let Some(c) = self.z_dim.and_then(|d| self.coords.get(d)) else {
+            return false;
+        };
+        let Some(v) = c.values.as_ref() else {
+            return false;
+        };
+        match z {
+            ZSpacing::Even => true,
+            ZSpacing::Value => v.len() > 1,
+            ZSpacing::Log => v.len() > 1 && v.iter().all(|x| *x > 0.0),
+        }
+    }
+
+    /// Cut out the part facing the camera: on the globe a 90° wedge of
+    /// longitude from pole to pole, in a box the nearest corner (an eighth).
+    pub fn cut_wedge(&mut self) {
+        self.crop = FULL_CROP;
+        if let (Some(g), Some(SceneData::Volume(v))) = (self.globe_geom(), &self.data) {
+            let (lon, _) = globe_facing(&self.camera);
+            let turn = g.dlon as f64 * v.nx.max(1) as f64;
+            let c = (lon - g.lon0 as f64 + 0.5 * g.dlon as f64).rem_euclid(360.0) / turn;
+            let w = (45.0 / turn).min(0.5);
+            self.crop[0] = if g.global {
+                // Round the whole globe the wedge may cross the seam.
+                [
+                    (c - w).rem_euclid(1.0) as f32,
+                    (c + w).rem_euclid(1.0) as f32,
+                ]
+            } else {
+                let lo = (c - w).clamp(0.0, 1.0 - 2.0 * w);
+                [lo as f32, (lo + 2.0 * w) as f32]
+            };
+        } else {
+            let e = self.camera.eye();
+            let half = |pos: bool| if pos { [0.5, 1.0] } else { [0.0, 0.5] };
+            self.crop = [half(e.x > 0.0), half(e.z < 0.0), half(e.y > 0.0)];
+        }
+        self.crop_out = true;
+        self.solid_cuts = true;
+    }
+
+    /// Texels along the loaded volume's vertical (1 when none).
+    fn volume_nz(&self) -> u32 {
+        match &self.data {
+            Some(SceneData::Volume(v)) => v.nz.max(1),
+            _ => 1,
+        }
+    }
+
+    /// Fraction along the vertical axis (as [`Self::value_of`] takes it)
+    /// of texture depth `d` texels into `nz`.
+    fn texel_frac(&self, d: f32, nz: u32) -> f32 {
+        if nz < 2 {
+            return 0.5;
+        }
+        ((d - 0.5) / (nz - 1) as f32).clamp(0.0, 1.0)
     }
 
     pub fn title(&self) -> String {
@@ -502,15 +653,13 @@ impl ScenePane {
     pub fn coords_at(&self, t: [f32; 3]) -> [Option<f64>; 3] {
         if let Some(g) = self.globe_geom() {
             let (lon, lat, r) = GlobeGeom::coords(t);
-            let f = (r - g.r_in) / (g.r_out - g.r_in);
-            return [
-                Some(lon),
-                Some(lat),
-                (0.0..=1.0)
-                    .contains(&f)
-                    .then(|| self.value_of(2, f))
-                    .flatten(),
-            ];
+            let gf = (r - g.r_in) / (g.r_out - g.r_in);
+            let nz = self.volume_nz();
+            let z = (0.0..=1.0).contains(&gf).then(|| {
+                let f = g.level_frac(gf);
+                self.value_of(2, self.texel_frac(f * nz as f32, nz))
+            });
+            return [Some(lon), Some(lat), z.flatten()];
         }
         let h = self.half();
         let fr = [
@@ -551,7 +700,11 @@ impl ScenePane {
     pub fn world_of(&self, x: f64, y: f64, z: Option<f64>) -> Option<[f32; 3]> {
         if let Some(g) = self.globe_geom() {
             // On the globe: at the level given, else on the outer surface.
-            let f = z.and_then(|z| self.frac_of(2, z)).unwrap_or(1.0);
+            let nz = self.volume_nz();
+            let f = z
+                .and_then(|z| self.frac_of(2, z))
+                .map(|f| (f * (nz.max(2) - 1) as f32 + 0.5) / nz.max(1) as f32)
+                .map_or(1.0, |f| g.radius_frac(f));
             let r = g.r_in + (g.r_out - g.r_in) * f;
             return Some(GlobeGeom::world(x, y, r).into());
         }
@@ -1306,6 +1459,34 @@ fn load_points(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_levels_spaced_by_value_sit_where_their_values_say() {
+        // Heights 0, 1, 3, 7 km: layer edges at -0.5, 0.5, 2, 5, 9.
+        let z = zmap_of(&[0.0, 1.0, 3.0, 7.0]).unwrap();
+        let g = GlobeGeom {
+            lon0: 0.0,
+            dlon: 1.0,
+            lat0: 0.0,
+            dlat: 1.0,
+            global: false,
+            r_in: 0.0,
+            r_out: 1.0,
+            zmap: z,
+        };
+        // Level k's centre (k + 0.5) / 4 sits at its height's radius.
+        for (k, h) in [0.0f32, 1.0, 3.0, 7.0].iter().enumerate() {
+            let want = (h + 0.5) / 9.5;
+            let f = (k as f32 + 0.5) / 4.0;
+            assert!((g.radius_frac(f) - want).abs() < 0.01, "level {k}");
+            assert!((g.level_frac(g.radius_frac(f)) - f).abs() < 1e-3);
+        }
+        // Descending values (pressure) are turned to run outwards.
+        let p = zmap_of(&[1000f64.ln(), 500f64.ln(), 100f64.ln()]).unwrap();
+        assert!(p.windows(2).all(|w| w[1] >= w[0]) && p[0] == 0.0 && p[127] == 1.0);
+        // Repeated values cannot be spaced.
+        assert!(zmap_of(&[1.0, 1.0, 2.0]).is_none());
+    }
 
     #[test]
     fn the_shell_camera_faces_the_flat_globes_centre_and_back() {

@@ -15,6 +15,6 @@ pub use mesh::{MeshPaint, MeshRenderer, MeshTriangles, MeshValues, MeshVertex};
 pub use norm::{Norm, NormKind};
 pub use projection::{CoordLut, ProjParams, Projection};
 pub use scene::{
-    GlobeGeom, OrbitCamera, PickInput, Probe, SceneContent, ScenePaint, SceneRenderer, Volume3D,
-    VolumeMode, pick, probe,
+    EVEN_Z, GlobeGeom, OrbitCamera, PickInput, Probe, SceneContent, ScenePaint, SceneRenderer,
+    Volume3D, VolumeMode, ZMAP_N, pick, probe,
 };
