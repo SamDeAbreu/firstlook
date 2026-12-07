@@ -3,7 +3,7 @@
 
 use crate::FirstLookApp;
 use crate::export::anim::AnimFormat;
-use crate::export::{DataFormat, ExportKind, ImageFormat, Target};
+use crate::export::{AnimColors, DataFormat, ExportKind, ImageFormat, Target};
 use crate::panes::Pane;
 use egui::RichText;
 
@@ -158,6 +158,15 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                         ui.label("at");
                         ui.add(egui::DragValue::new(&mut d.fps).range(1.0..=60.0).speed(0.2).suffix(" frames/s"));
                     });
+                    ui.horizontal(|ui| {
+                        ui.label("Color limits");
+                        ui.radio_value(&mut d.colors, AnimColors::AllFrames, "Over all frames")
+                            .on_hover_text("One colorbar for the whole animation, wide enough that every frame keeps its 2–98 % (or min–max, per the limits mode) inside it. The frames are read once first to find it.");
+                        ui.radio_value(&mut d.colors, AnimColors::PerFrame, "Each frame")
+                            .on_hover_text("Each frame gets its own 2–98 % (or min–max): the colorbar changes between frames.");
+                        ui.radio_value(&mut d.colors, AnimColors::AsShown, "As shown now")
+                            .on_hover_text("The colorbar of the step shown now, for every frame; other steps may go past its ends.");
+                    });
                     let frames = (d.to.saturating_sub(d.from)) / d.every.max(1) + 1;
                     ui.label(
                         RichText::new(format!(
@@ -228,6 +237,7 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                             orbit,
                             format: d.anim,
                             fps: d.fps,
+                            colors: d.colors,
                         },
                         "Export animation",
                         &format!("firstlook.{}", d.anim.ext()),
@@ -279,7 +289,12 @@ fn progress(app: &mut FirstLookApp, ctx: &egui::Context) {
         .anchor(egui::Align2::LEFT_BOTTOM, [16.0, -48.0])
         .show(ctx, |ui| {
             ui.label(format!(
-                "Frame {} of {}",
+                "{} {} of {}",
+                if a.scan.is_some() {
+                    "Finding the color limits: frame"
+                } else {
+                    "Frame"
+                },
                 (a.k + 1).min(a.steps.len()),
                 a.steps.len()
             ));

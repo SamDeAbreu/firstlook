@@ -114,6 +114,7 @@ pub(crate) enum SaveKind {
         orbit: bool,
         format: export::anim::AnimFormat,
         fps: f32,
+        colors: export::AnimColors,
     },
     #[cfg(not(target_arch = "wasm32"))]
     Data {
@@ -3538,6 +3539,7 @@ impl FirstLookApp {
                 orbit,
                 format,
                 fps,
+                colors: limits,
             } => {
                 let mut path = path;
                 if path.extension().is_none() {
@@ -3552,7 +3554,12 @@ impl FirstLookApp {
                     _ => None,
                 };
                 self.playback = None;
-                // Freeze color limits at what is shown now.
+                // An orbit shows one step: its colors as they are now.
+                let limits = if orbit {
+                    export::AnimColors::AsShown
+                } else {
+                    limits
+                };
                 let mut colors = Vec::new();
                 for (id, e) in self.panes.iter_mut() {
                     let (color, range) = match &mut e.pane {
@@ -3562,8 +3569,12 @@ impl FirstLookApp {
                         _ => continue,
                     };
                     colors.push((*id, color.clone()));
-                    color.limits = state::LimitsMode::Manual;
-                    color.manual = range;
+                    // Freeze color limits at what is shown now (over all
+                    // frames: once the first pass has found them).
+                    if limits == export::AnimColors::AsShown {
+                        color.limits = state::LimitsMode::Manual;
+                        color.manual = range;
+                    }
                 }
                 self.anim_capture = Some(export::AnimCapture {
                     target,
@@ -3580,6 +3591,7 @@ impl FirstLookApp {
                     restore,
                     colors,
                     orbit: yaw.map(|y| (y, None)),
+                    scan: (limits == export::AnimColors::AllFrames).then(Vec::new),
                     cancel: false,
                 });
                 self.egui_ctx.request_repaint();
@@ -3833,6 +3845,12 @@ impl FirstLookApp {
                 ctx.request_repaint();
                 return;
             }
+            if a.scan.is_some() {
+                self.scan_colors();
+                ctx.request_repaint();
+                return;
+            }
+            let a = self.anim_capture.as_mut().unwrap();
             a.requested = true;
             let slot = a.image.clone();
             let repaint = ctx.clone();
@@ -3863,6 +3881,57 @@ impl FirstLookApp {
         a.settle = 0;
         a.waited = 0;
         ctx.request_repaint();
+    }
+
+    /// First pass of an animation with limits over all frames: widen each
+    /// pane's range to cover this step's, then go on to the next step; after
+    /// the last, freeze the limits and start capturing from the first.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn scan_colors(&mut self) {
+        let Some(a) = &mut self.anim_capture else {
+            return;
+        };
+        let Some(scan) = &mut a.scan else { return };
+        let tile_stats = |s: Option<(f32, f32)>| {
+            s.map(|(min, max)| firstlook_core::tiles::TileStats {
+                min,
+                max,
+                ..Default::default()
+            })
+        };
+        for (id, e) in &self.panes {
+            let (color, stats, robust) = match &e.pane {
+                Pane::Map(m) => (&m.color, m.stats, m.robust),
+                Pane::Mesh(m) => (&m.color, tile_stats(m.stats), m.robust),
+                Pane::Scene(s) => (&s.color, tile_stats(s.stats), s.robust),
+                _ => continue,
+            };
+            let Some((lo, hi)) = ui::map_view::range_for(&mut color.clone(), stats, robust) else {
+                continue;
+            };
+            match scan.iter_mut().find(|(p, _)| p == id) {
+                Some((_, r)) => *r = (r.0.min(lo), r.1.max(hi)),
+                None => scan.push((*id, (lo, hi))),
+            }
+        }
+        a.k += 1;
+        a.settle = 0;
+        a.waited = 0;
+        if a.k < a.steps.len() {
+            return;
+        }
+        let scan = a.scan.take().unwrap_or_default();
+        a.k = 0;
+        for (id, range) in scan {
+            let color = match self.panes.get_mut(&id).map(|e| &mut e.pane) {
+                Some(Pane::Map(m)) => &mut m.color,
+                Some(Pane::Mesh(m)) => &mut m.color,
+                Some(Pane::Scene(s)) => &mut s.color,
+                _ => continue,
+            };
+            color.limits = state::LimitsMode::Manual;
+            color.manual = range;
+        }
     }
 
     /// Drive an image capture: a clean frame, its shapes, then the

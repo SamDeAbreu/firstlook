@@ -117,6 +117,9 @@ pub struct AnimCapture {
     /// An orbit of a 3-D pane: the camera yaw before (restored at the end)
     /// and the frame whose angle is set.
     pub orbit: Option<(f32, Option<usize>)>,
+    /// While the first pass runs (color limits over all frames): the range
+    /// each pane needs so far.
+    pub scan: Option<Vec<(PaneId, (f64, f64))>>,
     pub cancel: bool,
 }
 
@@ -202,6 +205,20 @@ pub enum ExportKind {
     Data,
 }
 
+/// How an animation's color limits follow its frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnimColors {
+    /// One range for every frame, from the limits mode (2–98 %, min–max)
+    /// applied to each frame in a first pass: every frame keeps its own
+    /// 2–98 % (or min–max) inside the colorbar.
+    #[default]
+    AllFrames,
+    /// Each frame its own range (the colorbar changes between frames).
+    PerFrame,
+    /// The range shown now, for every frame.
+    AsShown,
+}
+
 /// The Export dialog's choices.
 #[derive(Debug, Clone)]
 pub struct ExportDialog {
@@ -218,6 +235,8 @@ pub struct ExportDialog {
     pub orbit: bool,
     /// Frames in one turn of an orbit.
     pub orbit_frames: usize,
+    /// How the color limits follow the steps.
+    pub colors: AnimColors,
     pub data: DataFormat,
 }
 
@@ -234,6 +253,7 @@ impl Default for ExportDialog {
             every: 1,
             orbit: false,
             orbit_frames: 72,
+            colors: AnimColors::AllFrames,
             data: DataFormat::Csv,
         }
     }
