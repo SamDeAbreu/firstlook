@@ -46,6 +46,8 @@ struct Uniforms {
     opacity_lut: array<vec4<f32>, 64>,
     // Globe: level fraction (texture depth) at radius fraction k / 127.
     zmap: array<vec4<f32>, 32>,
+    // Isosurface value (x), in data units.
+    iso: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -372,6 +374,52 @@ fn value_at(p: vec3<f32>) -> f32 {
     return vol_sample(vec3<f32>(q.x, 1.0 - q.z, q.y));
 }
 
+/// Gradient of the data at `p` (central differences `h` apart), in world
+/// space; zero where a neighbour is missing.
+fn grad_at(p: vec3<f32>, h: f32) -> vec3<f32> {
+    let dx = vec3<f32>(h, 0.0, 0.0);
+    let dy = vec3<f32>(0.0, h, 0.0);
+    let dz = vec3<f32>(0.0, 0.0, h);
+    let g = vec3<f32>(
+        value_at(p + dx) - value_at(p - dx),
+        value_at(p + dy) - value_at(p - dy),
+        value_at(p + dz) - value_at(p - dz),
+    );
+    if (!all(g == g) || any(abs(g) > vec3<f32>(3.0e38))) {
+        return vec3<f32>(0.0);
+    }
+    return g;
+}
+
+/// A lit isosurface at `p`, seen along `dir`.
+fn iso_shade(p: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
+    // About half a texel: the data are linear in between.
+    var h: f32;
+    if ((u.flags & 32u) != 0u) {
+        h = 0.5 * (u.shell.y - u.shell.x) / max(u.grid.z, 1.0);
+    } else {
+        let cell = 2.0 * u.half.xyz / max(u.grid.xzy, vec3<f32>(1.0));
+        h = 0.5 * min(min(cell.x, cell.y), cell.z);
+    }
+    let g = grad_at(p, h);
+    let view = -dir;
+    var n = view;
+    if (dot(g, g) > 0.0) {
+        n = -normalize(g);
+    }
+    if (dot(n, view) < 0.0) {
+        n = -n;
+    }
+    // A head light, raised a little and off to the left, plus ambient.
+    let light = normalize(view + vec3<f32>(-0.3, 0.5, 0.0));
+    let diffuse = max(dot(n, light), 0.0);
+    let half_v = normalize(light + view);
+    let spec = pow(max(dot(n, half_v), 0.0), 40.0);
+    let base = cmap(normalize_value(u.iso.x));
+    let c = base * (0.3 + 0.7 * diffuse) + vec3<f32>(0.25 * spec);
+    return vec4<f32>(min(c, vec3<f32>(1.0)), 1.0) * u.opacity;
+}
+
 /// March the ray from `start` to `end`, compositing what the crop keeps.
 /// `size` is the length opacity is defined over (so the look does not
 /// depend on the step count).
@@ -390,6 +438,10 @@ fn march(a: vec3<f32>, dir: vec3<f32>, start: f32, end: f32, size: f32) -> vec4<
     var prev_p = a + dir * start;
     var prev_data = false;
     var prev_kept = false;
+    let iso_mode = u.mode == 4u;
+    let iso = u.iso.x;
+    var prev_v = 0.0;
+    var prev_ok = false;
     for (var k = 0u; k < n; k++) {
         let p = a + dir * (start + (f32(k) + 0.5) * dt);
         let in_data = data_at(p);
@@ -422,7 +474,9 @@ fn march(a: vec3<f32>, dir: vec3<f32>, start: f32, end: f32, size: f32) -> vec4<
                     }
                 }
                 let v = value_at(hi);
-                if (shown(v)) {
+                // An isosurface's cut is capped where inside it (above
+                // the value).
+                if (shown(v) && (!iso_mode || v >= iso)) {
                     let face = vec4<f32>(cmap(normalize_value(v)), 1.0) * u.opacity;
                     if (u.mode == 0u) {
                         return vec4<f32>(col, alpha) * u.opacity + face * (1.0 - alpha);
@@ -431,14 +485,37 @@ fn march(a: vec3<f32>, dir: vec3<f32>, start: f32, end: f32, size: f32) -> vec4<
                 }
             }
         }
+        let last_p = prev_p;
         prev_p = p;
         prev_data = in_data;
         prev_kept = kept;
         if (!kept) {
+            prev_ok = false;
             continue;
         }
         let v = value_at(p);
         if (!shown(v)) {
+            prev_ok = false;
+            continue;
+        }
+        if (iso_mode) {
+            if (prev_ok && prev_v != v && (prev_v - iso) * (v - iso) <= 0.0) {
+                // Home in on the crossing between the two samples.
+                var lo = last_p;
+                var hi = p;
+                let below = prev_v < iso;
+                for (var j = 0u; j < 8u; j++) {
+                    let m = 0.5 * (lo + hi);
+                    if ((value_at(m) < iso) == below) {
+                        lo = m;
+                    } else {
+                        hi = m;
+                    }
+                }
+                return iso_shade(0.5 * (lo + hi), dir);
+            }
+            prev_v = v;
+            prev_ok = true;
             continue;
         }
         let t = normalize_value(v);
@@ -459,7 +536,7 @@ fn march(a: vec3<f32>, dir: vec3<f32>, start: f32, end: f32, size: f32) -> vec4<
     if (u.mode == 0u) {
         return vec4<f32>(col, alpha) * u.opacity;
     }
-    if (count == 0.0) {
+    if (count == 0.0 || iso_mode) {
         discard;
     }
     var t = sum / count;
@@ -590,7 +667,8 @@ fn fs_volume(in: FullOut) -> @location(0) vec4<f32> {
         }
         if (cut) {
             let v = value_at(a + dir * (tmin + 1.0e-5));
-            if (shown(v)) {
+            // An isosurface's cut is capped where inside it.
+            if (shown(v) && (u.mode != 4u || v >= u.iso.x)) {
                 return vec4<f32>(cmap(normalize_value(v)), 1.0) * u.opacity;
             }
         }

@@ -134,6 +134,9 @@ pub struct ScenePane {
     /// Vertical exaggeration of the box (surfaces and volumes).
     pub exaggeration: f32,
     pub mode: VolumeMode,
+    /// [`VolumeMode::Iso`]: the surface's value (`None`: the middle of the
+    /// color range).
+    pub iso: Option<f64>,
     pub density: f32,
     pub steps: u32,
     pub curve: OpacityCurve,
@@ -316,6 +319,7 @@ impl ScenePane {
             camera: OrbitCamera::default(),
             exaggeration: 1.0,
             mode: VolumeMode::Dvr,
+            iso: None,
             density: 1.0,
             steps: 256,
             curve: OpacityCurve::presets()[0].1.clone(),
@@ -462,6 +466,13 @@ impl ScenePane {
         }
         self.crop_out = true;
         self.solid_cuts = true;
+    }
+
+    /// The isosurface's value: as set, else the middle of the color range.
+    pub fn iso_value(&self) -> f64 {
+        self.iso
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.5 * (self.range.0 + self.range.1))
     }
 
     /// Texels along the loaded volume's vertical (1 when none).

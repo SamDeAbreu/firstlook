@@ -149,6 +149,8 @@ pub struct MapPane {
     pub ready_ahead: usize,
     /// Extra layers drawn on top (same grid), each with its own style.
     pub overlays: Vec<Overlay>,
+    /// Arrows from an eastward/northward pair (wind, currents), on top.
+    pub vectors: Option<Vectors>,
     /// Follow (and lead) the pan and zoom of other panes with this on.
     pub link_view: bool,
 }
@@ -165,6 +167,79 @@ pub struct Overlay {
     pub stats: Option<TileStats>,
     pub robust: Option<(f64, f64)>,
     pub visible: bool,
+}
+
+/// Arrows drawn from two variables on the map's grid: the eastward (`u`)
+/// and northward (`v`) components of a vector field.
+#[derive(Debug, Clone)]
+pub struct Vectors {
+    pub u: Variable,
+    pub v: Variable,
+    pub visible: bool,
+    /// Screen points between arrows.
+    pub spacing: f32,
+    /// Arrow length relative to the automatic one.
+    pub scale: f32,
+    /// The speed drawn as an arrow `spacing` long (from the data).
+    pub ref_speed: Option<f32>,
+}
+
+impl Vectors {
+    pub fn new(u: Variable, v: Variable) -> Vectors {
+        Vectors {
+            u,
+            v,
+            visible: true,
+            spacing: 32.0,
+            scale: 1.0,
+            ref_speed: None,
+        }
+    }
+}
+
+/// An eastward/northward pair among `vars`: by CF standard name
+/// (`eastward_wind` and `northward_wind`), else by name (`u`/`v`, `ua`/`va`,
+/// `uas`/`vas`, `u10`/`v10`, `uo`/`vo`, `U`/`V`, `wind_u`/`wind_v`).
+/// `prefer` (a variable's path) picks the pair it belongs to when several.
+pub fn vector_pair<'a>(
+    vars: &[&'a Variable],
+    prefer: Option<&str>,
+) -> Option<(&'a Variable, &'a Variable)> {
+    let mut pairs: Vec<(&Variable, &Variable)> = vec![];
+    for u in vars {
+        let std = u.attr_str("standard_name").unwrap_or("");
+        let partner = if let Some(rest) = std.strip_prefix("eastward_") {
+            let want = format!("northward_{rest}");
+            vars.iter()
+                .find(|v| v.attr_str("standard_name") == Some(want.as_str()))
+        } else {
+            None
+        };
+        let partner = partner.or_else(|| {
+            let n = &u.name;
+            let names: Vec<String> = [
+                n.strip_prefix('u').map(|r| format!("v{r}")),
+                n.strip_prefix('U').map(|r| format!("V{r}")),
+                n.strip_suffix("_u").map(|r| format!("{r}_v")),
+                n.strip_suffix("_U").map(|r| format!("{r}_V")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            vars.iter().find(|v| names.contains(&v.name))
+        });
+        if let Some(v) = partner
+            && v.path != u.path
+            && v.shape() == u.shape()
+        {
+            pairs.push((u, v));
+        }
+    }
+    pairs
+        .iter()
+        .find(|(u, v)| prefer.is_some_and(|p| u.path == p || v.path == p))
+        .or(pairs.first())
+        .copied()
 }
 
 /// What a projected map shows: the plane point at the centre of the pane
@@ -285,6 +360,7 @@ impl MapPane {
             graticule: true,
             ready_ahead: 0,
             overlays: Vec::new(),
+            vectors: None,
             link_view: false,
         }
     }
@@ -323,14 +399,18 @@ impl MapPane {
     /// The overlay's plane matching this map's: same x/y dims, other dims
     /// at the base variable's index for the same dimension name, else 0.
     pub fn overlay_plane(&self, o: &Overlay) -> Option<PlaneKey> {
+        self.plane_of(&o.var)
+    }
+
+    /// `var`'s plane matching this map's (see [`Self::overlay_plane`]).
+    pub fn plane_of(&self, var: &Variable) -> Option<PlaneKey> {
         let (xn, yn) = (
             &self.var.dims[self.x_dim].name,
             &self.var.dims[self.y_dim].name,
         );
-        let x = o.var.dims.iter().position(|d| &d.name == xn)?;
-        let y = o.var.dims.iter().position(|d| &d.name == yn)?;
-        let fixed = o
-            .var
+        let x = var.dims.iter().position(|d| &d.name == xn)?;
+        let y = var.dims.iter().position(|d| &d.name == yn)?;
+        let fixed = var
             .dims
             .iter()
             .enumerate()
@@ -348,7 +428,7 @@ impl MapPane {
             .collect();
         Some(PlaneKey {
             source: self.source_uid,
-            var: o.var.path.clone(),
+            var: var.path.clone(),
             x_dim: x,
             y_dim: y,
             fixed,
@@ -904,5 +984,63 @@ mod tests {
         );
         assert_eq!(translate_index(&a, 1, &b), 2);
         assert_eq!(translate_index(&a, 2, &b), 4);
+    }
+
+    fn var(name: &str, std: Option<&str>, n: usize) -> Variable {
+        use firstlook_core::model::{AttrValue, Attribute, DType, Dimension};
+        Variable {
+            name: name.into(),
+            path: format!("/{name}"),
+            dims: vec![Dimension {
+                name: "x".into(),
+                len: n,
+                unlimited: false,
+            }],
+            dtype: DType::F32,
+            attrs: std
+                .map(|s| Attribute {
+                    name: "standard_name".into(),
+                    value: AttrValue::Str(s.into()),
+                })
+                .into_iter()
+                .collect(),
+            storage: Default::default(),
+        }
+    }
+
+    #[test]
+    fn vector_pairs_by_standard_name_or_name() {
+        let names =
+            |p: Option<(&Variable, &Variable)>| p.map(|(u, v)| (u.name.clone(), v.name.clone()));
+        // By standard_name, whatever the variables are called.
+        let a = var("east", Some("eastward_sea_water_velocity"), 4);
+        let b = var("north", Some("northward_sea_water_velocity"), 4);
+        let t = var("temp", None, 4);
+        assert_eq!(
+            names(vector_pair(&[&t, &b, &a], None)),
+            Some(("east".into(), "north".into()))
+        );
+        // By name: uas/vas, U/V, wind_u/wind_v.
+        for (u, v) in [("uas", "vas"), ("U", "V"), ("wind_u", "wind_v")] {
+            let (x, y) = (var(u, None, 4), var(v, None, 4));
+            assert_eq!(
+                names(vector_pair(&[&y, &x], None)),
+                Some((u.into(), v.into()))
+            );
+        }
+        // Different shapes don't pair; nothing pairs with itself.
+        let (u, v) = (var("u", None, 4), var("v", None, 5));
+        assert_eq!(names(vector_pair(&[&u, &v], None)), None);
+        // The pair holding the plotted variable comes first.
+        let (u1, v1, u2, v2) = (
+            var("u", None, 4),
+            var("v", None, 4),
+            var("u10", None, 4),
+            var("v10", None, 4),
+        );
+        assert_eq!(
+            names(vector_pair(&[&u1, &v1, &u2, &v2], Some("/v10"))),
+            Some(("u10".into(), "v10".into()))
+        );
     }
 }

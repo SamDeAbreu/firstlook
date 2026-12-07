@@ -197,6 +197,7 @@ pub fn probe(p: &PickInput) -> Option<Probe> {
             steps,
             density,
             opacity,
+            iso,
         } => {
             // Cutting out, the whole box is marched (skipping the crop).
             let (t0, t1) = if p.crop_out {
@@ -222,9 +223,21 @@ pub fn probe(p: &PickInput) -> Option<Probe> {
             };
             let mut alpha = 0.0f32;
             let mut best: Option<(f32, Vec3, f32)> = None;
+            let mut prev: Option<f32> = None;
             for k in 0..n {
                 let w = o + d * (t0 + (k as f32 + 0.5) * dt);
-                let Some(v) = sample(w) else { continue };
+                let Some(v) = sample(w) else {
+                    prev = None;
+                    continue;
+                };
+                // Isosurface: where the value crosses `iso`.
+                if *mode == VolumeMode::Iso {
+                    if prev.is_some_and(|pv| pv != v && (pv - iso) * (v - iso) <= 0.0) {
+                        return hit(w, Some(v));
+                    }
+                    prev = Some(v);
+                    continue;
+                }
                 let mut t = p.norm.apply(v as f64) as f32;
                 if p.reversed {
                     t = 1.0 - t;
@@ -250,6 +263,7 @@ pub fn probe(p: &PickInput) -> Option<Probe> {
                             best = Some((t, w, v));
                         }
                     }
+                    VolumeMode::Iso => {}
                 }
             }
             best.and_then(|b| hit(b.1, Some(b.2)))
@@ -333,6 +347,7 @@ fn probe_globe(p: &PickInput, g: &GlobeGeom) -> Option<Probe> {
         steps,
         density,
         opacity,
+        iso,
     } = p.content
     else {
         return None;
@@ -389,9 +404,21 @@ fn probe_globe(p: &PickInput, g: &GlobeGeom) -> Option<Probe> {
     };
     let mut alpha = 0.0f32;
     let mut best: Option<(f32, Vec3, f32)> = None;
+    let mut prev: Option<f32> = None;
     for k in 0..n {
         let w = o + d * (start + (k as f32 + 0.5) * dt);
-        let Some(v) = sample(w) else { continue };
+        let Some(v) = sample(w) else {
+            prev = None;
+            continue;
+        };
+        // Isosurface: where the value crosses `iso`.
+        if *mode == VolumeMode::Iso {
+            if prev.is_some_and(|pv| pv != v && (pv - iso) * (v - iso) <= 0.0) {
+                return hit(w, Some(v));
+            }
+            prev = Some(v);
+            continue;
+        }
         let mut t = p.norm.apply(v as f64) as f32;
         if p.reversed {
             t = 1.0 - t;
@@ -415,6 +442,7 @@ fn probe_globe(p: &PickInput, g: &GlobeGeom) -> Option<Probe> {
                     best = Some((t, w, v));
                 }
             }
+            VolumeMode::Iso => {}
         }
     }
     best.and_then(|b| hit(b.1, Some(b.2)))
@@ -432,11 +460,14 @@ pub enum VolumeMode {
     MinIp,
     /// Mean along each ray.
     Average,
+    /// A lit surface where the data cross one value (an isosurface).
+    Iso,
 }
 
 impl VolumeMode {
-    pub const ALL: [VolumeMode; 4] = [
+    pub const ALL: [VolumeMode; 5] = [
         VolumeMode::Dvr,
+        VolumeMode::Iso,
         VolumeMode::Mip,
         VolumeMode::MinIp,
         VolumeMode::Average,
@@ -448,6 +479,7 @@ impl VolumeMode {
             VolumeMode::Mip => "Maximum intensity",
             VolumeMode::MinIp => "Minimum intensity",
             VolumeMode::Average => "Average intensity",
+            VolumeMode::Iso => "Isosurface",
         }
     }
 
@@ -457,6 +489,7 @@ impl VolumeMode {
             VolumeMode::Mip => 1,
             VolumeMode::MinIp => 2,
             VolumeMode::Average => 3,
+            VolumeMode::Iso => 4,
         }
     }
 }
@@ -612,6 +645,8 @@ pub enum SceneContent {
         density: f32,
         /// 256 opacities over the normalized value range.
         opacity: Arc<[f32]>,
+        /// [`VolumeMode::Iso`]: the value the surface is drawn at.
+        iso: f32,
     },
     /// Points as (x, y, z, value) in world units (inside the box).
     Points {
@@ -791,6 +826,8 @@ struct Uniforms {
     opacity_lut: [[f32; 4]; 64],
     /// Globe: [`GlobeGeom::zmap`], 4 per vec4.
     zmap: [[f32; 4]; ZMAP_N / 4],
+    /// Isosurface value (x).
+    iso: [f32; 4],
 }
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -1510,6 +1547,10 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
             SceneContent::Volume { vol, .. } => [vol.xform.0, vol.xform.1, 0.0, 0.0],
             _ => [0.0, 1.0, 0.0, 0.0],
         };
+        let iso = match &self.content {
+            SceneContent::Volume { iso, .. } => [*iso, 0.0, 0.0, 0.0],
+            _ => [0.0; 4],
+        };
         let (grid, mode, steps, density, point_px) = match &self.content {
             SceneContent::Surface { grid } => {
                 ([grid.width as f32, grid.height as f32, 1.0], 0, 0, 0.0, 0.0)
@@ -1520,6 +1561,7 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
                 steps,
                 density,
                 opacity,
+                ..
             } => {
                 for (i, v) in opacity.iter().take(256).enumerate() {
                     lut[i / 4][i % 4] = *v;
@@ -1615,6 +1657,7 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
             shell,
             opacity_lut: lut,
             zmap,
+            iso,
         };
         let Some(t) = r.targets.get_mut(&self.paint_id) else {
             return vec![];
@@ -1669,8 +1712,16 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
                 pass.set_pipeline(&r.volume);
                 pass.set_bind_group(1, bind, &[]);
                 pass.draw(0..3, 0..1);
-                // Faint coastlines on top, to show which way the Earth faces.
-                if globe.is_some() && self.box_color[3] > 0.0 && r.coast_count > 0 {
+                // Faint coastlines on top, to show which way the Earth faces
+                // (not over an isosurface, which is a surface of its own).
+                let iso = matches!(
+                    self.content,
+                    SceneContent::Volume {
+                        mode: VolumeMode::Iso,
+                        ..
+                    }
+                );
+                if globe.is_some() && !iso && self.box_color[3] > 0.0 && r.coast_count > 0 {
                     pass.set_pipeline(&r.coast_top);
                     pass.set_vertex_buffer(0, r.coast_lines.slice(..));
                     pass.draw(0..r.coast_count, 0..1);
@@ -1756,7 +1807,7 @@ mod tests {
 
     #[test]
     fn uniform_size() {
-        assert_eq!(std::mem::size_of::<Uniforms>(), 1872);
+        assert_eq!(std::mem::size_of::<Uniforms>(), 1888);
     }
 
     #[test]
@@ -1865,6 +1916,7 @@ mod tests {
             steps: 256,
             density: 1.0,
             opacity: vec![1.0f32; 256].into(),
+            iso: 0.5,
         };
         let half = [1.0, 1.0, 1.0];
         // World position of that voxel's centre.
@@ -1935,12 +1987,14 @@ mod tests {
         );
         // West of the first texel centre wraps round to the end.
         assert!((g.texel(GlobeGeom::world(-5.0, 0.0, 0.5))[0] - 35.0).abs() < 1e-4);
+        let data_arc: Arc<[f32]> = data.into();
         let content = SceneContent::Volume {
-            vol: Volume3D::new(nx as u32, ny as u32, nz as u32, data.into(), 1),
+            vol: Volume3D::new(nx as u32, ny as u32, nz as u32, Arc::clone(&data_arc), 1),
             mode: VolumeMode::Mip,
             steps: 512,
             density: 1.0,
             opacity: vec![1.0f32; 256].into(),
+            iso: 0.5,
         };
         let camera = OrbitCamera::default();
         let input = |crop: [[f32; 2]; 3]| PickInput {
@@ -1963,6 +2017,24 @@ mod tests {
         // sample is picked, below the top level.
         let hit = Vec3::from(pick(&input([[0.0, 1.0], [0.0, 1.0], [0.0, 0.5]])).unwrap());
         assert!(hit.length() < 0.55, "{}", hit.length());
+        // An isosurface half-way between the top level and the one below
+        // is found where they meet.
+        let iso = SceneContent::Volume {
+            vol: Volume3D::new(nx as u32, ny as u32, nz as u32, Arc::clone(&data_arc), 1),
+            mode: VolumeMode::Iso,
+            steps: 512,
+            density: 1.0,
+            opacity: vec![1.0f32; 256].into(),
+            iso: 0.5,
+        };
+        let hit = Vec3::from(
+            pick(&PickInput {
+                content: &iso,
+                ..input([[0.0, 1.0]; 3])
+            })
+            .unwrap(),
+        );
+        assert!((hit.length() - 0.55).abs() < 0.01, "{}", hit.length());
         // Cutting the top half out does the same.
         let out = PickInput {
             crop_out: true,

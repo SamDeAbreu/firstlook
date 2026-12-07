@@ -96,6 +96,16 @@ pub struct OverlayRef {
     pub visible: bool,
 }
 
+/// A map's vector arrows (see [`crate::panes::Vectors`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VectorsRef {
+    pub u: String,
+    pub v: String,
+    pub visible: bool,
+    pub spacing: f32,
+    pub scale: f32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SeriesRef {
     pub dataset: usize,
@@ -126,6 +136,8 @@ pub enum PaneState {
         graticule: bool,
         lock_aspect: bool,
         overlays: Vec<OverlayRef>,
+        #[serde(default)]
+        vectors: Option<VectorsRef>,
         linked: bool,
         #[serde(default)]
         link_view: bool,
@@ -156,6 +168,8 @@ pub enum PaneState {
         camera: OrbitCamera,
         exaggeration: f32,
         mode: VolumeMode,
+        #[serde(default)]
+        iso: Option<f64>,
         density: f32,
         steps: u32,
         curve: OpacityCurve,
@@ -354,6 +368,13 @@ impl FirstLookApp {
                         visible: o.visible,
                     })
                     .collect(),
+                vectors: m.vectors.as_ref().map(|v| VectorsRef {
+                    u: v.u.path.clone(),
+                    v: v.v.path.clone(),
+                    visible: v.visible,
+                    spacing: v.spacing,
+                    scale: v.scale,
+                }),
                 linked: e.linked,
                 link_view: m.link_view,
             }),
@@ -394,6 +415,7 @@ impl FirstLookApp {
                 camera: s.camera,
                 exaggeration: s.exaggeration,
                 mode: s.mode,
+                iso: s.iso,
                 density: s.density,
                 steps: s.steps,
                 curve: s.curve.clone(),
@@ -717,6 +739,7 @@ impl FirstLookApp {
                 graticule,
                 lock_aspect,
                 overlays,
+                vectors,
                 linked,
                 link_view,
             } => {
@@ -743,6 +766,15 @@ impl FirstLookApp {
                         last.color = o.color.clone();
                         last.visible = o.visible;
                     }
+                }
+                if let Some(r) = vectors
+                    && let (Some(u), Some(v)) = (meta.variable(&r.u), meta.variable(&r.v))
+                {
+                    let mut vec = crate::panes::Vectors::new(u.clone(), v.clone());
+                    vec.visible = r.visible;
+                    vec.spacing = r.spacing;
+                    vec.scale = r.scale;
+                    m.vectors = Some(vec);
                 }
                 (Pane::Map(Box::new(m)), *linked)
             }
@@ -775,6 +807,7 @@ impl FirstLookApp {
                 camera,
                 exaggeration,
                 mode,
+                iso,
                 density,
                 steps,
                 curve,
@@ -809,6 +842,7 @@ impl FirstLookApp {
                 s.camera = *camera;
                 s.exaggeration = *exaggeration;
                 s.mode = *mode;
+                s.iso = *iso;
                 s.density = *density;
                 s.steps = *steps;
                 s.curve = curve.clone();
@@ -992,6 +1026,7 @@ mod tests {
                     graticule: false,
                     lock_aspect: true,
                     overlays: vec![],
+                    vectors: None,
                     linked: true,
                     link_view: true,
                 },

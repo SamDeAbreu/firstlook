@@ -347,6 +347,40 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
         }
     }
 
+    // ---- Vector arrows (an eastward/northward pair). ----
+    if m.vectors.is_some() {
+        let (cx, cy) = (&m.coords[m.x_dim], &m.coords[m.y_dim]);
+        // +index runs east/north where the coordinate ascends.
+        let (de, dn) = (
+            if cx.ascending() { 1.0 } else { -1.0 },
+            if cy.ascending() { 1.0 } else { -1.0 },
+        );
+        let locate = |p: egui::Pos2| Some(mp.to_index(p));
+        let basis = |p: egui::Pos2| {
+            let i = mp.to_index(p);
+            let o = mp.to_screen(i);
+            let e = (mp.to_screen([i[0] + de, i[1]]) - o).normalized();
+            let n = (mp.to_screen([i[0], i[1] + dn]) - o).normalized();
+            Some((e, n))
+        };
+        let tiles_at = |l: u32| tiles_in(nx, ny, l, vx, vy);
+        super::vectors::draw(
+            ctx,
+            m,
+            &painter,
+            rect,
+            level,
+            overview,
+            &overview_tiles,
+            &tiles_at,
+            &super::vectors::Placement {
+                locate: &locate,
+                basis: &basis,
+            },
+            dark,
+        );
+    }
+
     // ---- Markers for picked points and areas, and section lines. ----
     let no_marks = (Vec::new(), Vec::new(), Vec::new());
     let (markers, areas, transects) = if m.show_marks {

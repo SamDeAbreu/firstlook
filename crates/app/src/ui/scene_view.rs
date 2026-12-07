@@ -85,6 +85,7 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
                 steps: s.steps,
                 density: s.density,
                 opacity: s.curve.lut(),
+                iso: s.iso_value() as f32,
             },
             SceneData::Points {
                 points, version, ..

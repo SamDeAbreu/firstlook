@@ -61,6 +61,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
             dims(ui, id, &m.cf.dims.iter().map(|d| d.dim.clone()).collect::<Vec<_>>(), &m.coords, &m.free_dims(), &m.indices, &mut actions);
             color(ui, &registry, &mut m.color, m.range);
             overlays(ui, &registry, m, &candidates);
+            vectors(ui, m, &candidates);
             view(m, &mut app.settings, ui, id, in_figure, &mut actions);
             map_info(m, ui);
         }
@@ -504,6 +505,30 @@ fn scene_controls_inner(
                         ui.selectable_value(&mut s.mode, m, m.label());
                     }
                 });
+            if s.mode == VolumeMode::Iso {
+                ui.horizontal(|ui| {
+                    ui.label("Value");
+                    let mut v = s.iso_value();
+                    let (lo, hi) = (s.range.0.min(s.range.1), s.range.0.max(s.range.1));
+                    let span = (hi - lo).abs().max(1e-30);
+                    let r = ui.add(
+                        egui::Slider::new(&mut v, lo..=hi)
+                            .clamping(egui::SliderClamping::Never)
+                            .step_by(0.0)
+                            .max_decimals(if span < 1.0 { 6 } else { 3 })
+                            .suffix(
+                                s.var
+                                    .units()
+                                    .map(|u| format!(" {u}"))
+                                    .unwrap_or_default(),
+                            ),
+                    )
+                    .on_hover_text("The surface is drawn where the data cross this value, lit, in its color on the colorbar. Where the crop cuts in, the inside (above the value) is capped and colored by value.");
+                    if r.changed() {
+                        s.iso = Some(v);
+                    }
+                });
+            }
             if s.mode == VolumeMode::Dvr {
                 ui.horizontal(|ui| {
                     ui.label("Density");
@@ -1064,6 +1089,104 @@ fn overlays(
             }
         },
     );
+}
+
+/// Vector arrows from an eastward/northward pair on the map's grid.
+fn vectors(ui: &mut Ui, m: &mut MapPane, candidates: &[firstlook_core::Variable]) {
+    // Variables on this grid (the map's own included).
+    let mut usable: Vec<&firstlook_core::Variable> = candidates
+        .iter()
+        .filter(|v| v.path == m.var.path || m.overlay_compatible(v))
+        .collect();
+    usable.sort_by(|a, b| a.path.cmp(&b.path));
+    usable.dedup_by(|a, b| a.path == b.path);
+    let on = m.vectors.is_some();
+    section(ui, "Vectors", on, |ui| {
+        let pick = |ui: &mut Ui, id: &str, label: &str, cur: &firstlook_core::Variable| {
+            let mut out = None;
+            ui.horizontal(|ui| {
+                ui.label(label);
+                egui::ComboBox::from_id_salt(id)
+                    .width(150.0)
+                    .selected_text(cur.path.trim_start_matches('/'))
+                    .show_ui(ui, |ui| {
+                        for v in &usable {
+                            if ui
+                                .selectable_label(
+                                    v.path == cur.path,
+                                    v.path.trim_start_matches('/'),
+                                )
+                                .clicked()
+                            {
+                                out = Some((*v).clone());
+                            }
+                        }
+                    });
+            });
+            out
+        };
+        match &mut m.vectors {
+            Some(vec) => {
+                let mut remove = false;
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut vec.visible, "Show arrows");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icons::small(ui, Icon::Close, "Remove the arrows").clicked() {
+                            remove = true;
+                        }
+                    });
+                });
+                if let Some(u) = pick(ui, "vec_u", "East (u)", &vec.u) {
+                    vec.u = u;
+                    vec.ref_speed = None;
+                }
+                if let Some(v) = pick(ui, "vec_v", "North (v)", &vec.v) {
+                    vec.v = v;
+                    vec.ref_speed = None;
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Spacing");
+                    ui.add(egui::Slider::new(&mut vec.spacing, 12.0..=96.0).suffix(" pt"));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Length");
+                    ui.add(egui::Slider::new(&mut vec.scale, 0.1..=10.0).logarithmic(true))
+                        .on_hover_text("Arrow length relative to the automatic scale, where a high speed of the field (its 90th percentile) is as long as the spacing");
+                });
+                if remove {
+                    m.vectors = None;
+                }
+            }
+            None => {
+                let pair = crate::panes::vector_pair(&usable, Some(&m.var.path));
+                let text = match pair {
+                    Some((u, v)) => format!("Add arrows: {} and {}", u.name, v.name),
+                    None => "Add arrows…".to_string(),
+                };
+                if ui
+                    .button(text)
+                    .on_hover_text("Draw arrows from an eastward (u) and a northward (v) component on this grid, e.g. wind or currents. Pick the two variables after adding.")
+                    .clicked()
+                {
+                    let (u, v) = match pair {
+                        Some((u, v)) => (u.clone(), v.clone()),
+                        None => (
+                            usable.first().map(|v| (*v).clone()).unwrap_or_else(|| m.var.clone()),
+                            usable.get(1).map(|v| (*v).clone()).unwrap_or_else(|| m.var.clone()),
+                        ),
+                    };
+                    m.vectors = Some(crate::panes::Vectors::new(u, v));
+                }
+                ui.label(
+                    RichText::new(
+                        "Arrows of a vector field, drawn over the map on any projection.",
+                    )
+                    .weak()
+                    .small(),
+                );
+            }
+        }
+    });
 }
 
 fn set_projection(m: &mut MapPane, p: Option<ProjParams>) {

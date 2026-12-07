@@ -402,6 +402,50 @@ pub fn show(
         ));
     }
 
+    // ---- Vector arrows (an eastward/northward pair). ----
+    if m.vectors.is_some() {
+        let locate = |s: Pos2| index_at(&view, rect, &params, &lut, s);
+        let basis = |s: Pos2| {
+            let q = view.to_plane(rect, s);
+            let [lon, lat] = params.inverse(q[0], q[1])?;
+            let o = to_screen(params.forward(lon, lat)?);
+            // Screen displacement per degree of arc east and north (the
+            // projection's Jacobian), so foreshortening near a globe's limb
+            // bends the arrows the right way.
+            let d = 0.05;
+            let coslat = lat.to_radians().cos().max(1e-6) as f32;
+            let e = (to_screen(params.forward(lon + d, lat)?) - o) / (d as f32 * coslat);
+            // Step towards the equator near the poles, then flip back.
+            let (dl, sign) = if lat > 89.0 { (-d, -1.0) } else { (d, 1.0) };
+            let n = (to_screen(params.forward(lon, lat + dl)?) - o) * sign / d as f32;
+            (e.is_finite() && n.is_finite()).then_some((e, n))
+        };
+        let ov = overview_tiles.clone();
+        let vis = visible.clone();
+        let tiles_at = move |l: u32| {
+            if l == overview {
+                ov.clone()
+            } else {
+                vis.clone()
+            }
+        };
+        super::vectors::draw(
+            ctx,
+            m,
+            &painter,
+            rect,
+            level,
+            overview,
+            &overview_tiles,
+            &tiles_at,
+            &super::vectors::Placement {
+                locate: &locate,
+                basis: &basis,
+            },
+            dark,
+        );
+    }
+
     // ---- Markers for picked points and areas. ----
     let cell_lonlat = |ix: f64, iy: f64| -> Option<[f64; 2]> {
         Some([

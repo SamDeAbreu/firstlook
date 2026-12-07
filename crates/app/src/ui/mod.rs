@@ -22,6 +22,7 @@ pub(crate) mod scene_view;
 pub(crate) mod tools;
 mod top_bar;
 mod tree;
+pub(crate) mod vectors;
 pub(crate) mod widgets;
 
 use crate::FirstLookApp;
