@@ -21,6 +21,12 @@ pub fn show(app: &mut FirstLookApp, ctx: &egui::Context) {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("FirstLook").size(20.0).strong());
                     ui.label(format!("Version {}  ·  MIT OR Apache-2.0", crate::VERSION));
+                    ui.weak(format!(
+                        "Build {}  ·  protocol {}",
+                        firstlook_protocol::BUILD,
+                        firstlook_protocol::PROTOCOL_VERSION
+                    ))
+                    .on_hover_text("The code this copy was built from. The agent on a remote machine must be the same build; FirstLook offers to update it when it is not.");
                 });
             });
             ui.label("A fast viewer for NetCDF and HDF5 data, on your machine or on a remote cluster.");

@@ -338,7 +338,10 @@ mod tests {
 
     #[test]
     fn version_string_names_the_protocol() {
-        assert!(crate::VERSION_STRING.ends_with(&format!(" protocol {}", crate::PROTOCOL_VERSION)));
+        assert!(
+            crate::VERSION_STRING
+                .contains(&format!(" protocol {} build ", crate::PROTOCOL_VERSION))
+        );
     }
 
     use super::*;

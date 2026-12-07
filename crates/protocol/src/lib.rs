@@ -60,11 +60,20 @@ pub fn skip_to_marker(r: &mut dyn std::io::Read) -> std::io::Result<String> {
 /// Protocol version. Client and agent refuse to talk across versions.
 pub const PROTOCOL_VERSION: u32 = 7;
 
-/// What `firstlook --version` prints after the program name: the release
-/// and the protocol, so the client can tell whether an installed agent can
-/// talk to it before starting it. Keep the number in step with
-/// [`PROTOCOL_VERSION`] (a test checks).
-pub const VERSION_STRING: &str = concat!(env!("CARGO_PKG_VERSION"), " protocol 7");
+/// What `firstlook --version` prints after the program name: the release,
+/// the protocol and the build (git commit), so the client can tell whether
+/// an installed agent is exactly its own before starting it. An agent from
+/// other code (even with the same protocol) is offered for replacement, so
+/// app and agent never disagree about what a request means. Keep the
+/// number in step with [`PROTOCOL_VERSION`] (a test checks).
+pub const VERSION_STRING: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " protocol 7 build ",
+    env!("FIRSTLOOK_BUILD")
+);
+
+/// The build (short git commit) this program was made from, or `unknown`.
+pub const BUILD: &str = env!("FIRSTLOOK_BUILD");
 
 pub use firstlook_core::VERSION as FIRSTLOOK_VERSION;
 

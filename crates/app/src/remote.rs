@@ -239,7 +239,15 @@ fn run(c: Arc<RemoteConn>, ctx: egui::Context) {
                     set(&c, ConnState::Failed(why), &ctx);
                     return;
                 }
+                // The agent's own last words, when it crashed or was killed.
+                let reason = match launch::agent_exit_reason(&lines) {
+                    Some(why) => format!("{reason}: {why}"),
+                    None => reason,
+                };
                 log::warn!("{}: {reason}", c.profile.target);
+                for l in lines.iter().rev().take(10).rev() {
+                    log::warn!("{}: agent: {l}", c.profile.target);
+                }
                 attempt = 1;
                 retry(&c, &ctx, reason, attempt);
             }

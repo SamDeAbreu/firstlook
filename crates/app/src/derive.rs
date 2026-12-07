@@ -759,6 +759,12 @@ impl FirstLookApp {
                         f.late_mismatch = Some((f.expr.clone(), m));
                         f.align_ok = false;
                         f.error = None;
+                    } else if let Some(why) = e.strip_prefix("connection lost: ") {
+                        // Nothing changed on the agent: say so, and that
+                        // Apply can be pressed again once reconnected.
+                        f.error = Some(format!(
+                            "The connection to the remote machine dropped ({why}), so the change was not applied. Press Apply again once it has reconnected (the status bar shows when)."
+                        ));
                     } else {
                         f.error = Some(e);
                     }

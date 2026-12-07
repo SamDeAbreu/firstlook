@@ -273,6 +273,38 @@ pub fn explain_disconnect(lines: &[String]) -> Option<String> {
     None
 }
 
+/// Why the agent itself stopped, from its last stderr lines (its own crash
+/// message, or the kernel's or Slurm's when it was killed), if it says.
+pub fn agent_exit_reason(lines: &[String]) -> Option<String> {
+    for l in lines.iter().rev().take(40) {
+        let low = l.to_lowercase();
+        if low.contains("overflowed its stack") {
+            return Some("the agent crashed (stack overflow)".into());
+        }
+        if low.contains("panicked at") {
+            return Some(format!("the agent crashed: {}", l.trim()));
+        }
+        if low.contains("oom")
+            || low.contains("out of memory")
+            || low.contains("memory allocation of")
+        {
+            return Some(
+                "the agent ran out of memory (ask Slurm for more with --mem, or lower the agent cache)".into(),
+            );
+        }
+        if low.contains("segmentation fault") {
+            return Some("the agent crashed (segmentation fault)".into());
+        }
+        if low.ends_with("killed") || low.contains(" killed ") {
+            return Some(format!(
+                "the agent was killed, often for using too much memory: {}",
+                l.trim()
+            ));
+        }
+    }
+    None
+}
+
 /// A started agent: the protocol session plus its SSH channel's stderr.
 pub struct Launched {
     pub session: Arc<Session>,
@@ -412,6 +444,32 @@ mod tests {
         let p = parse_probe("Linux\naarch64\nnone\nnoslurm\n").unwrap();
         assert!(p.version.is_none() && !p.has_slurm);
         assert!(parse_probe("garbage").is_none());
+    }
+
+    #[test]
+    fn agent_exit_reasons() {
+        let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(
+            agent_exit_reason(&l(&[
+                "[INFO] serving",
+                "thread 'agent-worker-1' panicked at crates/core/src/x.rs:1:2:"
+            ]))
+            .unwrap()
+            .contains("crashed")
+        );
+        assert!(
+            agent_exit_reason(&l(&[
+                "slurmstepd: error: Detected 1 oom_kill event in StepId=1.0"
+            ]))
+            .unwrap()
+            .contains("memory")
+        );
+        assert!(
+            agent_exit_reason(&l(&["bash: line 1: 1234 Killed  firstlook agent --stdio"]))
+                .unwrap()
+                .contains("killed")
+        );
+        assert!(agent_exit_reason(&l(&["[INFO] agent: serving"])).is_none());
     }
 
     #[test]
