@@ -44,6 +44,34 @@ pub fn card(
     registry: &ColormapRegistry,
     r: &HoverReadout,
 ) {
+    let swatch = r.value.map(|v| {
+        let norm = super::colorbar::norm_of(p);
+        let cm = registry.get(registry.index_of(&p.color.cmap).unwrap_or(0));
+        let [cr, cg, cb] = cm.sample(norm.apply(v) as f32, p.color.reversed);
+        Color32::from_rgb(cr, cg, cb)
+    });
+    card_with(
+        ui,
+        canvas,
+        pointer,
+        p.var.display_name(),
+        p.var.units().unwrap_or(""),
+        swatch,
+        r,
+    );
+}
+
+/// The hover card: a title, the value with its color and units, and the
+/// coordinates.
+pub fn card_with(
+    ui: &Ui,
+    canvas: Rect,
+    pointer: Pos2,
+    title: &str,
+    units: &str,
+    swatch_color: Option<Color32>,
+    r: &HoverReadout,
+) {
     let dark = ui.visuals().dark_mode;
     let painter = ui.ctx().layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,
@@ -53,17 +81,9 @@ pub fn card(
     let strong = ui.visuals().strong_text_color();
     let weak = ui.visuals().weak_text_color();
 
-    let title = painter.layout_no_wrap(
-        p.var.display_name().to_string(),
-        FontId::proportional(12.0),
-        strong,
-    );
+    let title = painter.layout_no_wrap(title.to_string(), FontId::proportional(12.0), strong);
     let value = painter.layout_no_wrap(r.value_text.clone(), FontId::proportional(19.0), strong);
-    let units = painter.layout_no_wrap(
-        p.var.units().unwrap_or("").to_string(),
-        FontId::proportional(15.0),
-        weak,
-    );
+    let units = painter.layout_no_wrap(units.to_string(), FontId::proportional(15.0), weak);
     let mut coord_job = egui::text::LayoutJob::default();
     for (k, (name, val)) in r.coords.iter().enumerate() {
         if k > 0 {
@@ -125,12 +145,9 @@ pub fn card(
         pos2(card.left() + pad, y + value.size().y / 2.0 - swatch / 2.0),
         vec2(swatch, swatch),
     );
-    match r.value {
-        Some(v) => {
-            let norm = super::colorbar::norm_of(p);
-            let cm = registry.get(registry.index_of(&p.color.cmap).unwrap_or(0));
-            let [cr, cg, cb] = cm.sample(norm.apply(v) as f32, p.color.reversed);
-            painter.rect_filled(sw, 2.0, Color32::from_rgb(cr, cg, cb));
+    match swatch_color {
+        Some(c) => {
+            painter.rect_filled(sw, 2.0, c);
         }
         None => {
             painter.rect_stroke(sw, 2.0, Stroke::new(1.0, weak), egui::StrokeKind::Inside);

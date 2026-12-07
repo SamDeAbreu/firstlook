@@ -21,6 +21,8 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
         vec2(w, rect.bottom() - top),
     );
     let mut open: Option<String> = None;
+    #[allow(unused_mut)]
+    let mut restore = false;
     ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
         ui.vertical_centered(|ui| {
             icons::inline(ui, Icon::Logo, 76.0, ui.visuals().strong_text_color());
@@ -78,6 +80,42 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
                 );
             }
             ui.add_space(24.0);
+            #[cfg(not(target_arch = "wasm32"))]
+            if app.pending_view.is_none()
+                && let Some(v) = &app.last_session
+            {
+                let files: Vec<String> =
+                    v.datasets.iter().map(|d| describe(&d.location).0).collect();
+                let plots = v
+                    .panes
+                    .iter()
+                    .filter(|p| !matches!(p, crate::view::PaneState::Empty))
+                    .count();
+                let what = format!(
+                    "{} · {}",
+                    files.join(", "),
+                    match plots {
+                        0 => "no plots".to_string(),
+                        1 => "1 plot".to_string(),
+                        n => format!("{n} plots"),
+                    }
+                );
+                let (row, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
+                if card(
+                    ui,
+                    row,
+                    Icon::Recent,
+                    "Restore last session",
+                    &what,
+                    "the files, plots and their settings",
+                )
+                .clicked()
+                {
+                    restore = true;
+                }
+                ui.add_space(16.0);
+            }
             if !app.settings.recent.is_empty() {
                 open = recent(ui, &app.settings.recent);
             }
@@ -85,6 +123,9 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
     });
     if let Some(p) = open {
         app.open_path(PathBuf::from(p));
+    }
+    if restore {
+        app.restore_last_session();
     }
 }
 

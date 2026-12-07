@@ -142,6 +142,17 @@ fn view_items(app: &mut FirstLookApp, ui: &mut Ui) {
         }
     }
     ui.menu_button("Recent", |ui| recent_items(app, ui));
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.last_session.is_some()
+        && app.pending_view.is_none()
+        && ui
+            .button("Restore last session")
+            .on_hover_text("Open again the files, plots and settings that were open when FirstLook last closed")
+            .clicked()
+    {
+        app.restore_last_session();
+        ui.close();
+    }
     ui.separator();
     ui.menu_button("Share session", |ui| share_items(app, ui));
     #[cfg(not(target_arch = "wasm32"))]

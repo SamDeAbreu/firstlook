@@ -163,8 +163,27 @@ pub struct PickInput<'a> {
 }
 
 pub fn pick(p: &PickInput) -> Option<[f32; 3]> {
+    probe(p).map(|h| h.pos)
+}
+
+/// What is under the pointer: where [`pick`] lands, and the data value
+/// there when that is a sample of the data (not the Earth or empty space).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Probe {
+    pub pos: [f32; 3],
+    pub value: Option<f32>,
+}
+
+fn hit(w: Vec3, value: Option<f32>) -> Option<Probe> {
+    Some(Probe {
+        pos: w.into(),
+        value,
+    })
+}
+
+pub fn probe(p: &PickInput) -> Option<Probe> {
     if let (Some(g), SceneContent::Volume { .. }) = (p.globe, p.content) {
-        return pick_globe(p, &g);
+        return probe_globe(p, &g);
     }
     let (o, d) = p.camera.ray(p.aspect, p.ndc);
     let (lo, hi) = crop_box(p.half, p.crop);
@@ -191,7 +210,7 @@ pub fn pick(p: &PickInput) -> Option<[f32; 3]> {
                 v.is_finite().then_some(v)
             };
             let mut alpha = 0.0f32;
-            let mut best: Option<(f32, Vec3)> = None;
+            let mut best: Option<(f32, Vec3, f32)> = None;
             for k in 0..n {
                 let w = o + d * (t0 + (k as f32 + 0.5) * dt);
                 let Some(v) = sample(w) else { continue };
@@ -207,23 +226,23 @@ pub fn pick(p: &PickInput) -> Option<[f32; 3]> {
                         alpha += (1.0 - alpha) * s;
                         // Half-way to opaque: what the eye sees there.
                         if alpha > 0.5 {
-                            return Some(w.into());
+                            return hit(w, Some(v));
                         }
                     }
                     VolumeMode::Mip | VolumeMode::Average => {
                         if best.is_none_or(|b| t > b.0) {
-                            best = Some((t, w));
+                            best = Some((t, w, v));
                         }
                     }
                     VolumeMode::MinIp => {
                         if best.is_none_or(|b| t < b.0) {
-                            best = Some((t, w));
+                            best = Some((t, w, v));
                         }
                     }
                 }
             }
-            best.map(|b| b.1.into())
-                .or_else(|| Some((o + d * (t0 + t1) / 2.0).into()))
+            best.and_then(|b| hit(b.1, Some(b.2)))
+                .or_else(|| hit(o + d * (t0 + t1) / 2.0, None))
         }
         SceneContent::Surface { grid } => {
             let (t0, t1) = slab(o, d, lo, hi)?;
@@ -231,6 +250,16 @@ pub fn pick(p: &PickInput) -> Option<[f32; 3]> {
             if w < 2 || gh < 2 {
                 return None;
             }
+            let value = |p3: Vec3| -> Option<f32> {
+                let fi = (p3.x / (2.0 * h.x) + 0.5) * (w - 1) as f32;
+                let fj = (0.5 - p3.z / (2.0 * h.z)) * (gh - 1) as f32;
+                let (i, j) = (fi.round() as isize, fj.round() as isize);
+                if i < 0 || j < 0 || i >= w as isize || j >= gh as isize {
+                    return None;
+                }
+                let v = grid.data[j as usize * w + i as usize];
+                v.is_finite().then_some(v)
+            };
             let height = |p3: Vec3| -> Option<f32> {
                 let fi = (p3.x / (2.0 * h.x) + 0.5) * (w - 1) as f32;
                 let fj = (0.5 - p3.z / (2.0 * h.z)) * (gh - 1) as f32;
@@ -254,11 +283,11 @@ pub fn pick(p: &PickInput) -> Option<[f32; 3]> {
                 let above = q.y - y;
                 if above <= 0.0 {
                     // Between the last point above and this one.
-                    let hit = match prev {
+                    let at = match prev {
                         Some((pq, pa)) if pa > 0.0 => pq + (q - pq) * (pa / (pa - above)),
                         _ => q,
                     };
-                    return Some(hit.into());
+                    return hit(at, value(at).or_else(|| value(q)));
                 }
                 prev = Some((q, above));
             }
@@ -266,7 +295,7 @@ pub fn pick(p: &PickInput) -> Option<[f32; 3]> {
         }
         SceneContent::Points { points, .. } => {
             // The point closest to the ray (in front of the camera).
-            let mut best: Option<(f32, Vec3)> = None;
+            let mut best: Option<(f32, Vec3, f32)> = None;
             for pt in points.iter() {
                 let w = Vec3::new(pt[0], pt[1], pt[2]);
                 let t = (w - o).dot(d);
@@ -275,17 +304,18 @@ pub fn pick(p: &PickInput) -> Option<[f32; 3]> {
                 }
                 let dist = (o + d * t - w).length() / t;
                 if best.is_none_or(|b| dist < b.0) {
-                    best = Some((dist, w));
+                    best = Some((dist, w, pt[3]));
                 }
             }
-            best.filter(|b| b.0 < 0.02).map(|b| b.1.into())
+            best.filter(|b| b.0 < 0.02)
+                .and_then(|b| hit(b.1, Some(b.2)))
         }
     }
 }
 
 /// [`pick`] for a volume on the globe: the same march as the shader, ending
 /// on the Earth's surface when nothing in front of it shows.
-fn pick_globe(p: &PickInput, g: &GlobeGeom) -> Option<[f32; 3]> {
+fn probe_globe(p: &PickInput, g: &GlobeGeom) -> Option<Probe> {
     let SceneContent::Volume {
         vol,
         mode,
@@ -342,7 +372,7 @@ fn pick_globe(p: &PickInput, g: &GlobeGeom) -> Option<[f32; 3]> {
         v.is_finite().then_some(v)
     };
     let mut alpha = 0.0f32;
-    let mut best: Option<(f32, Vec3)> = None;
+    let mut best: Option<(f32, Vec3, f32)> = None;
     for k in 0..n {
         let w = o + d * (start + (k as f32 + 0.5) * dt);
         let Some(v) = sample(w) else { continue };
@@ -356,24 +386,24 @@ fn pick_globe(p: &PickInput, g: &GlobeGeom) -> Option<[f32; 3]> {
                 let a = opacity.get(x).copied().unwrap_or(0.0).clamp(0.0, 0.999);
                 alpha += (1.0 - alpha) * (1.0 - (1.0 - a).powf(density * unit * 100.0));
                 if alpha > 0.5 {
-                    return Some(w.into());
+                    return hit(w, Some(v));
                 }
             }
             VolumeMode::Mip | VolumeMode::Average => {
                 if best.is_none_or(|b| t > b.0) {
-                    best = Some((t, w));
+                    best = Some((t, w, v));
                 }
             }
             VolumeMode::MinIp => {
                 if best.is_none_or(|b| t < b.0) {
-                    best = Some((t, w));
+                    best = Some((t, w, v));
                 }
             }
         }
     }
-    best.map(|b| b.1.into())
-        .or_else(|| core.map(|(c, _)| (o + d * c).into()))
-        .or_else(|| Some((o + d * start).into()))
+    best.and_then(|b| hit(b.1, Some(b.2)))
+        .or_else(|| core.and_then(|(c, _)| hit(o + d * c, None)))
+        .or_else(|| hit(o + d * start, None))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]

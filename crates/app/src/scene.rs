@@ -117,6 +117,9 @@ pub struct ScenePane {
     pub var: Variable,
     pub cf: VarCf,
     pub coords: Vec<Coord>,
+    /// Whether `coords` holds the values read from the file; until then
+    /// the data is not read (which way an axis runs decides its order).
+    pub coords_loaded: bool,
     pub kind: SceneKind,
     /// Dimensions drawn along world x (east), depth (north) and up.
     pub x_dim: usize,
@@ -231,6 +234,7 @@ impl ScenePane {
             var: var.clone(),
             cf,
             coords,
+            coords_loaded: false,
             kind,
             x_dim,
             y_dim,
@@ -491,8 +495,13 @@ impl ScenePane {
 
     /// The camera's turning point in data coordinates (east, north, up).
     pub fn target_coords(&self) -> [Option<f64>; 3] {
+        self.coords_at(self.camera.target)
+    }
+
+    /// Data coordinates (x, y and the vertical) of world point `t`.
+    pub fn coords_at(&self, t: [f32; 3]) -> [Option<f64>; 3] {
         if let Some(g) = self.globe_geom() {
-            let (lon, lat, r) = GlobeGeom::coords(self.camera.target);
+            let (lon, lat, r) = GlobeGeom::coords(t);
             let f = (r - g.r_in) / (g.r_out - g.r_in);
             return [
                 Some(lon),
@@ -504,7 +513,6 @@ impl ScenePane {
             ];
         }
         let h = self.half();
-        let t = self.camera.target;
         let fr = [
             t[0] / (2.0 * h[0]) + 0.5,
             0.5 - t[2] / (2.0 * h[2]),

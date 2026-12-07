@@ -91,6 +91,8 @@ impl Default for Settings {
 }
 
 const SETTINGS_KEY: &str = "firstlook-settings";
+/// The view open when FirstLook last closed (JSON), offered on the start page.
+const SESSION_KEY: &str = "firstlook-session";
 const MAX_RECENT: usize = 12;
 
 /// What a save dialog's path is for.
@@ -390,6 +392,11 @@ pub struct FirstLookApp {
     pub(crate) annotations: Vec<annotations::Annotation>,
     /// A view being restored (waiting for its files).
     pub(crate) pending_view: Option<view::PendingView>,
+    /// The view open when FirstLook last closed, until restored or replaced.
+    pub(crate) last_session: Option<view::ViewState>,
+    /// Whether a file has been open in this run (from then on the session
+    /// saved is this run's, even when everything is closed again).
+    pub(crate) session_started: bool,
     /// Undo histories of View and Figure mode, and when they were checked.
     pub(crate) view_history: undo::History<view::ViewState>,
     pub(crate) figure_history: undo::History<figure::file::FigureFile>,
@@ -558,6 +565,13 @@ impl FirstLookApp {
             maximized: None,
             annotations: Vec::new(),
             pending_view: None,
+            last_session: cc
+                .storage
+                .and_then(|s| s.get_string(SESSION_KEY))
+                .filter(|t| !t.is_empty())
+                .and_then(|t| view::ViewState::from_json(&t).ok())
+                .filter(|v| !v.datasets.is_empty()),
+            session_started: false,
             view_history: Default::default(),
             figure_history: Default::default(),
             figure_tabs: vec![figure::tabs::FigureTab::new("Figure 1".into())],
@@ -993,6 +1007,7 @@ impl FirstLookApp {
             m.color.clone(),
         );
         s.coords = m.coords.clone();
+        s.coords_loaded = m.coords_loaded;
         if let Some(e) = self.panes.get_mut(&pane) {
             e.pane = Pane::Scene(Box::new(s));
         }
@@ -1077,6 +1092,13 @@ impl FirstLookApp {
                 self.load_map_coords(pane);
             }
             _ => {}
+        }
+    }
+
+    /// Bring back the view open when FirstLook last closed.
+    pub(crate) fn restore_last_session(&mut self) {
+        if let Some(v) = self.last_session.take() {
+            self.apply_view(v);
         }
     }
 
@@ -1249,6 +1271,7 @@ impl FirstLookApp {
                             s.color.clone(),
                         );
                         n.coords = s.coords.clone();
+                        n.coords_loaded = s.coords_loaded;
                         n.camera = s.camera;
                         n.link_view = s.link_view;
                         n.keep_aspect = s.keep_aspect;
@@ -1624,6 +1647,11 @@ impl FirstLookApp {
                 continue;
             };
             let key = s.wanted_key();
+            // Not before the coordinates are known: they decide the order.
+            if !s.coords_loaded && s.kind != scene::SceneKind::Points {
+                s.loading = Some(key);
+                continue;
+            }
             // 1. The wanted step.
             if s.data_key.as_ref() != Some(&key) {
                 if let Some(step) = self.scene_cache.get(&key) {
@@ -2175,6 +2203,7 @@ impl FirstLookApp {
                                 open_ms,
                             });
                             self.remember_recent(&path.to_string_lossy());
+                            self.session_started = true;
                             let focused_empty = matches!(
                                 self.focused_pane().map(|e| &e.pane),
                                 Some(Pane::Empty) | None
@@ -2227,7 +2256,10 @@ impl FirstLookApp {
                             m.needs_fit = !std::mem::take(&mut m.keep_view);
                         }
                         Some(Pane::Mesh(m)) if m.var.path == var => m.coords = coords,
-                        Some(Pane::Scene(s)) if s.var.path == var => s.coords = coords,
+                        Some(Pane::Scene(s)) if s.var.path == var => {
+                            s.coords = coords;
+                            s.coords_loaded = true;
+                        }
                         _ => {}
                     }
                     self.adopt_time(pane);
@@ -4132,11 +4164,30 @@ fn is_bounds_var(meta: &DatasetMeta, v: &Variable) -> bool {
 impl eframe::App for FirstLookApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, SETTINGS_KEY, &self.settings);
+        // The session: what is open now, once anything has been opened in
+        // this run (until then the last one stays, to be restored).
+        if !self.datasets.is_empty() {
+            self.session_started = true;
+        }
+        if self.session_started {
+            let text = if self.datasets.is_empty() {
+                String::new()
+            } else {
+                self.capture_view().to_json()
+            };
+            storage.set_string(SESSION_KEY, text);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let started = Instant::now();
+        // Wake now and then while idle, so the session is saved even if
+        // FirstLook is killed rather than closed (eframe saves every 30 s,
+        // but only on a frame).
+        if self.session_started || !self.datasets.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(31));
+        }
         self.check_mode_focus();
         self.handle_messages();
         self.poll_view();

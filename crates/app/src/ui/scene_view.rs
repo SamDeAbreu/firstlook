@@ -94,30 +94,36 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
                 size_px: s.point_size * ppp,
             },
         };
+        // Hover: the value and coordinates under the pointer.
+        if !ctx.print
+            && ctx.settings.show_hover_card
+            && !resp.dragged()
+            && let Some(ptr) = resp.hover_pos()
+            && let Some(h) = firstlook_render::probe(&pick_input(s, rect, ptr, &content, globe))
+        {
+            let readout = readout(s, &h, globe);
+            let swatch = readout.value.and_then(|v| {
+                let i = ctx.colormaps.index_of(&s.color.cmap)?;
+                let t = scene_norm(s).apply(v) as f32;
+                let [r, g, b] = ctx.colormaps.get(i).sample(t, s.color.reversed);
+                Some(egui::Color32::from_rgb(r, g, b))
+            });
+            super::hover::card_with(
+                ui,
+                rect,
+                ptr,
+                s.var.display_name(),
+                s.var.units().unwrap_or(""),
+                swatch,
+                &readout,
+            );
+            *ctx.hover = Some(readout);
+        }
         // Double-click: turn around the point under the pointer.
         if resp.double_clicked()
             && let Some(ptr) = resp.interact_pointer_pos()
         {
-            let hit = firstlook_render::pick(&firstlook_render::PickInput {
-                camera: s.camera,
-                aspect: rect.width() / rect.height().max(1.0),
-                ndc: [
-                    (ptr.x - rect.center().x) / (rect.width() / 2.0),
-                    (rect.center().y - ptr.y) / (rect.height() / 2.0),
-                ],
-                half: s.half(),
-                crop: s.crop,
-                norm: Norm {
-                    kind: s.color.norm,
-                    vmin: s.range.0,
-                    vmax: s.range.1,
-                    linthresh: s.color.linthresh,
-                    levels: s.color.levels,
-                },
-                reversed: s.color.reversed,
-                content: &content,
-                globe,
-            });
+            let hit = firstlook_render::pick(&pick_input(s, rect, ptr, &content, globe));
             if let Some(t) = hit {
                 // Keep the eye where it is: only what it turns around moves.
                 let eye = s.camera.eye();
@@ -340,6 +346,96 @@ fn behind_the_globe(eye: [f32; 3], w: [f32; 3]) -> bool {
     }
     let t = -b - disc.sqrt();
     t > 0.0 && t < len
+}
+
+
+fn scene_norm(s: &ScenePane) -> Norm {
+    Norm {
+        kind: s.color.norm,
+        vmin: s.range.0,
+        vmax: s.range.1,
+        linthresh: s.color.linthresh,
+        levels: s.color.levels,
+    }
+}
+
+/// The ray through screen point `ptr` of the view in `rect`.
+fn pick_input<'a>(
+    s: &ScenePane,
+    rect: Rect,
+    ptr: egui::Pos2,
+    content: &'a SceneContent,
+    globe: Option<firstlook_render::GlobeGeom>,
+) -> firstlook_render::PickInput<'a> {
+    firstlook_render::PickInput {
+        camera: s.camera,
+        aspect: rect.width() / rect.height().max(1.0),
+        ndc: [
+            (ptr.x - rect.center().x) / (rect.width() / 2.0),
+            (rect.center().y - ptr.y) / (rect.height() / 2.0),
+        ],
+        half: s.half(),
+        crop: s.crop,
+        norm: scene_norm(s),
+        reversed: s.color.reversed,
+        content,
+        globe,
+    }
+}
+
+/// The hover card's contents for what is under the pointer.
+fn readout(
+    s: &ScenePane,
+    h: &firstlook_render::Probe,
+    globe: Option<firstlook_render::GlobeGeom>,
+) -> crate::HoverReadout {
+    let mut at = s.coords_at(h.pos);
+    // On the globe, nothing drawn in front: the pointer is on the Earth.
+    let r = (h.pos[0] * h.pos[0] + h.pos[1] * h.pos[1] + h.pos[2] * h.pos[2]).sqrt();
+    let on_earth = h.value.is_none() && globe.is_some_and(|g| r <= g.r_in * 1.001);
+    if on_earth {
+        at[2] = None;
+    }
+    let mut coords = Vec::new();
+    // The drawn axes: x and y, and the vertical where there is one.
+    let axes = match s.kind {
+        SceneKind::Surface => 2,
+        _ => 3,
+    };
+    for (k, v) in at.iter().enumerate().take(axes) {
+        let Some(v) = *v else { continue };
+        let dim = match k {
+            0 => Some(s.x_dim),
+            1 => Some(s.y_dim),
+            _ => s.z_dim,
+        };
+        let text = match dim.and_then(|d| s.coords.get(d)) {
+            Some(c) if s.points.is_none() => super::axes::format_coord(c, v, true),
+            _ => format_data_value(v),
+        };
+        coords.push((s.axis_name(k), text));
+    }
+    // The other dimensions at their current step (time, …).
+    if s.points.is_none() {
+        for d in s.free_dims() {
+            if let (Some(c), Some(&i)) = (s.coords.get(d), s.indices.get(d)) {
+                coords.push((
+                    c.dim.dim.clone(),
+                    super::axes::format_coord(c, c.value(i), true),
+                ));
+            }
+        }
+    }
+    let value = h.value.map(|v| v as f64).filter(|v| v.is_finite());
+    crate::HoverReadout {
+        value,
+        value_text: match value {
+            Some(v) => format_data_value(v),
+            None if on_earth => "the Earth's surface".into(),
+            None => "nothing drawn here".into(),
+        },
+        coords,
+    }
 }
 
 #[cfg(test)]
