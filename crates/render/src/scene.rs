@@ -749,6 +749,8 @@ pub struct SceneRenderer {
     bbox: wgpu::RenderPipeline,
     core: wgpu::RenderPipeline,
     coast: wgpu::RenderPipeline,
+    /// Faint coastlines on the top of the shell.
+    coast_top: wgpu::RenderPipeline,
     /// Coastline segments as (longitude, latitude) pairs.
     coast_lines: wgpu::Buffer,
     coast_count: u32,
@@ -1000,6 +1002,21 @@ impl SceneRenderer {
             COLOR_FORMAT,
             depth(false, wgpu::CompareFunction::Always),
         );
+        let coast_top = pipeline(
+            "scene globe coastlines on top",
+            &simple_layout,
+            &shader,
+            "vs_coast_top",
+            "fs_coast_top",
+            &[Some(wgpu::VertexBufferLayout {
+                array_stride: 8,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &coast_attrs,
+            })],
+            wgpu::PrimitiveTopology::LineList,
+            COLOR_FORMAT,
+            depth(false, wgpu::CompareFunction::Always),
+        );
         let segments = coast_segments();
         let coast_lines = {
             use wgpu::util::DeviceExt;
@@ -1084,6 +1101,7 @@ impl SceneRenderer {
             bbox,
             core,
             coast,
+            coast_top,
             coast_lines,
             coast_count: segments.len() as u32,
             blit,
@@ -1535,6 +1553,12 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
                 pass.set_pipeline(&r.volume);
                 pass.set_bind_group(1, bind, &[]);
                 pass.draw(0..3, 0..1);
+                // Faint coastlines on top, to show which way the Earth faces.
+                if globe.is_some() && self.box_color[3] > 0.0 && r.coast_count > 0 {
+                    pass.set_pipeline(&r.coast_top);
+                    pass.set_vertex_buffer(0, r.coast_lines.slice(..));
+                    pass.draw(0..r.coast_count, 0..1);
+                }
             }
             (SceneContent::Points { .. }, Some(DataRes::Points { buffer, count, .. }))
                 if *count > 0 =>

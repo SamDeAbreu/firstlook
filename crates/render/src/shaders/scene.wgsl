@@ -443,6 +443,37 @@ fn fs_coast(in: CoastOut) -> @location(0) vec4<f32> {
     return vec4<f32>(u.line_color.rgb * u.line_color.a, u.line_color.a);
 }
 
+/// The top of the kept layers: the outer surface, or lower when the crop
+/// peels layers off.
+fn shell_top() -> f32 {
+    let top = clamp(max(u.clip_lo.z, u.clip_hi.z), 0.0, 1.0);
+    return mix(u.shell.x, u.shell.y, top);
+}
+
+/// Faint coastlines on the top of the shell, drawn over the volume.
+@vertex
+fn vs_coast_top(@location(0) ll: vec2<f32>) -> CoastOut {
+    let w = globe_at(ll.x, ll.y, shell_top() * 1.003);
+    var out: CoastOut;
+    out.pos = u.view_proj * vec4<f32>(w, 1.0);
+    out.world = w;
+    return out;
+}
+
+@fragment
+fn fs_coast_top(in: CoastOut) -> @location(0) vec4<f32> {
+    if (dot(in.world, u.eye.xyz - in.world) < 0.0) {
+        discard;
+    }
+    // Only over data the crop keeps (not across a cut-away wedge or cap).
+    let below = normalize(in.world) * (shell_top() - 1.0e-4 * u.shell.y);
+    if (!globe_in_crop(globe_coords(below))) {
+        discard;
+    }
+    let a = u.line_color.a * 0.4;
+    return vec4<f32>(u.line_color.rgb * a, a);
+}
+
 @fragment
 fn fs_volume(in: FullOut) -> @location(0) vec4<f32> {
     let ndc = vec2<f32>(in.pos.x / u.viewport_w * 2.0 - 1.0, 1.0 - in.pos.y / u.viewport_h * 2.0);
