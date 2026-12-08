@@ -38,3 +38,7 @@ svg2pdf = "0.13"
 # MP4 animations: OpenH264 (built from source) and an MP4 muxer.
 openh264 = "0.9"
 mp4 = "0.14"
+
+[dev-dependencies]
+# GUI tests: drive the real app headlessly through its accessibility tree.
+egui_kittest = { version = "0.37", features = ["eframe"] }

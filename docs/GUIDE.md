@@ -106,16 +106,18 @@ Everything FirstLook does, and how. For installing it see [INSTALL.md](INSTALL.m
 
   ![The Derive dialog](screenshots/m4-derive-dialog.png)
 
-  | Operation | Details |
-  |---|---|
-  | Expressions | any formula of variables, also from other open files: `+ - * / % **`, comparisons, `and`/`or`/`not`, `where`, elementwise maths, derivatives, vector calculus and reductions (below) |
-  | Derivatives | nth-order ∂ⁿ/∂xⁿ along any dimension (longitude, latitude, time, level, …), and mixed partials such as ∂²/∂x∂t |
-  | Vector calculus | gradient components and magnitude, divergence, vertical vorticity, and any component of the 3-D curl |
-  | Statistics | mean along a dimension, optionally over a range (a base period, a band of levels); anomaly from that mean |
-  | Comparisons | difference between two variables, also from another open file (another run) |
-  | Units | conversions with presets (K → °C, Pa → hPa, kg m⁻² s⁻¹ → mm day⁻¹, m s⁻¹ → knot, …) |
+  The dialog is one formula box, starting from the variable you derived from. What a formula can do:
 
-  - **Expressions.** **+ Derive** opens on **Expression**. Write one formula, or several lines where each `name = …` defines a value used further down and the last line is the result:
+  | Kind | Examples |
+  |---|---|
+  | Arithmetic and logic | `+ - * / % **`, comparisons, `and`/`or`/`not`, `where`, elementwise maths, variables from other open files |
+  | Derivatives | `ddx(t)`, `ddy(t)`, `ddz`, `ddt`; nth-order and mixed partials: `d(t, lon, 2)`, `d(d(u, x), time)` |
+  | Vector calculus | `gradmag(t)`, `laplacian(t)`, `div(u, v)`, `vort(u, v)`, any component of `curl(u, v, w, z)` |
+  | Statistics | `mean(tas, time)`, over a base period `mean(tas, time, "1991", "2020")`; `anom(tas, time)` |
+  | Comparisons | `tas - "run2.nc":tas` (another open file, another run) |
+  | Unit conversions | `tas - 273.15` with **Units** `degC`, `psl / 100` with `hPa`, `pr * 86400` with `mm day-1` |
+
+  - **Expressions.** Write one formula, or several lines where each `name = …` defines a value used further down and the last line is the result:
 
     ```
     adv = -(u * ddx(t) + v * ddy(t))   # temperature advection
@@ -127,10 +129,12 @@ Everything FirstLook does, and how. For installing it see [INSTALL.md](INSTALL.m
     - calculus: `ddx ddy` (eastward/northward in metres on the sphere and on meshes), `ddz ddt`, `d(f, dim, n)`, `gradmag laplacian div vort curl`;
     - reductions: `mean sum std var median min max integrate` along a dimension, optionally over a coordinate range: `mean(tas, time, "1991", "2020")`. On longitude a range runs eastward from the first bound to the second and may cross the grid's seam: `mean(sst, lon, 350, 10)` is the 20° around 0°. The reduced dimension is dropped and broadcast back, so `tas - mean(tas, time)` is the anomaly (also written `anom(tas, time)`).
 
-    Dimensions are matched by name. When the inputs sit on different grids (another resolution, other times, another run's levels), the dialog says which dimensions differ and asks how to line each one up: interpolate linearly, take the nearest point, or match by index. Nothing is regridded until you tick **Line them up as chosen**. The result is on the grid of the first variable from this file with the most dimensions. Units are worked out from the inputs (and can be overridden). Derivatives inside expressions use second-order finite differences.
+    Dimensions are matched by name. When the inputs sit on different grids (another resolution, other times, another run's levels), the dialog says which dimensions differ and asks how to line each one up: interpolate linearly, take the nearest point, or match by index. Nothing is regridded until you tick **Line them up as chosen**. The result is on the grid of the first variable from this file with the most dimensions. Units are worked out from the inputs (and can be overridden under **Units**).
+  - **Accuracy.** When the formula has a derivative (`ddx`, `ddy`, `ddz`, `ddt`, `d`, `gradmag`, `laplacian`, `div`, `vort`, `curl`), an **Accuracy** row appears: **2nd order** (the default) or **4th order** finite differences, for every derivative in the formula.
+  - **Names.** **Name** can be left empty: a one-line formula names itself (`ddx(uas)` becomes `ddx_uas`, `tas - 273.15` becomes `tas_273_15`), and anything longer is `expr`. A name already in the file gets a number.
   - **On curvilinear and unstructured grids** the gradient, divergence and vorticity are least-squares fits over each cell's neighbours (second-order accurate, valid at the poles). Index "derivatives" along `nCells` or `xi_rho` are refused, because they have no meaning.
   - **Units and geometry.** Results are in physical units on the sphere: per metre with the spherical metric terms, and per day or per hour along time, counted in the file's calendar. Units are worked out from the inputs, so vorticity from winds in m s⁻¹ is in s⁻¹.
-  - **Method.** Finite differences use the true grid spacing (2nd, 4th or 6th order) and step around missing values and edges. Spectral (FFT) derivatives are offered only along periodic, uniform axes. See [docs/DERIVATIVES.md](DERIVATIVES.md).
+  - **Method.** Finite differences use the true grid spacing and step around missing values and edges. See [docs/DERIVATIVES.md](DERIVATIVES.md).
   - **Vector components** are paired automatically from `standard_name` (`eastward_wind`/`northward_wind`, …) or names (`u`/`v`, `u10`/`v10`, `uo`/`vo`).
   - **Behaves like a stored variable.** A derived variable appears in the Data panel with a ∂ mark and can be mapped, picked, averaged, linked and derived again. It is computed block by block as you look, so it works on multi-GB files. For remote files it is computed on the cluster.
   - **Plots.** Signed results open in a new pane with a diverging colormap centred on zero.
@@ -163,6 +167,7 @@ Everything FirstLook does, and how. For installing it see [INSTALL.md](INSTALL.m
 - **In a web browser** (`firstlook serve PATHS`): the same app, compiled to WebAssembly, served by FirstLook itself next to the data. Maps, globes, line plots, 3-D views and derived variables all work, computed where the files are. Only the files and directories given on the command line can be opened, the server listens on 127.0.0.1 unless told otherwise, and every request must carry the random access token in the address it prints. It needs WebGPU or WebGL 2 (any recent Chrome, Edge, Firefox or Safari). Export, views saved to files and local files are desktop-only.
 
   ![FirstLook in a browser, with a derived variable computed on the server](screenshots/m9-browser.png)
+- **File dialogs**: Open, Save and Export use the system's file dialog. On Linux that needs the desktop portal (`xdg-desktop-portal`) or `zenity`, which a cluster login node, a remote desktop or a minimal install may lack. FirstLook then opens its own file browser and says why at the top: type or paste a path, or go through the folders (double-click to open, **Up**, **Home**); it remembers the last folder, warns before replacing a file, and filters by the expected file types. Set `FIRSTLOOK_FILE_DIALOG=builtin` to always use it.
 - Dark (default) and light themes, an About dialog with licenses and shortcuts, and `firstlook info FILE` for an `ncdump -h`-style listing.
 
 ## Usage

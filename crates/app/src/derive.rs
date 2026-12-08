@@ -1,6 +1,6 @@
-//! The Derive dialog: build a derived variable (an expression, derivative,
-//! vector operator, mean, anomaly, difference, unit conversion) from a
-//! variable.
+//! The Derive dialog: a derived variable is a formula of variables
+//! (derivatives, vector operators, means, anomalies, differences and unit
+//! conversions are functions of formulas).
 //! The variable is computed where the data is: locally, or on the agent for
 //! remote files.
 
@@ -9,110 +9,28 @@ use crate::{FirstLookApp, Msg, Target};
 use egui::RichText;
 use firstlook_core::DatasetMeta;
 use firstlook_core::analysis::expr::{self, Mismatch};
-use firstlook_core::analysis::units::conversions_for;
 use firstlook_core::analysis::{
-    AlignDim, AlignHow, Axes, Component, DerivedSpec, Field, Method, Op, Step, axes_for,
-    guess_vector,
+    AlignDim, AlignHow, Component, DerivedSpec, Field, Method, Op, Reduction,
 };
-use firstlook_core::cf::{AxisKind, VarCf};
 use firstlook_core::{Location, Variable};
 use std::sync::Arc;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    Expression,
-    Derivative,
-    GradX,
-    GradY,
-    GradMag,
-    Divergence,
-    Vorticity,
-    Curl,
-    Mean,
-    Anomaly,
-    Difference,
-    Convert,
-}
-
-impl Kind {
-    const ALL: [Kind; 12] = [
-        Kind::Expression,
-        Kind::Derivative,
-        Kind::GradX,
-        Kind::GradY,
-        Kind::GradMag,
-        Kind::Divergence,
-        Kind::Vorticity,
-        Kind::Curl,
-        Kind::Mean,
-        Kind::Anomaly,
-        Kind::Difference,
-        Kind::Convert,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Kind::Expression => "Expression: any formula of variables",
-            Kind::Derivative => "Derivative ∂/∂… (any order and axis, mixed partials)",
-            Kind::GradX => "Gradient: ∂/∂x",
-            Kind::GradY => "Gradient: ∂/∂y",
-            Kind::GradMag => "Gradient magnitude |∇f|",
-            Kind::Divergence => "Divergence ∇·(u, v)",
-            Kind::Vorticity => "Vorticity ζ = ∂v/∂x − ∂u/∂y",
-            Kind::Curl => "3-D curl ∇×(u, v, w), one component",
-            Kind::Mean => "Mean along a dimension",
-            Kind::Anomaly => "Anomaly (minus the mean along a dimension)",
-            Kind::Difference => "Difference a − b (also between files)",
-            Kind::Convert => "Unit conversion",
-        }
-    }
-
-    fn vector(self) -> bool {
-        matches!(self, Kind::Divergence | Kind::Vorticity | Kind::Curl)
-    }
-}
 
 pub struct DeriveForm {
     pub dataset: DatasetId,
     pub var: String,
-    pub kind: Kind,
-    pub steps: Vec<(String, u8)>,
-    pub spectral: bool,
-    pub filter: bool,
+    /// Order of accuracy of the finite differences in the formula.
     pub accuracy: u8,
-    pub u: String,
-    pub v: String,
-    pub w: String,
-    pub x: String,
-    pub y: String,
-    pub z: String,
-    pub component: Component,
-    pub dim: String,
-    /// Second operand of a difference: dataset and variable path.
-    pub other: Option<(DatasetId, String)>,
-    pub scale: f64,
-    pub offset: f64,
-    pub units: String,
     pub name: String,
-    /// Dimensions where spectral derivatives are valid (periodic, uniform);
-    /// `None` while the coordinates load.
-    pub spectral_ok: Option<Vec<String>>,
     /// On a curvilinear or unstructured grid: its name and the dimensions
     /// indexing its cells (horizontal derivatives are taken over the cells).
     pub mesh: Option<(String, Vec<String>)>,
-    /// Limit a mean (or an anomaly's mean) to indices `range.0..=range.1`.
-    pub range_on: bool,
-    pub range: (usize, usize),
-    /// Coordinates of the variable's dimensions, when an open pane has
-    /// them loaded (to label the range).
-    pub coords: Vec<Option<firstlook_core::coords::Coord>>,
-    /// The expression's text, and labelled units (empty: worked out).
+    /// The formula, and labelled units (empty: worked out).
     pub expr: String,
     pub expr_units: String,
-    /// Where the cursor was in the expression (characters), for inserting.
+    /// Where the cursor was in the formula (characters), for inserting.
     pub expr_cursor: Option<usize>,
     /// Grids found to differ when creating (coordinates of another file),
-    /// for the expression text they were found for.
+    /// for the formula text they were found for.
     pub late_mismatch: Option<(String, Vec<Mismatch>)>,
     /// How to line up each dimension whose grids differ.
     pub align: Vec<AlignDim>,
@@ -125,94 +43,39 @@ pub struct DeriveForm {
     /// Variables an edited one cannot use: itself and those defined after
     /// it (they may read it).
     pub hide: Vec<String>,
+    /// An edited definition made before formulas (or with options a formula
+    /// lacks), shown as its formula: kept as it is while the formula,
+    /// accuracy and units are left unchanged.
+    pub original: Option<Original>,
+}
+
+pub struct Original {
+    op: Op,
+    formula: String,
+    units: String,
+    accuracy: u8,
+    /// What changes if the formula is edited.
+    note: Option<String>,
 }
 
 impl DeriveForm {
     fn new(app: &FirstLookApp, dataset: DatasetId, var: &str) -> Option<DeriveForm> {
         let ds = app.dataset(dataset)?;
         let v = ds.meta.variable(var)?;
-        let cf = VarCf::analyze(&ds.meta, v);
         let dims: Vec<String> = v.dims.iter().map(|d| d.name.clone()).collect();
-        let (x, y) = cf
-            .suggest_xy()
-            .map(|(x, y)| (dims[x].clone(), dims[y].clone()))
-            .unwrap_or_else(|| {
-                let n = dims.len();
-                (dims[n - 1].clone(), dims[n.saturating_sub(2)].clone())
-            });
-        let z = cf
-            .dims
-            .iter()
-            .find(|d| matches!(d.kind, AxisKind::Vertical { .. }))
-            .map(|d| d.dim.clone())
-            .unwrap_or_default();
-        let time = cf
-            .dims
-            .iter()
-            .find(|d| d.kind == AxisKind::Time)
-            .map(|d| d.dim.clone())
-            .unwrap_or_else(|| dims[0].clone());
-        let (u, vv, w) =
-            guess_vector(&ds.meta, var).unwrap_or((var.to_string(), var.to_string(), None));
-        let conv = conversions_for(v.units());
         let mesh = firstlook_core::mesh::detect(&ds.meta, v).map(|m| {
             (
                 m.kind.label().to_string(),
                 m.dims.iter().map(|&d| dims[d].clone()).collect::<Vec<_>>(),
             )
         });
-        // On a mesh, x and y are the cells; steps go along the other dims.
-        let (x, y) = if mesh.is_some() {
-            (String::new(), String::new())
-        } else {
-            (x, y)
-        };
-        let first_step = match &mesh {
-            Some((_, md)) => dims
-                .iter()
-                .find(|d| !md.contains(d))
-                .cloned()
-                .unwrap_or_default(),
-            None => x.clone(),
-        };
-        let vector = guess_vector(&ds.meta, var).is_some();
         Some(DeriveForm {
             dataset,
             var: var.to_string(),
-            kind: match (vector, mesh.is_some()) {
-                (true, _) => Kind::Vorticity,
-                (false, true) => Kind::GradMag,
-                (false, false) => Kind::Derivative,
-            },
-            steps: vec![(first_step, 1)],
-            spectral: false,
-            filter: false,
             accuracy: 2,
-            u,
-            v: vv,
-            w: w.unwrap_or_else(|| var.to_string()),
-            x,
-            y,
-            z,
-            component: Component::Z,
-            dim: time,
-            other: None,
-            scale: conv.first().map(|c| c.1).unwrap_or(1.0),
-            offset: conv.first().map(|c| c.2).unwrap_or(0.0),
-            units: conv.first().map(|c| c.0.to_string()).unwrap_or_default(),
             name: String::new(),
-            spectral_ok: None,
             mesh,
-            range_on: false,
-            range: (0, 0),
-            coords: app.loaded_coords(dataset, var, v.ndim()),
-            expr: if v.name.chars().all(|c| c.is_alphanumeric() || c == '_')
-                && !v.name.starts_with(|c: char| c.is_ascii_digit())
-            {
-                v.name.clone()
-            } else {
-                format!("`{}`", v.path)
-            },
+            expr: expr_name(&ds.meta, v),
             expr_units: String::new(),
             expr_cursor: None,
             late_mismatch: None,
@@ -222,132 +85,48 @@ impl DeriveForm {
             busy: false,
             editing: None,
             hide: vec![],
+            original: None,
         })
     }
 
-    /// Fill the form from an existing definition. False: the dialog has no
-    /// form for it.
+    /// Fill the form from an existing definition. False: it cannot be
+    /// written as a formula.
     fn load(&mut self, app: &FirstLookApp, spec: &DerivedSpec) -> bool {
-        let range = |f: &mut Self, r: &Option<(usize, usize)>| {
-            f.range_on = r.is_some();
-            if let Some((a, b)) = r {
-                f.range = (*a, b.saturating_sub(1).max(*a));
-            }
-        };
-        let axes = |f: &mut Self, a: &Axes| {
-            f.x = a.x.clone();
-            f.y = a.y.clone();
-            f.z = a.z.clone().unwrap_or_default();
-        };
         match &spec.op {
-            Op::Expr { src, units, align } => {
-                self.kind = Kind::Expression;
+            Op::Expr {
+                src,
+                units,
+                align,
+                accuracy,
+            } => {
                 self.expr = src.clone();
                 self.expr_units = units.clone().unwrap_or_default();
                 self.align = align.clone();
                 self.align_ok = !align.is_empty();
+                self.accuracy = *accuracy;
             }
-            Op::Derivative {
-                steps,
-                method,
-                accuracy,
-                ..
-            } => {
-                self.kind = Kind::Derivative;
-                self.steps = steps.iter().map(|s| (s.dim.clone(), s.order)).collect();
-                (self.spectral, self.filter) = match method {
-                    Method::Spectral { filter } => (true, *filter),
-                    Method::FiniteDifference => (false, false),
+            op => {
+                let Some(meta) = app.dataset(self.dataset).map(|d| d.meta.clone()) else {
+                    return false;
                 };
-                self.accuracy = *accuracy;
-            }
-            Op::Gradient {
-                axes: a,
-                y,
-                accuracy,
-                ..
-            } => {
-                self.kind = if *y { Kind::GradY } else { Kind::GradX };
-                axes(self, a);
-                self.accuracy = *accuracy;
-            }
-            Op::GradientMagnitude {
-                axes: a, accuracy, ..
-            } => {
-                self.kind = Kind::GradMag;
-                axes(self, a);
-                self.accuracy = *accuracy;
-            }
-            Op::Divergence {
-                u,
-                v,
-                axes: a,
-                accuracy,
-            }
-            | Op::Vorticity {
-                u,
-                v,
-                axes: a,
-                accuracy,
-            } => {
-                self.kind = if matches!(spec.op, Op::Divergence { .. }) {
-                    Kind::Divergence
-                } else {
-                    Kind::Vorticity
+                let Some((formula, units, accuracy, note)) = formula_of(app, &meta, op) else {
+                    return false;
                 };
-                (self.u, self.v) = (u.clone(), v.clone());
-                axes(self, a);
-                self.accuracy = *accuracy;
+                self.expr = formula.clone();
+                self.expr_units = units.clone();
+                self.accuracy = accuracy;
+                self.original = Some(Original {
+                    op: op.clone(),
+                    formula,
+                    units,
+                    accuracy,
+                    note,
+                });
             }
-            Op::Curl {
-                u,
-                v,
-                w,
-                axes: a,
-                component,
-                accuracy,
-            } => {
-                self.kind = Kind::Curl;
-                (self.u, self.v, self.w) = (u.clone(), v.clone(), w.clone());
-                axes(self, a);
-                self.component = *component;
-                self.accuracy = *accuracy;
-            }
-            Op::Mean { dim, range: r, .. } | Op::Anomaly { dim, range: r, .. } => {
-                self.kind = if matches!(spec.op, Op::Mean { .. }) {
-                    Kind::Mean
-                } else {
-                    Kind::Anomaly
-                };
-                self.dim = dim.clone();
-                range(self, r);
-            }
-            Op::Difference { b, .. } => {
-                self.kind = Kind::Difference;
-                self.other = match &b.file {
-                    None => Some((self.dataset, b.var.clone())),
-                    Some(file) => app
-                        .datasets
-                        .iter()
-                        .find(|d| file_path(d.source.location()) == *file)
-                        .map(|d| (d.id, b.var.clone())),
-                };
-            }
-            Op::Convert {
-                scale,
-                offset,
-                units,
-                ..
-            } => {
-                self.kind = Kind::Convert;
-                (self.scale, self.offset) = (*scale, *offset);
-                self.units = units.clone();
-            }
-            Op::Section { .. } | Op::SectionDistance { .. } | Op::Reduce { .. } => return false,
         }
         self.name = spec.name.clone();
-        // An expression that names itself (`speed = …`) keeps its name in
-        // its text, so renaming it there works: the field is for overriding.
+        // A formula that names itself (`speed = …`) keeps its name in its
+        // text, so renaming it there works: the field is for overriding.
         if let Op::Expr { src, .. } = &spec.op
             && expr::parse(src).ok().and_then(|p| p.name).as_deref() == Some(spec.name.as_str())
         {
@@ -356,137 +135,260 @@ impl DeriveForm {
         true
     }
 
-    fn mean_range(&self) -> Option<(usize, usize)> {
-        self.range_on.then_some((
-            self.range.0.min(self.range.1),
-            self.range.0.max(self.range.1) + 1,
-        ))
-    }
-
-    fn spec(&self, app: &FirstLookApp) -> Result<DerivedSpec, String> {
-        let axes = Axes {
-            x: self.x.clone(),
-            y: self.y.clone(),
-            z: (!self.z.is_empty()).then(|| self.z.clone()),
-        };
-        let var = self.var.clone();
-        let acc = self.accuracy;
-        let op = match self.kind {
-            Kind::Expression => {
-                if self.expr.trim().is_empty() {
-                    return Err("type an expression".into());
-                }
-                Op::Expr {
-                    src: self.expr.trim().to_string(),
-                    units: Some(self.expr_units.trim().to_string()).filter(|u| !u.is_empty()),
-                    align: if self.align_ok {
-                        self.align.clone()
-                    } else {
-                        vec![]
-                    },
-                }
-            }
-            Kind::Derivative => Op::Derivative {
-                var,
-                steps: self
-                    .steps
-                    .iter()
-                    .map(|(d, o)| Step {
-                        dim: d.clone(),
-                        order: *o,
-                    })
-                    .collect(),
-                method: if self.spectral {
-                    Method::Spectral {
-                        filter: self.filter,
-                    }
-                } else {
-                    Method::FiniteDifference
-                },
-                accuracy: acc,
-            },
-            Kind::GradX | Kind::GradY => Op::Gradient {
-                var,
-                axes,
-                y: self.kind == Kind::GradY,
-                accuracy: acc,
-            },
-            Kind::GradMag => Op::GradientMagnitude {
-                var,
-                axes,
-                accuracy: acc,
-            },
-            Kind::Divergence => Op::Divergence {
-                u: self.u.clone(),
-                v: self.v.clone(),
-                axes,
-                accuracy: acc,
-            },
-            Kind::Vorticity => Op::Vorticity {
-                u: self.u.clone(),
-                v: self.v.clone(),
-                axes,
-                accuracy: acc,
-            },
-            Kind::Curl => {
-                if self.z.is_empty() {
-                    return Err("choose a vertical dimension".into());
-                }
-                Op::Curl {
-                    u: self.u.clone(),
-                    v: self.v.clone(),
-                    w: self.w.clone(),
-                    axes,
-                    component: self.component,
-                    accuracy: acc,
-                }
-            }
-            Kind::Mean => Op::Mean {
-                var,
-                dim: self.dim.clone(),
-                range: self.mean_range(),
-            },
-            Kind::Anomaly => Op::Anomaly {
-                var,
-                dim: self.dim.clone(),
-                range: self.mean_range(),
-            },
-            Kind::Difference => {
-                let (od, ov) = self
-                    .other
-                    .clone()
-                    .ok_or("choose the variable to subtract")?;
-                let b = if od == self.dataset {
-                    Field::here(ov)
-                } else {
-                    let ods = app.dataset(od).ok_or("that file is closed")?;
-                    Field {
-                        file: Some(file_path(ods.source.location())),
-                        var: ov,
-                    }
-                };
-                Op::Difference {
-                    a: Field::here(var),
-                    b,
-                }
-            }
-            Kind::Convert => {
-                if self.units.trim().is_empty() {
-                    return Err("enter the new units".into());
-                }
-                Op::Convert {
-                    var,
-                    scale: self.scale,
-                    offset: self.offset,
-                    units: self.units.trim().to_string(),
-                }
-            }
-        };
-        Ok(DerivedSpec {
-            name: self.name.trim().to_string(),
-            op,
+    /// Whether the edited definition is shown unchanged.
+    fn unchanged(&self) -> Option<&Original> {
+        self.original.as_ref().filter(|o| {
+            self.expr.trim() == o.formula.trim()
+                && self.accuracy == o.accuracy
+                && self.expr_units.trim() == o.units.trim()
         })
     }
+
+    fn spec(&self) -> Result<DerivedSpec, String> {
+        let name = self.name.trim().to_string();
+        if let Some(o) = self.unchanged() {
+            return Ok(DerivedSpec {
+                name,
+                op: o.op.clone(),
+            });
+        }
+        if self.expr.trim().is_empty() {
+            return Err("type a formula".into());
+        }
+        Ok(DerivedSpec {
+            name,
+            op: Op::Expr {
+                src: self.expr.trim().to_string(),
+                units: Some(self.expr_units.trim().to_string()).filter(|u| !u.is_empty()),
+                align: if self.align_ok {
+                    self.align.clone()
+                } else {
+                    vec![]
+                },
+                accuracy: self.accuracy,
+            },
+        })
+    }
+}
+
+/// A dimension as written in a formula.
+fn dim_text(d: &str) -> String {
+    if is_plain(d) {
+        d.to_string()
+    } else {
+        format!("`{d}`")
+    }
+}
+
+fn is_plain(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && !s.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// A number as written in a formula (no exponent surprises).
+fn num_text(x: f64) -> String {
+    let s = format!("{x}");
+    if s.contains('e') { format!("{x:e}") } else { s }
+}
+
+/// `var * scale + offset`, leaving out what does nothing.
+fn linear_text(var: &str, scale: f64, offset: f64) -> String {
+    let mut f = var.to_string();
+    if scale != 1.0 {
+        f = format!("{f} * {}", num_text(scale));
+    }
+    if offset > 0.0 {
+        f = format!("{f} + {}", num_text(offset));
+    } else if offset < 0.0 {
+        f = format!("{f} - {}", num_text(-offset));
+    }
+    f
+}
+
+/// The formula of a definition made with an operator: formula, units,
+/// accuracy, and what editing it changes. `None` for sections.
+fn formula_of(
+    app: &FirstLookApp,
+    meta: &DatasetMeta,
+    op: &Op,
+) -> Option<(String, String, u8, Option<String>)> {
+    let name = |p: &str| {
+        meta.variable(p)
+            .map(|v| expr_name(meta, v))
+            .unwrap_or_else(|| format!("`{p}`"))
+    };
+    let range_note = |r: &Option<(usize, usize)>, dim: &str| {
+        r.map(|(a, b)| {
+            format!(
+                "Averaged over steps {a}–{} of {dim}: kept while the formula is unchanged. To change it, give the range as coordinate values: mean(f, {dim}, from, to).",
+                b.saturating_sub(1)
+            )
+        })
+    };
+    let out = |f: String, acc: u8, note: Option<String>| Some((f, String::new(), acc, note));
+    match op {
+        Op::Derivative {
+            var,
+            steps,
+            method,
+            accuracy,
+        } => {
+            let mut f = name(var);
+            for s in steps {
+                f = match s.order {
+                    1 => format!("d({f}, {})", dim_text(&s.dim)),
+                    n => format!("d({f}, {}, {n})", dim_text(&s.dim)),
+                };
+            }
+            let note = matches!(method, Method::Spectral { .. }).then(|| {
+                "Made with spectral (FFT) derivatives: kept while the formula is unchanged; an edited formula uses finite differences.".to_string()
+            });
+            out(f, *accuracy, note)
+        }
+        Op::Gradient {
+            var, y, accuracy, ..
+        } => out(
+            format!("{}({})", if *y { "ddy" } else { "ddx" }, name(var)),
+            *accuracy,
+            None,
+        ),
+        Op::GradientMagnitude { var, accuracy, .. } => {
+            out(format!("gradmag({})", name(var)), *accuracy, None)
+        }
+        Op::Divergence { u, v, accuracy, .. } => {
+            out(format!("div({}, {})", name(u), name(v)), *accuracy, None)
+        }
+        Op::Vorticity { u, v, accuracy, .. } => {
+            out(format!("vort({}, {})", name(u), name(v)), *accuracy, None)
+        }
+        Op::Curl {
+            u,
+            v,
+            w,
+            component,
+            accuracy,
+            ..
+        } => {
+            let c = match component {
+                Component::X => "x",
+                Component::Y => "y",
+                Component::Z => "z",
+            };
+            out(
+                format!("curl({}, {}, {}, {c})", name(u), name(v), name(w)),
+                *accuracy,
+                None,
+            )
+        }
+        Op::Mean { var, dim, range } => out(
+            format!("mean({}, {})", name(var), dim_text(dim)),
+            2,
+            range_note(range, dim),
+        ),
+        Op::Anomaly { var, dim, range } => out(
+            format!("anom({}, {})", name(var), dim_text(dim)),
+            2,
+            range_note(range, dim),
+        ),
+        Op::Reduce {
+            var,
+            dim,
+            kind,
+            range,
+        } => {
+            let f = match kind {
+                Reduction::Integral => "integrate",
+                k => k.name(),
+            };
+            out(
+                format!("{f}({}, {})", name(var), dim_text(dim)),
+                2,
+                range_note(range, dim),
+            )
+        }
+        Op::Difference { a, b } => {
+            let field = |x: &Field| match &x.file {
+                None => name(&x.var),
+                Some(file) => {
+                    let other = app
+                        .datasets
+                        .iter()
+                        .find(|d| file_path(d.source.location()) == *file)
+                        .and_then(|d| d.meta.variable(&x.var).map(|v| expr_name(&d.meta, v)));
+                    format!(
+                        "\"{file}\":{}",
+                        other.unwrap_or_else(|| format!("`{}`", x.var))
+                    )
+                }
+            };
+            out(format!("{} - {}", field(a), field(b)), 2, None)
+        }
+        Op::Convert {
+            var,
+            scale,
+            offset,
+            units,
+        } => Some((
+            linear_text(&name(var), *scale, *offset),
+            units.clone(),
+            2,
+            None,
+        )),
+        Op::Expr { .. } | Op::Section { .. } | Op::SectionDistance { .. } => None,
+    }
+}
+
+/// Functions of formulas that take derivatives (finite differences).
+const DERIVATIVES: &[&str] = &[
+    "ddx",
+    "ddy",
+    "ddz",
+    "ddt",
+    "d",
+    "deriv",
+    "gradmag",
+    "laplacian",
+    "div",
+    "vort",
+    "curl",
+];
+
+/// Whether a formula calls a derivative (outside comments, quotes and
+/// backticks).
+fn has_derivative(src: &str) -> bool {
+    for line in src.lines() {
+        let mut chars = line.char_indices().peekable();
+        let mut word = String::new();
+        while let Some((_, c)) = chars.next() {
+            match c {
+                '#' => break,
+                '"' | '`' => {
+                    word.clear();
+                    for (_, x) in chars.by_ref() {
+                        if x == c {
+                            break;
+                        }
+                    }
+                }
+                c if c.is_alphanumeric() || c == '_' => word.push(c),
+                _ => {
+                    if !word.is_empty() {
+                        let called = c == '('
+                            || (c.is_whitespace()
+                                && line[chars.peek().map(|x| x.0).unwrap_or(line.len())..]
+                                    .trim_start()
+                                    .starts_with('('));
+                        if called && DERIVATIVES.contains(&word.as_str()) {
+                            return true;
+                        }
+                    }
+                    word.clear();
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Path of a file on the machine that holds it.
@@ -519,12 +421,7 @@ fn same_machine(a: &Location, b: &Location) -> bool {
 impl FirstLookApp {
     /// Open the Derive dialog for a variable.
     pub(crate) fn open_derive(&mut self, dataset: DatasetId, var: &str) {
-        self.open_derive_as(dataset, var, None);
-    }
-
-    /// Open the Derive dialog on an expression of `var`.
-    pub(crate) fn open_expression(&mut self, dataset: DatasetId, var: &str) {
-        self.open_derive_as(dataset, var, Some(Kind::Expression));
+        self.derive = DeriveForm::new(self, dataset, var);
     }
 
     /// Open the Derive dialog on an existing derived variable's definition.
@@ -566,7 +463,7 @@ impl FirstLookApp {
             .map(|p| p.to_string())
             .filter(|p| meta.variable(p).is_some())
             .unwrap_or_else(|| path.to_string());
-        self.open_derive_as(dataset, &base, None);
+        self.open_derive(dataset, &base);
         let Some(mut form) = self.derive.take() else {
             return;
         };
@@ -587,42 +484,9 @@ impl FirstLookApp {
         self.derive = Some(form);
     }
 
-    fn open_derive_as(&mut self, dataset: DatasetId, var: &str, kind: Option<Kind>) {
-        let Some(mut form) = DeriveForm::new(self, dataset, var) else {
-            return;
-        };
-        if let Some(k) = kind {
-            form.kind = k;
-        }
-        self.derive = Some(form);
-        // Which axes allow spectral derivatives needs the coordinates.
-        let Some(ds) = self.dataset(dataset) else {
-            return;
-        };
-        let (src, meta) = (ds.source.clone(), ds.meta.clone());
-        let Some(v) = meta.variable(var).cloned() else {
-            return;
-        };
-        self.jobs.spawn(move || {
-            let result = axes_for(src.as_ref(), &meta, &v)
-                .map(|g| {
-                    g.into_iter()
-                        .filter(|a| a.period.is_some() && a.uniform)
-                        .map(|a| a.dim)
-                        .collect()
-                })
-                .map_err(|e| e.to_string());
-            Some(Msg::DeriveAxes {
-                dataset,
-                var: v.path.clone(),
-                result,
-            })
-        });
-    }
-
     fn submit_derive(&mut self) {
         let Some(form) = &self.derive else { return };
-        let spec = match form.spec(self) {
+        let spec = match form.spec() {
             Ok(s) => s,
             Err(e) => {
                 if let Some(f) = &mut self.derive {
@@ -770,20 +634,6 @@ impl FirstLookApp {
                     }
                 }
             }
-        }
-    }
-
-    pub(crate) fn on_derive_axes(
-        &mut self,
-        dataset: DatasetId,
-        var: &str,
-        result: Result<Vec<String>, String>,
-    ) {
-        if let Some(f) = &mut self.derive
-            && f.dataset == dataset
-            && f.var == var
-        {
-            f.spectral_ok = Some(result.unwrap_or_default());
         }
     }
 
@@ -994,45 +844,8 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
         }
         Arc::new(m)
     };
-    let dims: Vec<String> = var.dims.iter().map(|d| d.name.clone()).collect();
-    let mesh = app.derive.as_ref().and_then(|f| f.mesh.clone());
-    // Derivative steps cannot run along the dimensions indexing mesh cells.
-    let step_dims: Vec<String> = dims
-        .iter()
-        .filter(|d| !mesh.as_ref().is_some_and(|(_, md)| md.contains(d)))
-        .cloned()
-        .collect();
-    let same_shape: Vec<String> = meta
-        .all_variables()
-        .filter(|v| v.shape() == var.shape() && v.dtype.is_numeric())
-        .map(|v| v.path.clone())
-        .collect();
-    // Candidates for the second operand of a difference.
-    let others: Vec<(DatasetId, String, String)> = app
-        .datasets
-        .iter()
-        .filter(|d| same_machine(&location, d.source.location()))
-        .flat_map(|d| {
-            let name = d.display_name();
-            d.meta
-                .all_variables()
-                .filter(|v| v.shape() == var.shape() && v.dtype.is_numeric())
-                .filter(|v| !(d.id == form.dataset && v.path == form.var))
-                // An edited variable cannot use itself or what follows it.
-                .filter(|v| !(d.id == form.dataset && form.hide.contains(&v.path)))
-                .map(|v| {
-                    (
-                        d.id,
-                        v.path.clone(),
-                        format!("{} — {name}", v.path.trim_start_matches('/')),
-                    )
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let conversions = conversions_for(var.units());
-    // For expressions: other open files on this machine, and what can be
-    // inserted.
+    let mesh = form.mesh.clone();
+    // Other open files on this machine, and what can be inserted.
     let this_file = file_path(&location);
     let open_files: Vec<(String, Arc<DatasetMeta>)> = app
         .datasets
@@ -1084,487 +897,327 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
         None => "Derive a variable".to_string(),
     })
     .id(egui::Id::unique("derive_dialog"))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .default_width(460.0)
-        .anchor(egui::Align2::CENTER_TOP, [0.0, 60.0])
-        .show(ctx, |ui| {
-            match &edited_name {
-                Some(n) => ui.label(RichText::new(format!("{n} in {file}")).strong()),
-                None => ui.label(
-                    RichText::new(format!("From {} in {file}", var.display_name()))
-                        .strong(),
-                ),
-            };
-            if edited_name.is_some() {
-                ui.label(RichText::new("Panes showing it, and variables defined from it, follow the change.").weak().small());
+    .open(&mut open)
+    .collapsible(false)
+    .resizable(false)
+    .default_width(500.0)
+    .anchor(egui::Align2::CENTER_TOP, [0.0, 60.0])
+    .show(ctx, |ui| {
+        match &edited_name {
+            Some(n) => ui.label(RichText::new(format!("{n} in {file}")).strong()),
+            None => ui.label(
+                RichText::new(format!("From {} in {file}", var.display_name())).strong(),
+            ),
+        };
+        if edited_name.is_some() {
+            ui.label(
+                RichText::new(
+                    "Panes showing it, and variables defined from it, follow the change.",
+                )
+                .weak()
+                .small(),
+            );
+        }
+        if matches!(location, Location::Remote { .. }) {
+            ui.label(
+                RichText::new("Computed on the remote machine; only results cross the network.")
+                    .weak()
+                    .small(),
+            );
+        }
+
+        // ---- the formula ----
+        ui.add_space(8.0);
+        ui.label(RichText::new("Formula").strong());
+        ui.label(
+            RichText::new(
+                "Variables by name, numbers, + − * / % ** (power), comparisons and functions. One definition per line (speed = …); the last line is the result.",
+            )
+            .weak()
+            .small(),
+        );
+        let out = egui::TextEdit::multiline(&mut f.expr)
+            .id_salt("derive_expr")
+            .code_editor()
+            .desired_rows(4)
+            .desired_width(480.0)
+            .hint_text("sqrt(u**2 + v**2)")
+            .show(ui);
+        if let Some(r) = out.cursor_range {
+            f.expr_cursor = Some(r.primary.index.0);
+        }
+        let set_cursor = |ui: &egui::Ui, pos: usize| {
+            let id = out.response.id;
+            if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(pos),
+                )));
+                st.store(ui.ctx(), id);
             }
-            if matches!(location, Location::Remote { .. }) {
-                ui.label(RichText::new("Computed on the remote machine; only results cross the network.").weak().small());
-            }
-            ui.add_space(6.0);
-            egui::ComboBox::from_id_salt("derive_kind")
-                .width(420.0)
-                .selected_text(f.kind.label())
+        };
+        let mut insert: Option<String> = None;
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("expr_var")
+                .width(170.0)
+                .selected_text("Insert a variable")
                 .show_ui(ui, |ui| {
-                    for k in Kind::ALL {
-                        if mesh.is_some() && (k == Kind::Curl || (k == Kind::Derivative && step_dims.is_empty())) {
-                            continue;
+                    for (label, text) in &insertable {
+                        if ui.selectable_label(false, label).clicked() {
+                            insert = Some(text.clone());
                         }
-                        ui.selectable_value(&mut f.kind, k, k.label());
                     }
                 });
-            ui.add_space(6.0);
-            let dim_combo_in = |ui: &mut egui::Ui, id: &str, value: &mut String, allow_none: bool, dims: &[String]| {
-                egui::ComboBox::from_id_salt(id)
-                    .width(120.0)
-                    .selected_text(if value.is_empty() { "—".to_string() } else { value.clone() })
-                    .show_ui(ui, |ui| {
-                        if allow_none {
-                            ui.selectable_value(value, String::new(), "—");
-                        }
-                        for d in dims {
-                            ui.selectable_value(value, d.clone(), d);
-                        }
-                    });
-            };
-            let dim_combo = |ui: &mut egui::Ui, id: &str, value: &mut String, allow_none: bool| dim_combo_in(ui, id, value, allow_none, &dims);
-            let mesh_note = |ui: &mut egui::Ui| {
-                if let Some((label, md)) = &mesh {
-                    ui.label(
-                        RichText::new(format!(
-                            "Over the cells of the {label} ({}): a least-squares fit to each cell's neighbours, east and north in metres.",
-                            md.join(", ")
-                        ))
-                        .weak()
-                        .small(),
-                    );
-                }
-            };
-            let var_combo = |ui: &mut egui::Ui, id: &str, value: &mut String| {
-                egui::ComboBox::from_id_salt(id)
-                    .width(220.0)
-                    .selected_text(value.trim_start_matches('/').to_string())
-                    .show_ui(ui, |ui| {
-                        for p in &same_shape {
-                            ui.selectable_value(value, p.clone(), p.trim_start_matches('/'));
-                        }
-                    });
-            };
-            let needs_acc = match f.kind {
-                Kind::Expression => {
-                    ui.label(RichText::new("Variables by name, numbers, + − * / % ** (power), comparisons and functions. One definition per line (speed = …); the last line is the result.").weak().small());
-                    let out = egui::TextEdit::multiline(&mut f.expr)
-                        .id_salt("derive_expr")
-                        .code_editor()
-                        .desired_rows(4)
-                        .desired_width(480.0)
-                        .hint_text("sqrt(u**2 + v**2)")
-                        .show(ui);
-                    if let Some(r) = out.cursor_range {
-                        f.expr_cursor = Some(r.primary.index.0);
-                    }
-                    let mut insert: Option<String> = None;
-                    ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("expr_var")
-                            .width(170.0)
-                            .selected_text("Insert a variable")
-                            .show_ui(ui, |ui| {
-                                for (label, text) in &insertable {
-                                    if ui.selectable_label(false, label).clicked() {
-                                        insert = Some(text.clone());
-                                    }
-                                }
-                            });
-                        egui::ComboBox::from_id_salt("expr_fn")
-                            .width(170.0)
-                            .selected_text("Insert a function")
-                            .show_ui(ui, |ui| {
-                                for (sig, what) in FUNCTION_HELP {
-                                    if ui.selectable_label(false, *sig).on_hover_text(*what).clicked() {
-                                        insert = Some(format!("{}(", sig.split('(').next().unwrap_or(sig)));
-                                    }
-                                }
-                            });
-                    });
-                    if let Some(t) = insert {
-                        let at = f
-                            .expr_cursor
-                            .and_then(|c| f.expr.char_indices().nth(c).map(|(b, _)| b))
-                            .unwrap_or(f.expr.len());
-                        f.expr.insert_str(at, &t);
-                        // Carry on typing after what was inserted.
-                        let pos = f.expr[..at].chars().count() + t.chars().count();
-                        f.expr_cursor = Some(pos);
-                        let id = out.response.id;
-                        if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
-                            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(pos))));
-                            st.store(ui.ctx(), id);
-                        }
-                        out.response.request_focus();
-                    }
-                    // Check as it is typed (against metadata only).
-                    let other = |p: &str| {
-                        let full = beside(&this_file, p);
-                        open_files
-                            .iter()
-                            .find(|(f, _)| f == p || *f == full)
-                            .map(|(_, m)| m.clone())
-                    };
-                    let plain = expr::check_meta(&f.expr, &meta, &other, &[]);
-                    if f.late_mismatch.as_ref().is_some_and(|(src, _)| *src != f.expr) {
-                        f.late_mismatch = None;
-                    }
-                    let mut mism: Vec<Mismatch> = match &plain {
-                        Err(e) => e.mismatches.clone(),
-                        Ok(_) => vec![],
-                    };
-                    if let Some((_, m)) = &f.late_mismatch {
-                        for x in m {
-                            if !mism.iter().any(|y| y.dim == x.dim) {
-                                mism.push(x.clone());
-                            }
+            egui::ComboBox::from_id_salt("expr_fn")
+                .width(170.0)
+                .selected_text("Insert a function")
+                .show_ui(ui, |ui| {
+                    for (sig, what) in FUNCTION_HELP {
+                        if ui.selectable_label(false, *sig).on_hover_text(*what).clicked() {
+                            insert = Some(format!("{}(", sig.split('(').next().unwrap_or(sig)));
                         }
                     }
-                    f.align.retain(|a| mism.iter().any(|m| m.dim == a.dim));
-                    for m in &mism {
-                        if !f.align.iter().any(|a| a.dim == m.dim) {
-                            f.align.push(AlignDim { dim: m.dim.clone(), how: AlignHow::Linear });
-                        }
-                    }
-                    if mism.is_empty() {
-                        f.align_ok = false;
-                    }
-                    let summary = if mism.is_empty() {
-                        plain
-                    } else {
-                        expr::check_meta(&f.expr, &meta, &other, &f.align)
-                    };
-                    let mut worked_units = None;
-                    match &summary {
-                        Ok(s) => {
-                            let dims = if s.dims.is_empty() {
-                                "a single value".to_string()
-                            } else {
-                                s.dims.iter().map(|(n, l)| format!("{n} {l}")).collect::<Vec<_>>().join(" × ")
-                            };
-                            ui.label(RichText::new(format!(
-                                "Result: {dims}{}",
-                                s.units.as_deref().map(|u| format!(" · {u}")).unwrap_or_default()
-                            )).small());
-                            for n in &s.notes {
-                                ui.label(RichText::new(n).weak().small());
-                            }
-                            name_hint = s.name.clone();
-                            worked_units = s.units.clone();
-                        }
-                        Err(e) if e.mismatches.is_empty() => {
-                            let mut text = e.describe(&f.expr);
-                            // A variable hidden because it is defined from this one.
-                            if let Some(n) = edited_name.as_ref() {
-                                for p in &f.hide {
-                                    let h = p.rsplit('/').next().unwrap_or(p);
-                                    let missing = format!("no variable named {h}");
-                                    if text.ends_with(&missing) {
-                                        blocked = Some("It uses a variable defined from this one");
-                                        text = text.replace(
-                                            &missing,
-                                            &if h == n {
-                                                format!("{n} cannot use itself")
-                                            } else {
-                                                format!("{h} is defined after {n} (it may use it), so {n} cannot use it")
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                            ui.colored_label(ui.visuals().error_fg_color, RichText::new(text).small());
-                        }
-                        Err(_) => {}
-                    }
-                    if !mism.is_empty() {
-                        egui::Frame::group(ui.style()).show(ui, |ui| {
-                            ui.label(RichText::new("The inputs are on different grids").strong());
-                            for m in &mism {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(format!("{}:", m.dim));
-                                    ui.label(RichText::new(&m.detail).weak());
-                                });
-                                if let Some(a) = f.align.iter_mut().find(|a| a.dim == m.dim) {
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(12.0);
-                                        for h in [AlignHow::Linear, AlignHow::Nearest, AlignHow::Index] {
-                                            if h == AlignHow::Index && !m.same_len {
-                                                continue;
-                                            }
-                                            ui.radio_value(&mut a.how, h, h.label());
-                                        }
-                                    });
-                                }
-                            }
-                            ui.label(RichText::new("The other inputs are brought onto the grid of the first variable of this file, and are missing where they do not reach. Nearest point suits masks and categories; by position pairs points one to one (two runs over different years).").weak().small());
-                            ui.checkbox(&mut f.align_ok, "Line them up as chosen");
-                        });
-                        if !f.align_ok {
-                            blocked = Some("The inputs are on different grids: choose how to line them up and tick “Line them up as chosen”");
-                        }
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label("Units");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut f.expr_units)
-                                .hint_text(worked_units.unwrap_or_else(|| "none".into()))
-                                .desired_width(160.0),
-                        )
-                        .on_hover_text("Label the result with these units instead of the worked-out ones");
-                    });
-                    egui::CollapsingHeader::new("Functions").id_salt("expr_help").show(ui, |ui| {
-                        egui::Grid::new("expr_fns").num_columns(2).spacing([10.0, 2.0]).show(ui, |ui| {
-                            for (sig, what) in FUNCTION_HELP {
-                                ui.label(RichText::new(*sig).monospace().small());
-                                ui.label(RichText::new(*what).weak().small());
-                                ui.end_row();
-                            }
-                        });
-                        ui.label(RichText::new("Constants pi, nan, inf. Another open file's variable: \"path/to/file.nc\":name. Odd names in backticks: `my var`. Dimensions are matched by name, so tas − mean(tas, time) subtracts the time mean at every time.").weak().small());
-                    });
-                    false
-                }
-                Kind::Derivative => {
-                    let mut remove = None;
-                    let n = f.steps.len();
-                    for (i, (d, o)) in f.steps.iter_mut().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(if i == 0 { "∂ along" } else { "then ∂ along" });
-                            dim_combo_in(ui, &format!("step_dim_{i}"), d, false, &step_dims);
-                            ui.label("order");
-                            ui.add(egui::DragValue::new(o).range(1..=8));
-                            if n > 1 && crate::icons::small(ui, crate::icons::Icon::Close, "Remove this step").clicked() {
-                                remove = Some(i);
-                            }
-                        });
-                    }
-                    if let Some(i) = remove {
-                        f.steps.remove(i);
-                    }
-                    if f.steps.len() < 4
-                        && ui
-                            .small_button("+ another axis (mixed partial)")
-                            .on_hover_text("e.g. ∂²/∂x∂t: one step along x, one along time")
-                            .clicked()
-                    {
-                        let next = step_dims.iter().find(|d| !f.steps.iter().any(|s| &s.0 == *d)).cloned();
-                        f.steps.push((next.unwrap_or_else(|| step_dims[0].clone()), 1));
-                    }
-                    ui.add_space(4.0);
-                    let spectral_valid = f
-                        .spectral_ok
-                        .as_ref()
-                        .map(|ok| f.steps.iter().all(|(d, _)| ok.contains(d)));
-                    if spectral_valid == Some(false) {
-                        f.spectral = false;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label("Method");
-                        ui.radio_value(&mut f.spectral, false, "Finite differences");
-                        let why = match spectral_valid {
-                            None => "Checking the coordinates…",
-                            Some(false) => "Spectral derivatives need a periodic, uniformly spaced axis (such as global longitude on a regular grid) for every step",
-                            Some(true) => "FFT along the periodic axis: very accurate on smooth, gap-free fields. Lines with missing values become missing.",
-                        };
-                        ui.add_enabled_ui(spectral_valid == Some(true), |ui| {
-                            ui.radio_value(&mut f.spectral, true, "Spectral").on_hover_text(why).on_disabled_hover_text(why);
-                        });
-                    });
-                    if f.spectral {
-                        ui.checkbox(&mut f.filter, "Damp the highest wavenumbers (exponential filter)");
-                    }
-                    !f.spectral
-                }
-                Kind::GradX | Kind::GradY | Kind::GradMag => {
-                    if mesh.is_some() {
-                        mesh_note(ui);
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.label("x");
-                            dim_combo(ui, "gx", &mut f.x, false);
-                            ui.label("y");
-                            dim_combo(ui, "gy", &mut f.y, false);
-                        });
-                    }
-                    mesh.is_none()
-                }
-                Kind::Divergence | Kind::Vorticity | Kind::Curl => {
-                    egui::Grid::new("vec_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-                        ui.label("u (eastward / x)");
-                        var_combo(ui, "vu", &mut f.u);
-                        ui.end_row();
-                        ui.label("v (northward / y)");
-                        var_combo(ui, "vv", &mut f.v);
-                        ui.end_row();
-                        if f.kind == Kind::Curl {
-                            ui.label("w (vertical)");
-                            var_combo(ui, "vw", &mut f.w);
-                            ui.end_row();
-                        }
-                        if mesh.is_none() {
-                            ui.label("x, y dimensions");
-                            ui.horizontal(|ui| {
-                                dim_combo(ui, "vx", &mut f.x, false);
-                                dim_combo(ui, "vy", &mut f.y, false);
-                            });
-                            ui.end_row();
-                        }
-                        if f.kind == Kind::Curl {
-                            ui.label("Vertical dimension");
-                            dim_combo(ui, "vz", &mut f.z, true);
-                            ui.end_row();
-                            ui.label("Component");
-                            ui.horizontal(|ui| {
-                                ui.radio_value(&mut f.component, Component::X, "x: ∂w/∂y − ∂v/∂z");
-                                ui.radio_value(&mut f.component, Component::Y, "y: ∂u/∂z − ∂w/∂x");
-                                ui.radio_value(&mut f.component, Component::Z, "z: ζ");
-                            });
-                            ui.end_row();
-                        }
-                    });
-                    if mesh.is_some() {
-                        mesh_note(ui);
-                        ui.label(RichText::new("u and v must be eastward and northward components at the cell centres; the spherical metric terms are included.").weak().small());
-                    } else if f.kind == Kind::Curl {
-                        ui.label(RichText::new("Shallow-atmosphere approximation on the sphere. The vertical derivative is taken in the vertical coordinate's units (Pa on pressure levels).").weak().small());
-                    } else {
-                        ui.label(RichText::new("On longitude/latitude grids the spherical metric terms are included.").weak().small());
-                    }
-                    mesh.is_none()
-                }
-                Kind::Mean | Kind::Anomaly => {
-                    ui.horizontal(|ui| {
-                        ui.label(if f.kind == Kind::Mean { "Mean along" } else { "Minus the mean along" });
-                        dim_combo(ui, "mean_dim", &mut f.dim, false);
-                    });
-                    if let Some(d) = dims.iter().position(|x| *x == f.dim) {
-                        let n = var.dims[d].len.max(1);
-                        ui.checkbox(&mut f.range_on, "Only over a range")
-                            .on_hover_text("For example a base period, a season of years, or a band of levels");
-                        if f.range_on {
-                            if f.range.1 == 0 || f.range.1 >= n || f.range.0 >= n {
-                                f.range = (0, n - 1);
-                            }
-                            let label = |i: usize| match f.coords.get(d).and_then(|c| c.as_ref()) {
-                                Some(c) => format!("{} (#{i})", c.format_index(i, true)),
-                                None => format!("index {i}"),
-                            };
-                            let (la, lb) = (label(f.range.0), label(f.range.1));
-                            ui.horizontal(|ui| {
-                                ui.label("From");
-                                ui.add(egui::Slider::new(&mut f.range.0, 0..=n - 1).show_value(false));
-                                ui.label(la);
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("To");
-                                ui.add(egui::Slider::new(&mut f.range.1, 0..=n - 1).show_value(false));
-                                ui.label(lb);
-                            });
-                        }
-                    }
-                    ui.label(RichText::new("Missing values are skipped. The mean reads every step once and is cached.").weak().small());
-                    false
-                }
-                Kind::Difference => {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{} −", var.name));
-                        let current = f
-                            .other
-                            .as_ref()
-                            .and_then(|(d, p)| others.iter().find(|o| o.0 == *d && &o.1 == p))
-                            .map(|o| o.2.clone())
-                            .unwrap_or_else(|| "choose…".into());
-                        egui::ComboBox::from_id_salt("diff_b")
-                            .width(320.0)
-                            .selected_text(current)
-                            .show_ui(ui, |ui| {
-                                for (d, p, label) in &others {
-                                    let sel = f.other.as_ref() == Some(&(*d, p.clone()));
-                                    if ui.selectable_label(sel, label).clicked() {
-                                        f.other = Some((*d, p.clone()));
-                                    }
-                                }
-                            });
-                    });
-                    if others.is_empty() {
-                        ui.label(RichText::new("No variable of the same shape is open on this machine. Open another run to compare against.").weak().small());
-                    }
-                    false
-                }
-                Kind::Convert => {
-                    if !conversions.is_empty() {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Presets");
-                            for (to, s, o) in &conversions {
-                                if ui.selectable_label(f.units == *to, *to).clicked() {
-                                    f.units = to.to_string();
-                                    f.scale = *s;
-                                    f.offset = *o;
-                                }
-                            }
-                        });
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label("new =");
-                        ui.add(egui::DragValue::new(&mut f.scale).speed(0.01).max_decimals(8));
-                        ui.label("× value +");
-                        ui.add(egui::DragValue::new(&mut f.offset).speed(0.1).max_decimals(6));
-                        ui.label("units");
-                        ui.add(egui::TextEdit::singleline(&mut f.units).desired_width(90.0));
-                    });
-                    false
-                }
-            };
-            if needs_acc {
-                ui.horizontal(|ui| {
-                    ui.label("Accuracy");
-                    for a in [2u8, 4, 6] {
-                        ui.radio_value(&mut f.accuracy, a, format!("{a}th order").replace("2th", "2nd"));
-                    }
-                }).response.on_hover_text("Order of the finite-difference stencil on the true grid spacing. Stencils become one-sided at edges and next to missing values.");
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label("Name");
-                ui.add(egui::TextEdit::singleline(&mut f.name).hint_text(name_hint.clone().unwrap_or_else(|| "automatic".into())).desired_width(200.0));
-            });
-            if let Some(e) = &f.error {
-                ui.add_space(4.0);
-                ui.colored_label(ui.visuals().error_fg_color, e);
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let label = match (f.busy, f.editing.is_some()) {
-                    (true, _) => "Computing…",
-                    (false, true) => "Apply",
-                    (false, false) => "Create and plot",
-                };
-                let mut resp = ui
-                    .add_enabled(!f.busy && blocked.is_none(), egui::Button::new(RichText::new(label).strong()));
-                if let Some(why) = blocked {
-                    resp = resp.on_disabled_hover_text(why);
-                }
-                if resp.clicked() {
-                    submit = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    cancel = true;
-                }
-                if f.kind.vector() && f.u == f.v {
-                    ui.label(RichText::new("u and v are the same variable").weak().small());
-                }
-            });
+                });
         });
+        if let Some(t) = insert {
+            let at = f
+                .expr_cursor
+                .and_then(|c| f.expr.char_indices().nth(c).map(|(b, _)| b))
+                .unwrap_or(f.expr.len());
+            f.expr.insert_str(at, &t);
+            // Carry on typing after what was inserted.
+            let pos = f.expr[..at].chars().count() + t.chars().count();
+            f.expr_cursor = Some(pos);
+            set_cursor(ui, pos);
+            out.response.request_focus();
+        }
+        // Check as it is typed (against metadata only).
+        let other = |p: &str| {
+            let full = beside(&this_file, p);
+            open_files
+                .iter()
+                .find(|(f, _)| f == p || *f == full)
+                .map(|(_, m)| m.clone())
+        };
+        let plain = expr::check_meta(&f.expr, &meta, &other, &[]);
+        if f.late_mismatch.as_ref().is_some_and(|(src, _)| *src != f.expr) {
+            f.late_mismatch = None;
+        }
+        let mut mism: Vec<Mismatch> = match &plain {
+            Err(e) => e.mismatches.clone(),
+            Ok(_) => vec![],
+        };
+        if let Some((_, m)) = &f.late_mismatch {
+            for x in m {
+                if !mism.iter().any(|y| y.dim == x.dim) {
+                    mism.push(x.clone());
+                }
+            }
+        }
+        f.align.retain(|a| mism.iter().any(|m| m.dim == a.dim));
+        for m in &mism {
+            if !f.align.iter().any(|a| a.dim == m.dim) {
+                f.align.push(AlignDim {
+                    dim: m.dim.clone(),
+                    how: AlignHow::Linear,
+                });
+            }
+        }
+        if mism.is_empty() {
+            f.align_ok = false;
+        }
+        let summary = if mism.is_empty() {
+            plain
+        } else {
+            expr::check_meta(&f.expr, &meta, &other, &f.align)
+        };
+        let mut worked_units = None;
+        match &summary {
+            Ok(s) => {
+                let dims = if s.dims.is_empty() {
+                    "a single value".to_string()
+                } else {
+                    s.dims
+                        .iter()
+                        .map(|(n, l)| format!("{n} {l}"))
+                        .collect::<Vec<_>>()
+                        .join(" × ")
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "Result: {dims}{}",
+                        s.units.as_deref().map(|u| format!(" · {u}")).unwrap_or_default()
+                    ))
+                    .small(),
+                );
+                for n in &s.notes {
+                    ui.label(RichText::new(n).weak().small());
+                }
+                name_hint = s.name.clone();
+                worked_units = s.units.clone();
+            }
+            Err(e) if e.mismatches.is_empty() => {
+                let mut text = e.describe(&f.expr);
+                // A variable hidden because it is defined from this one.
+                if let Some(n) = edited_name.as_ref() {
+                    for p in &f.hide {
+                        let h = p.rsplit('/').next().unwrap_or(p);
+                        let missing = format!("no variable named {h}");
+                        if text.ends_with(&missing) {
+                            blocked = Some("It uses a variable defined from this one");
+                            text = text.replace(
+                                &missing,
+                                &if h == n {
+                                    format!("{n} cannot use itself")
+                                } else {
+                                    format!(
+                                        "{h} is defined after {n} (it may use it), so {n} cannot use it"
+                                    )
+                                },
+                            );
+                        }
+                    }
+                }
+                ui.colored_label(ui.visuals().error_fg_color, RichText::new(text).small());
+            }
+            Err(_) => {}
+        }
+        if let Some(note) = f.original.as_ref().and_then(|o| o.note.clone()) {
+            ui.label(RichText::new(note).weak().small());
+        }
+        if !mism.is_empty() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(RichText::new("The inputs are on different grids").strong());
+                for m in &mism {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("{}:", m.dim));
+                        ui.label(RichText::new(&m.detail).weak());
+                    });
+                    if let Some(a) = f.align.iter_mut().find(|a| a.dim == m.dim) {
+                        ui.horizontal(|ui| {
+                            ui.add_space(12.0);
+                            for h in [AlignHow::Linear, AlignHow::Nearest, AlignHow::Index] {
+                                if h == AlignHow::Index && !m.same_len {
+                                    continue;
+                                }
+                                ui.radio_value(&mut a.how, h, h.label());
+                            }
+                        });
+                    }
+                }
+                ui.label(RichText::new("The other inputs are brought onto the grid of the first variable of this file, and are missing where they do not reach. Nearest point suits masks and categories; by position pairs points one to one (two runs over different years).").weak().small());
+                ui.checkbox(&mut f.align_ok, "Line them up as chosen");
+            });
+            if !f.align_ok {
+                blocked = Some("The inputs are on different grids: choose how to line them up and tick “Line them up as chosen”");
+            }
+        }
+        // Finite-difference accuracy, for formulas with derivatives.
+        if has_derivative(&f.expr) {
+            ui.horizontal(|ui| {
+                ui.label("Accuracy");
+                ui.radio_value(&mut f.accuracy, 2, "2nd order");
+                ui.radio_value(&mut f.accuracy, 4, "4th order");
+                if f.accuracy == 6 {
+                    ui.radio_value(&mut f.accuracy, 6, "6th order");
+                }
+            })
+            .response
+            .on_hover_text(match &mesh {
+                Some((label, _)) => format!("Order of the finite-difference stencils along grid dimensions (true spacing), for every derivative in the formula. Horizontal derivatives over the cells of the {label} use a least-squares fit to each cell's neighbours instead."),
+                None => "Order of the finite-difference stencils on the true grid spacing, for every derivative in the formula. Stencils become one-sided at edges and next to missing values.".to_string(),
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.label("Units");
+            ui.add(
+                egui::TextEdit::singleline(&mut f.expr_units)
+                    .hint_text(worked_units.unwrap_or_else(|| "none".into()))
+                    .desired_width(160.0),
+            )
+            .on_hover_text("Label the result with these units instead of the worked-out ones");
+        });
+        egui::CollapsingHeader::new("Functions")
+            .id_salt("expr_help")
+            .show(ui, |ui| {
+                egui::Grid::new("expr_fns")
+                    .num_columns(2)
+                    .spacing([10.0, 2.0])
+                    .show(ui, |ui| {
+                        for (sig, what) in FUNCTION_HELP {
+                            ui.label(RichText::new(*sig).monospace().small());
+                            ui.label(RichText::new(*what).weak().small());
+                            ui.end_row();
+                        }
+                    });
+                ui.label(RichText::new("Constants pi, nan, inf. Another open file's variable: \"path/to/file.nc\":name. Odd names in backticks: `my var`. Dimensions are matched by name, so tas − mean(tas, time) subtracts the time mean at every time.").weak().small());
+            });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            ui.add(
+                egui::TextEdit::singleline(&mut f.name)
+                    .hint_text(name_hint.clone().unwrap_or_else(|| "automatic".into()))
+                    .desired_width(200.0),
+            );
+        });
+        if let Some(e) = &f.error {
+            ui.add_space(4.0);
+            ui.colored_label(ui.visuals().error_fg_color, e);
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let label = match (f.busy, f.editing.is_some()) {
+                (true, _) => "Computing…",
+                (false, true) => "Apply",
+                (false, false) => "Create and plot",
+            };
+            let mut resp = ui.add_enabled(
+                !f.busy && blocked.is_none(),
+                egui::Button::new(RichText::new(label).strong()),
+            );
+            if let Some(why) = blocked {
+                resp = resp.on_disabled_hover_text(why);
+            }
+            if resp.clicked() {
+                submit = true;
+            }
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        });
+    });
     if !open || cancel {
         app.derive = None;
     } else if submit {
         app.submit_derive();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_derivatives_in_formulas() {
+        assert!(has_derivative("ddx(T)"));
+        assert!(has_derivative("a = 2 * T\nlaplacian (a)"));
+        assert!(has_derivative("d(T, time, 2) + 1"));
+        assert!(has_derivative("vort(u, v)"));
+        assert!(!has_derivative("mean(T, time)"));
+        assert!(!has_derivative("ddx + d"));
+        assert!(!has_derivative("T # ddx(T)"));
+        assert!(!has_derivative("`ddx(odd)` * 2"));
+        assert!(!has_derivative("\"ddx(run).nc\":T"));
+        assert!(!has_derivative("sqrt(u**2 + v**2)"));
+    }
+
+    #[test]
+    fn numbers_and_conversions_read_back() {
+        assert_eq!(linear_text("T", 1.0, -273.15), "T - 273.15");
+        assert_eq!(linear_text("p", 0.01, 0.0), "p * 0.01");
+        assert_eq!(linear_text("x", 1.0, 0.0), "x");
+        assert_eq!(dim_text("time"), "time");
+        assert_eq!(dim_text("lev 2"), "`lev 2`");
     }
 }

@@ -1592,12 +1592,22 @@ impl DerivedSource {
     // ---- expressions ----
 
     fn define_expr(&self, spec: &DerivedSpec) -> Result<Variable> {
-        let Op::Expr { src, units, align } = &spec.op else {
+        let Op::Expr {
+            src,
+            units,
+            align,
+            accuracy,
+        } = &spec.op
+        else {
             unreachable!()
         };
+        if ![2, 4, 6].contains(accuracy) {
+            return Err(Error::Other("accuracy must be 2, 4 or 6".into()));
+        }
         let mut env = DefEnv {
             s: self,
             align: align.clone(),
+            accuracy: *accuracy,
             used: vec![],
             created: vec![],
         };
@@ -1648,7 +1658,7 @@ impl DerivedSource {
         let name = if !spec.name.trim().is_empty() {
             spec.name.clone()
         } else {
-            c.name.clone().unwrap_or_else(|| "expr".into())
+            c.name.clone().unwrap_or_else(|| formula_name(src))
         };
         let name = sanitize(&name);
         let group = parent_path(&rvar.path);
@@ -2640,6 +2650,27 @@ fn unique_name(meta: &DatasetMeta, group: &str, name: &str) -> String {
         .unwrap()
 }
 
+/// A name for an unnamed formula: a short one-liner spelled out
+/// (`vort(u, v)` → `vort_u_v`), else `expr`.
+fn formula_name(src: &str) -> String {
+    let lines: Vec<&str> = src
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let [line] = lines[..] else {
+        return "expr".into();
+    };
+    // Other files by their name only, without the extension.
+    let line = short_paths(line).replace(".nc\"", "\"");
+    let name = sanitize(&line);
+    if name.len() > 40 || name == "derived" || name.starts_with(|c: char| c.is_ascii_digit()) {
+        "expr".into()
+    } else {
+        name
+    }
+}
+
 /// A variable name: letters, digits and `_` only.
 fn sanitize(s: &str) -> String {
     let mut out: String = s
@@ -2693,6 +2724,7 @@ fn sup(n: u8) -> String {
 struct DefEnv<'a> {
     s: &'a DerivedSource,
     align: Vec<AlignDim>,
+    accuracy: u8,
     /// Hidden helpers the expression reads directly.
     used: Vec<String>,
     /// Hidden helpers defined for it (removed again if it fails).
@@ -2764,13 +2796,14 @@ impl Env for DefEnv<'_> {
     }
 
     fn materialize(&mut self, src: &str, _like: &VarInfo) -> std::result::Result<VarInfo, String> {
-        let key = format!("{src}{:?}", self.align);
+        let key = format!("{src}{:?}{}", self.align, self.accuracy);
         self.hidden(DerivedSpec {
             name: format!("__firstlook_e_{:016x}", fnv(&key)),
             op: Op::Expr {
                 src: src.to_string(),
                 units: None,
                 align: self.align.clone(),
+                accuracy: self.accuracy,
             },
         })
     }
@@ -2778,7 +2811,7 @@ impl Env for DefEnv<'_> {
     fn helper(&mut self, h: &Helper) -> std::result::Result<VarInfo, String> {
         let s = self.s;
         let err = |e: Error| e.to_string();
-        let acc = 2;
+        let acc = self.accuracy;
         let op = match h {
             Helper::Deriv { var, dim, order } => Op::Derivative {
                 var: var.path.clone(),

@@ -58,7 +58,7 @@ pub fn skip_to_marker(r: &mut dyn std::io::Read) -> std::io::Result<String> {
 }
 
 /// Protocol version. Client and agent refuse to talk across versions.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// What `firstlook --version` prints after the program name: the release,
 /// the protocol and the build (git commit), so the client can tell whether
@@ -68,7 +68,7 @@ pub const PROTOCOL_VERSION: u32 = 7;
 /// number in step with [`PROTOCOL_VERSION`] (a test checks).
 pub const VERSION_STRING: &str = concat!(
     env!("CARGO_PKG_VERSION"),
-    " protocol 7 build ",
+    " protocol 8 build ",
     env!("FIRSTLOOK_BUILD")
 );
 

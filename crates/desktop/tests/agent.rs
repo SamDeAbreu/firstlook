@@ -404,6 +404,7 @@ fn derived_variables_are_computed_on_the_agent() {
             src: "g = ddx(sst) * 1e5\nwhere(lat > 0, g, -g) + (sst - mean(sst, time)) ** 2".into(),
             units: None,
             align: vec![],
+            accuracy: 2,
         },
     };
     let rv = remote.define(&expr).unwrap();
@@ -436,6 +437,7 @@ fn derived_variables_are_computed_on_the_agent() {
             src: format!("{} + 1", rv.name),
             units: None,
             align: vec![],
+            accuracy: 2,
         },
     };
     let rf = remote.define(&follow).unwrap();
@@ -446,6 +448,7 @@ fn derived_variables_are_computed_on_the_agent() {
             src: "sst * 2".into(),
             units: Some("twice".into()),
             align: vec![],
+            accuracy: 2,
         },
     };
     let (rv2, changed) = remote.redefine(&rv.path, &edit).unwrap();
@@ -505,6 +508,7 @@ fn derived_variables_are_computed_on_the_agent() {
             src: "sst - \"cf_basic.nc\":sst".into(),
             units: None,
             align: vec![],
+            accuracy: 2,
         },
     };
     let b = remote.define(&beside).unwrap();

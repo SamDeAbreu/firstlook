@@ -847,6 +847,7 @@ fn expr(src: &str) -> DerivedSpec {
             src: src.into(),
             units: None,
             align: vec![],
+            accuracy: 2,
         },
     }
 }
@@ -890,6 +891,7 @@ fn expressions_elementwise_and_names() {
                 src: format!("{} * 2", w.name),
                 units: Some("bananas".into()),
                 align: vec![],
+                accuracy: 2,
             },
         })
         .unwrap();
@@ -914,6 +916,8 @@ fn expressions_use_the_derivative_engine() {
     let before = src.metadata().all_variables().count();
     let ddx = src.define(&expr("ddx(f)")).unwrap();
     assert_eq!(ddx.units(), Some("K m-1"));
+    // An unnamed one-liner is named after itself.
+    assert_eq!(ddx.name, "ddx_f");
     let grad = src
         .define(&DerivedSpec {
             name: String::new(),
@@ -926,6 +930,32 @@ fn expressions_use_the_derivative_engine() {
         })
         .unwrap();
     assert!(rel_err(&read_all(&src, &ddx.path), &read_all(&src, &grad.path)) < 1e-6);
+    // The accuracy applies to every derivative in the expression.
+    let mut four = expr("ddx(f)");
+    if let Op::Expr { accuracy, .. } = &mut four.op {
+        *accuracy = 4;
+    }
+    let ddx4 = src.define(&four).unwrap();
+    let grad4 = src
+        .define(&DerivedSpec {
+            name: String::new(),
+            op: Op::Gradient {
+                var: "/f".into(),
+                axes: lonlat(),
+                y: false,
+                accuracy: 4,
+            },
+        })
+        .unwrap();
+    let (a4, a2) = (read_all(&src, &ddx4.path), read_all(&src, &ddx.path));
+    assert!(rel_err(&a4, &read_all(&src, &grad4.path)) < 1e-6);
+    assert!(rel_err(&a4, &a2) > 1e-6, "4th order differs from 2nd");
+    if let Op::Expr { accuracy, .. } = &mut four.op {
+        *accuracy = 3;
+    }
+    assert!(src.define(&four).is_err());
+    src.remove(&ddx4.path).unwrap();
+    src.remove(&grad4.path).unwrap();
     // ∇² of a degree-1 spherical harmonic is −2/a² times itself.
     let lap = src
         .define(&expr("laplacian(f) * 6371229**2 / 2 + f"))
@@ -1041,6 +1071,7 @@ fn expressions_ask_before_aligning_grids() {
                 src: text.into(),
                 units: None,
                 align,
+                accuracy: 2,
             },
         })
         .unwrap();
@@ -1086,6 +1117,7 @@ fn redefining_updates_dependents_or_restores() {
                 src: "u".into(),
                 units: None,
                 align: vec![],
+                accuracy: 2,
             },
         },
         expr("u +* 2"),
@@ -1105,6 +1137,7 @@ fn redefining_updates_dependents_or_restores() {
                     src: "max(a, time)".into(),
                     units: None,
                     align: vec![],
+                    accuracy: 2,
                 },
             },
         )

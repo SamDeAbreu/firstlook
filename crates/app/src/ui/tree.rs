@@ -296,7 +296,7 @@ fn derive_button(app: &mut FirstLookApp, ui: &mut Ui) {
     if resp.inner.clicked()
         && let Some((d, p)) = target
     {
-        app.open_expression(d, &p);
+        app.open_derive(d, &p);
     }
     resp.response.on_disabled_hover_text(tip);
 }

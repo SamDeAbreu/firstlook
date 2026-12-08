@@ -9,6 +9,8 @@ pub(crate) mod controls;
 mod empty;
 #[cfg(not(target_arch = "wasm32"))]
 mod export_ui;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod file_browser;
 pub(crate) mod geo_view;
 mod hover;
 pub(crate) mod layout;
@@ -131,6 +133,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
         remote_ui::connect_dialog(app, &ctx);
         remote_ui::browser(app, &ctx);
         remote_ui::prompts(app, &ctx);
+        file_browser::show(app, &ctx);
     }
     widgets::drop_overlay(&ctx);
 }

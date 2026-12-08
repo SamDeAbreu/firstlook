@@ -94,6 +94,11 @@ const SETTINGS_KEY: &str = "firstlook-settings";
 /// The view open when FirstLook last closed (JSON), offered on the start page.
 const SESSION_KEY: &str = "firstlook-session";
 const MAX_RECENT: usize = 12;
+/// Why FirstLook's own file browser is shown.
+#[cfg(not(target_arch = "wasm32"))]
+const NO_SYSTEM_DIALOG: &str = "The system file dialog is not available here (it needs a desktop session with a file-chooser portal, or zenity), so FirstLook's own is shown.";
+#[cfg(not(target_arch = "wasm32"))]
+const SYSTEM_DIALOG_FAILED: &str = "The system file dialog did not open (no file-chooser portal or zenity was found), so FirstLook's own is shown.";
 
 /// What a save dialog's path is for.
 #[derive(Debug, Clone)]
@@ -236,12 +241,6 @@ pub enum Msg {
         dataset: DatasetId,
         path: String,
         result: Result<(firstlook_core::Variable, Vec<String>), String>,
-    },
-    /// Dimensions of `var` that allow spectral derivatives.
-    DeriveAxes {
-        dataset: DatasetId,
-        var: String,
-        result: Result<Vec<String>, String>,
     },
     Series {
         pane: PaneId,
@@ -457,6 +456,17 @@ pub struct FirstLookApp {
     dialog_rx: std::sync::mpsc::Receiver<Vec<PathBuf>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     dialog_tx: std::sync::mpsc::Sender<Vec<PathBuf>>,
+    /// FirstLook's own file browser, where the system dialog cannot open.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) file_browser: Option<ui::file_browser::FileBrowser>,
+    /// The folder last chosen in it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) last_dir: Option<PathBuf>,
+    /// Dialog threads whose system dialog did not open ask for it here.
+    #[cfg(not(target_arch = "wasm32"))]
+    browse_rx: std::sync::mpsc::Receiver<ui::file_browser::Request>,
+    #[cfg(not(target_arch = "wasm32"))]
+    browse_tx: std::sync::mpsc::Sender<ui::file_browser::Request>,
     pub(crate) settings: Settings,
     pub(crate) colormaps: ColormapRegistry,
     pub(crate) notices: Vec<Notice>,
@@ -553,6 +563,8 @@ impl FirstLookApp {
             );
         }
         let (dialog_tx, dialog_rx) = std::sync::mpsc::channel();
+        #[cfg(not(target_arch = "wasm32"))]
+        let (browse_tx, browse_rx) = std::sync::mpsc::channel();
         let (save_tx, save_rx) = std::sync::mpsc::channel();
         let store = TileStore::new(settings.cache_mb << 20);
         let workers = std::thread::available_parallelism()
@@ -618,6 +630,14 @@ impl FirstLookApp {
             tile_slots: workers,
             dialog_rx,
             dialog_tx,
+            #[cfg(not(target_arch = "wasm32"))]
+            file_browser: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_dir: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            browse_rx,
+            #[cfg(not(target_arch = "wasm32"))]
+            browse_tx,
             settings,
             colormaps,
             notices: Vec::new(),
@@ -795,11 +815,24 @@ impl FirstLookApp {
     pub(crate) fn open_dialog(&mut self, ctx: &egui::Context) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            use ui::file_browser::{BrowseFor, Request};
+            let title = "Open NetCDF or HDF5 files";
+            if !ui::file_browser::system_dialog_available() {
+                self.browse(Request {
+                    what: BrowseFor::Open,
+                    title: title.into(),
+                    name: String::new(),
+                    why: NO_SYSTEM_DIALOG.into(),
+                });
+                return;
+            }
             let tx = self.dialog_tx.clone();
+            let browse = self.browse_tx.clone();
             let ctx = ctx.clone();
             let spawned = std::thread::Builder::new()
                 .name("file-dialog".into())
                 .spawn(move || {
+                    let start = std::time::Instant::now();
                     let picked = rfd::FileDialog::new()
                         .set_title("Open NetCDF or HDF5 files")
                         .add_filter("NetCDF / HDF5", firstlook_core::open::EXTENSIONS)
@@ -809,8 +842,15 @@ impl FirstLookApp {
                         .pick_files();
                     if let Some(paths) = picked {
                         let _ = tx.send(paths);
-                        ctx.request_repaint();
+                    } else if start.elapsed() < ui::file_browser::TOO_QUICK {
+                        let _ = browse.send(Request {
+                            what: BrowseFor::Open,
+                            title: title.into(),
+                            name: String::new(),
+                            why: SYSTEM_DIALOG_FAILED.into(),
+                        });
                     }
+                    ctx.request_repaint();
                 });
             if let Err(e) = spawned {
                 self.notify(
@@ -827,18 +867,35 @@ impl FirstLookApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn open_folder_dialog(&mut self, ctx: &egui::Context) {
         {
+            use ui::file_browser::{BrowseFor, Request};
+            let title = "Open a folder of files as one dataset";
+            if !ui::file_browser::system_dialog_available() {
+                self.browse(Request {
+                    what: BrowseFor::Folder,
+                    title: title.into(),
+                    name: String::new(),
+                    why: NO_SYSTEM_DIALOG.into(),
+                });
+                return;
+            }
             let tx = self.dialog_tx.clone();
+            let browse = self.browse_tx.clone();
             let ctx = ctx.clone();
             let spawned = std::thread::Builder::new()
                 .name("folder-dialog".into())
                 .spawn(move || {
-                    if let Some(dir) = rfd::FileDialog::new()
-                        .set_title("Open a folder of files as one dataset")
-                        .pick_folder()
-                    {
+                    let start = std::time::Instant::now();
+                    if let Some(dir) = rfd::FileDialog::new().set_title(title).pick_folder() {
                         let _ = tx.send(vec![dir]);
-                        ctx.request_repaint();
+                    } else if start.elapsed() < ui::file_browser::TOO_QUICK {
+                        let _ = browse.send(Request {
+                            what: BrowseFor::Folder,
+                            title: title.into(),
+                            name: String::new(),
+                            why: SYSTEM_DIALOG_FAILED.into(),
+                        });
                     }
+                    ctx.request_repaint();
                 });
             if let Err(e) = spawned {
                 self.notify(
@@ -2273,11 +2330,6 @@ impl FirstLookApp {
                     path,
                     result,
                 } => self.on_redefined(dataset, &path, result),
-                Msg::DeriveAxes {
-                    dataset,
-                    var,
-                    result,
-                } => self.on_derive_axes(dataset, &var, result),
                 Msg::Coords { pane, var, coords } => {
                     match self.panes.get_mut(&pane).map(|e| &mut e.pane) {
                         Some(Pane::Map(m)) if m.var.path == var => {
@@ -2360,6 +2412,10 @@ impl FirstLookApp {
         }
         while let Ok((kind, path)) = self.save_rx.try_recv() {
             self.save_to(kind, path);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        while let Ok(req) = self.browse_rx.try_recv() {
+            self.browse_instead(req);
         }
     }
 
@@ -3376,34 +3432,6 @@ impl FirstLookApp {
         ctx.request_repaint();
     }
 
-    /// Coordinates of `var`'s dimensions as loaded by any open pane showing
-    /// it (`None` where no pane has them).
-    pub(crate) fn loaded_coords(
-        &self,
-        dataset: DatasetId,
-        var: &str,
-        ndim: usize,
-    ) -> Vec<Option<Coord>> {
-        let mut out: Vec<Option<Coord>> = vec![None; ndim];
-        for e in self.panes.values() {
-            let (ds, path, coords) = match &e.pane {
-                Pane::Map(m) => (m.dataset, &m.var.path, &m.coords),
-                Pane::Scene(s) => (s.dataset, &s.var.path, &s.coords),
-                Pane::Mesh(m) => (m.dataset, &m.var.path, &m.coords),
-                _ => continue,
-            };
-            if ds != dataset || path != var || coords.len() != ndim {
-                continue;
-            }
-            for (slot, c) in out.iter_mut().zip(coords) {
-                if slot.is_none() && (c.values.is_some() || c.labels.is_some()) {
-                    *slot = Some(c.clone());
-                }
-            }
-        }
-        out
-    }
-
     /// Whether a remote connection is still being set up (a view waits
     /// for its remote files meanwhile).
     pub(crate) fn remote_busy(&self) -> bool {
@@ -3438,17 +3466,29 @@ impl FirstLookApp {
                 self.save_to(kind, PathBuf::from(dir).join(default_name));
                 return;
             }
-            let tx = self.save_tx.clone();
-            let ctx = self.egui_ctx.clone();
+            use ui::file_browser::{BrowseFor, Request};
             let title = title.to_string();
             let name = default_name.to_string();
             let filters: Vec<(String, Vec<String>)> = filters
                 .iter()
                 .map(|(n, e)| (n.to_string(), e.iter().map(|x| x.to_string()).collect()))
                 .collect();
+            if !ui::file_browser::system_dialog_available() {
+                self.browse(Request {
+                    what: BrowseFor::Save { kind, filters },
+                    title,
+                    name,
+                    why: NO_SYSTEM_DIALOG.into(),
+                });
+                return;
+            }
+            let tx = self.save_tx.clone();
+            let browse = self.browse_tx.clone();
+            let ctx = self.egui_ctx.clone();
             let spawned = std::thread::Builder::new()
                 .name("save-dialog".into())
                 .spawn(move || {
+                    let start = std::time::Instant::now();
                     let mut d = rfd::FileDialog::new()
                         .set_title(&title)
                         .set_file_name(&name);
@@ -3457,8 +3497,15 @@ impl FirstLookApp {
                     }
                     if let Some(p) = d.save_file() {
                         let _ = tx.send((kind, p));
-                        ctx.request_repaint();
+                    } else if start.elapsed() < ui::file_browser::TOO_QUICK {
+                        let _ = browse.send(Request {
+                            what: BrowseFor::Save { kind, filters },
+                            title,
+                            name,
+                            why: SYSTEM_DIALOG_FAILED.into(),
+                        });
                     }
+                    ctx.request_repaint();
                 });
             if let Err(e) = spawned {
                 self.notify(

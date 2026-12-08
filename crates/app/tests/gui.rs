@@ -1,0 +1,183 @@
+//! GUI tests: the real app, driven headlessly through its accessibility
+//! tree (widgets found by their text or hover text, as a person would), no
+//! GPU or display needed. Each covers a problem a unit test would miss.
+
+use egui::accesskit::Role;
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use firstlook_app::FirstLookApp;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+fn data(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/data")
+        .join(name)
+}
+
+/// A fresh folder for one test's files.
+fn scratch(test: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("firstlook-gui-{test}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn app(paths: Vec<PathBuf>) -> Harness<'static, FirstLookApp> {
+    Harness::builder()
+        .with_size([1600.0, 900.0])
+        // Icon buttons are named by their hover text; some sliders and
+        // drag values are not named yet.
+        .with_accessibility_check(false)
+        .build_eframe(move |cc| FirstLookApp::new(cc, paths))
+}
+
+/// Step the app (its file reads run on other threads) until `done`.
+fn wait(
+    h: &mut Harness<'_, FirstLookApp>,
+    what: &str,
+    done: impl Fn(&Harness<'_, FirstLookApp>) -> bool,
+) {
+    let start = Instant::now();
+    while !done(h) {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "timed out waiting for {what}"
+        );
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Let the frame settle (layouts that need a second pass).
+    for _ in 0..3 {
+        h.step();
+    }
+}
+
+fn has(h: &Harness<'_, FirstLookApp>, label: &str) -> bool {
+    h.query_by_label(label).is_some()
+}
+
+#[test]
+fn a_long_file_name_keeps_the_close_button_and_the_panel_width() {
+    let dir = scratch("long-name");
+    let name = "ITP_ML_Deepening_Nz256_ITP63_mom_true_buoy_true_coupled_ri_3D_with_a_long_tail.nc";
+    let path = dir.join(name);
+    std::fs::copy(data("cf_basic.nc"), &path).unwrap();
+    let mut h = app(vec![path]);
+    wait(&mut h, "the file to open", |h| has(h, name));
+    // The pane opens too: its layout settles once it is drawn.
+    wait(&mut h, "the pane", |h| has(h, "Close this pane"));
+    let header = h.get_by_label(name).rect();
+    let close = h.get_by_label("Close this file").rect();
+    assert!(
+        header.max.x <= close.min.x + 0.5,
+        "the name ({header:?}) runs under the close button ({close:?})"
+    );
+    // The Data panel keeps its width (it once grew to fit the name).
+    assert!(close.max.x < 320.0, "the Data panel widened: {close:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_derived_formula_offers_accuracy_for_derivatives_and_is_created() {
+    let mut h = app(vec![data("cf_basic.nc")]);
+    wait(&mut h, "the variable", |h| {
+        h.query_by(|n| {
+            n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("sst  ("))
+        })
+        .is_some()
+    });
+    h.get_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("sst  (")))
+        .click();
+    h.step();
+    h.get_by_label("+ Derive").click();
+    wait(&mut h, "the Derive dialog", |h| has(h, "Create and plot"));
+    // No presets: the formula box, starting from the variable.
+    assert!(!has(&h, "Presets"));
+    assert!(!has(&h, "4th order"), "accuracy shown without a derivative");
+    let formula = |h: &Harness<'_, FirstLookApp>| {
+        h.get_by(|n| {
+            n.role() == Role::MultilineTextInput
+                || (n.role() == Role::TextInput && n.value().as_deref() == Some("sst"))
+        })
+        .accesskit_node()
+        .id()
+    };
+    let id = formula(&h);
+    let node = h.get_by(|n| n.id() == id);
+    node.focus();
+    h.step();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.step();
+    h.get_by(|n| n.id() == id).type_text("ddx(sst)");
+    wait(&mut h, "the accuracy choice", |h| has(h, "4th order"));
+    h.get_by_label("4th order").click();
+    h.step();
+    h.get_by_label("Create and plot").click();
+    wait(&mut h, "the new variable", |h| {
+        h.query_by(|n| {
+            n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("∂ ddx_sst  ("))
+        })
+        .is_some()
+    });
+    assert!(!has(&h, "Create and plot"), "the dialog stays open");
+}
+
+#[test]
+fn saving_works_without_a_system_file_dialog() {
+    // SAFETY: no other test in this binary reads this variable, and none
+    // reads the environment while this one sets it.
+    unsafe { std::env::set_var("FIRSTLOOK_FILE_DIALOG", "builtin") };
+    let dir = scratch("save");
+    let mut h = app(vec![data("cf_basic.nc")]);
+    wait(&mut h, "the map pane", |h| has(h, "Close this pane"));
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::E);
+    wait(&mut h, "the Export dialog", |h| has(h, "Data"));
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Data"))
+        .click();
+    wait(&mut h, "the data options", |h| has(h, "CSV"));
+    h.get_by_label("Save…").click();
+    // FirstLook's own browser, saying why.
+    wait(&mut h, "the file browser", |h| {
+        h.query_by_label_contains("system file dialog is not available")
+            .is_some()
+            && h.query_all_by_value("firstlook.csv").next().is_some()
+    });
+    let target = dir.join("sst.csv");
+    let field = h
+        .get_by(|n| n.role() == Role::TextInput && n.value().as_deref() == Some("firstlook.csv"))
+        .accesskit_node()
+        .id();
+    h.get_by(|n| n.id() == field).focus();
+    h.step();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.step();
+    h.get_by(|n| n.id() == field)
+        .type_text(&target.display().to_string());
+    h.step();
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Save"))
+        .click();
+    wait(&mut h, "the file to be written", |_| file_done(&target));
+    let text = std::fs::read_to_string(&target).unwrap();
+    assert!(text.lines().count() > 10, "{text}");
+    assert!(!has(&h, "Save"), "the browser stays open");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn file_done(p: &Path) -> bool {
+    std::fs::metadata(p).is_ok_and(|m| m.len() > 0)
+}
+
+#[test]
+fn a_grid_without_geography_can_be_sliced_as_a_shell() {
+    let mut h = app(vec![data("wrapped_box.nc")]);
+    wait(&mut h, "the pane", |h| has(h, "Close this pane"));
+    h.get_by_label_contains("The field on a globe").click();
+    wait(&mut h, "the z level choice", |h| {
+        h.query_by_label_contains("All z levels (shell)").is_some()
+    });
+    h.get_by_label_contains("All z levels (shell)").click();
+    wait(&mut h, "the shell controls", |h| {
+        h.query_by_label_contains("Cut a wedge").is_some()
+    });
+}

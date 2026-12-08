@@ -199,7 +199,14 @@ pub enum Op {
         units: Option<String>,
         /// How to line up inputs whose grids differ, per dimension.
         align: Vec<AlignDim>,
+        /// Order of accuracy of the finite differences in its derivatives.
+        #[serde(default = "two")]
+        accuracy: u8,
     },
+}
+
+fn two() -> u8 {
+    2
 }
 
 /// A reduction along a dimension.

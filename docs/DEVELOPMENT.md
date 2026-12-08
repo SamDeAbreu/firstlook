@@ -31,6 +31,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 ```
 
+`crates/app/tests/gui.rs` runs the real app headlessly with [egui_kittest](https://crates.io/crates/egui_kittest): no display or GPU, so it runs in CI on Linux, macOS and Windows. Tests find widgets the way a person does, by their text or hover text (through the accessibility tree), then click, type and check what changed. They cover regressions a unit test would miss: a long file name widening the Data panel, the Derive dialog's accuracy row and creation, saving without a system file dialog, and the shell on a non-geographic grid. Add one for each GUI bug fixed.
+
 ## The browser front end
 
 `crates/web` is the browser entry point: the same app crate, compiled to `wasm32-unknown-unknown`. [`scripts/web/build.sh`](../scripts/web/build.sh) builds the bundle into `dist/web`. It needs `rustup target add wasm32-unknown-unknown` and `wasm-bindgen-cli` of the version in `Cargo.lock`; the script prints the install command. `firstlook serve --web-dir dist/web` serves it from there. Release builds compile it in (`FIRSTLOOK_WEB_DIST=$PWD/dist/web cargo build --release -p firstlook`), and without either, `firstlook serve` says how to get it. [`scripts/web/smoke.js`](../scripts/web/smoke.js) loads a served page in headless Chromium and checks that the app connects and opens the served file; CI runs it against the portable Linux build.
