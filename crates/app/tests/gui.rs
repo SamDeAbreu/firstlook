@@ -75,7 +75,9 @@ fn a_long_file_name_keeps_the_close_button_and_the_panel_width() {
     );
     // The Data panel keeps its width (it once grew to fit the name).
     assert!(close.max.x < 320.0, "the Data panel widened: {close:?}");
-    std::fs::remove_dir_all(dir).unwrap();
+    // The app holds the file open (Windows will not delete it until closed).
+    drop(h);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -161,7 +163,8 @@ fn saving_works_without_a_system_file_dialog() {
     let text = std::fs::read_to_string(&target).unwrap();
     assert!(text.lines().count() > 10, "{text}");
     assert!(!has(&h, "Save"), "the browser stays open");
-    std::fs::remove_dir_all(dir).unwrap();
+    drop(h);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn file_done(p: &Path) -> bool {
