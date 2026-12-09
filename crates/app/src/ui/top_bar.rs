@@ -163,6 +163,14 @@ fn view_items(app: &mut FirstLookApp, ui: &mut Ui) {
     }
     ui.separator();
     ui.menu_button("Share session", |ui| share_items(app, ui));
+    if ui
+        .button("Copy as Python (netCDF4)")
+        .on_hover_text("Code that reads what the focused pane shows (the same variable, steps and region) with netCDF4 and plots it with matplotlib")
+        .clicked()
+    {
+        app.copy_python(None);
+        ui.close();
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if ui
         .add(egui::Button::new("Export view…").shortcut_text("Ctrl+E"))

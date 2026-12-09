@@ -521,11 +521,14 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
         let [h0, h1] = f.across(shown_x);
         painter.line_segment([h0, h1], Stroke::new(1.0, weak));
         if let Some((time, units)) = x_kind.clone() {
-            ctx.share_pointer(super::pointer::At::Line {
-                x: shown_x,
-                time,
-                units,
-            });
+            ctx.share_pointer(
+                super::pointer::At::Line {
+                    x: shown_x,
+                    time,
+                    units,
+                },
+                None,
+            );
         }
         // (color, series name, value): a long name is shortened to fit.
         let mut lines: Vec<(Color32, String, String)> = Vec::new();

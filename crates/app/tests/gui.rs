@@ -57,6 +57,13 @@ fn has(h: &Harness<'_, FirstLookApp>, label: &str) -> bool {
     h.query_by_label(label).is_some()
 }
 
+/// The focused pane's Python has `text` (it has become that kind of pane).
+fn code_has(h: &Harness<'_, FirstLookApp>, text: &str) -> bool {
+    h.state()
+        .python_for_focused()
+        .is_ok_and(|c| c.contains(text))
+}
+
 #[test]
 fn a_long_file_name_keeps_the_close_button_and_the_panel_width() {
     let dir = scratch("long-name");
@@ -183,4 +190,150 @@ fn a_grid_without_geography_can_be_sliced_as_a_shell() {
     wait(&mut h, "the shell controls", |h| {
         h.query_by_label_contains("Cut a wedge").is_some()
     });
+}
+
+/// Run Python `code` (with netCDF4) when this machine has it; `None` if not.
+fn run_python(code: &str, dir: &Path) -> Option<std::process::Output> {
+    let ok = std::process::Command::new("python3")
+        .args(["-c", "import netCDF4, numpy, matplotlib"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        return None;
+    }
+    let script = dir.join("pane.py");
+    std::fs::write(&script, code).unwrap();
+    Some(
+        std::process::Command::new("python3")
+            .arg(&script)
+            .env("MPLBACKEND", "Agg")
+            .output()
+            .unwrap(),
+    )
+}
+
+fn check_python(h: &Harness<'_, FirstLookApp>, dir: &Path, expect: &[&str]) {
+    let code = h.state().python_for_focused().unwrap();
+    if std::env::var("SHOW_PY").is_ok() {
+        eprintln!("-----\n{code}");
+    }
+    for e in expect {
+        assert!(code.contains(e), "missing {e:?} in\n{code}");
+    }
+    if let Some(out) = run_python(&code, dir) {
+        assert!(
+            out.status.success(),
+            "the code failed:\n{code}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn copy_as_python_reads_what_each_pane_shows() {
+    let dir = scratch("python");
+    let mut h = app(vec![data("cf_basic.nc")]);
+    wait(&mut h, "the map pane", |h| has(h, "Close this pane"));
+    // A map: the variable at its time step.
+    check_python(
+        &h,
+        &dir,
+        &[
+            "netCDF4.Dataset(",
+            "variables[\"sst\"]",
+            "[0, :, :]",
+            "time = 2000-01-01",
+        ],
+    );
+    // A variable in a group, as a line plot along depth.
+    h.get_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("temp  (")))
+        .click();
+    let volume = "The 3-D field as a volume";
+    wait(&mut h, "temp's map", |h| {
+        h.query_by_label_contains(volume).is_some()
+    });
+    h.get_by_label_contains("as a 1-D profile in this pane")
+        .click();
+    wait(&mut h, "the line plot", |h| code_has(h, "ax.plot("));
+    check_python(
+        &h,
+        &dir,
+        &["groups[\"ocean\"].variables[\"temp\"]", "ax.plot("],
+    );
+    // The same as a volume.
+    h.get_by_label_contains(volume).click();
+    wait(&mut h, "the volume", |h| code_has(h, "mean(axis="));
+    check_python(&h, &dir, &["[:, :, :]", "mean(axis="]);
+    drop(h);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn python_series_match_what_firstlook_computed() {
+    use firstlook_app::Action;
+    let dir = scratch("python-series");
+    let mut h = app(vec![data("cf_basic.nc")]);
+    wait(&mut h, "the map pane", |h| has(h, "Close this pane"));
+    let map = h.state().focused_id().unwrap();
+    // A point, a box and a polygon on the sst map (lon 36 × lat 18 cells).
+    h.state_mut().act(Action::Pick {
+        pane: map,
+        ix: 20,
+        iy: 11,
+    });
+    h.state_mut().act(Action::Area {
+        pane: map,
+        x: (10, 20),
+        y: (3, 9),
+    });
+    h.state_mut().act(Action::AreaPolygon {
+        pane: map,
+        poly: vec![[5.0, 2.0], [15.0, 3.0], [9.0, 12.0]],
+    });
+    let line = |h: &Harness<'_, FirstLookApp>| {
+        h.state()
+            .pane_ids()
+            .into_iter()
+            .find(|&p| h.state().series_values(p).len() == 3)
+    };
+    wait(&mut h, "the three series", |h| {
+        line(h).is_some_and(|p| h.state().series_values(p).iter().all(Option::is_some))
+    });
+    let p = line(&h).unwrap();
+    let want: Vec<Vec<f32>> = h
+        .state()
+        .series_values(p)
+        .into_iter()
+        .map(Option::unwrap)
+        .collect();
+    let code = h.state().python_for_pane(p).unwrap();
+    assert!(code.contains("np.ma.average"), "{code}");
+    if std::env::var("SHOW_PY").is_ok() {
+        eprintln!("-----\n{code}");
+    }
+    let code = format!(
+        "{code}\nimport json\nprint(json.dumps([[float(v) for v in np.ma.filled(np.ma.asarray(s, dtype=float), np.nan)] for s in (s1, s2, s3)]))\n"
+    );
+    let Some(out) = run_python(&code, &dir) else {
+        return;
+    };
+    assert!(
+        out.status.success(),
+        "{code}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let got: Vec<Vec<f64>> = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    for (k, (g, w)) in got.iter().zip(&want).enumerate() {
+        assert_eq!(g.len(), w.len(), "series {}", k + 1);
+        for (a, b) in g.iter().zip(w) {
+            assert!(
+                (a - *b as f64).abs() <= 1e-4 * a.abs().max(1.0),
+                "series {}: Python {g:?} vs FirstLook {w:?}\n{code}",
+                k + 1
+            );
+        }
+    }
+    drop(h);
+    let _ = std::fs::remove_dir_all(dir);
 }

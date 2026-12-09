@@ -55,11 +55,16 @@ pub struct PaneCtx<'a> {
 
 impl PaneCtx<'_> {
     /// Share the pointer's place with the other linked panes.
-    pub(crate) fn share_pointer(&mut self, at: super::pointer::At) {
+    pub(crate) fn share_pointer(
+        &mut self,
+        at: super::pointer::At,
+        z: Option<super::pointer::AxisAt>,
+    ) {
         if !self.print && !self.exporting {
             *self.pointer_out = Some(super::pointer::Pointer {
                 from: self.id,
                 at,
+                z,
                 steps: self.linked,
                 view: self.link_view,
             });

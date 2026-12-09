@@ -576,7 +576,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
         if idx[0] >= 0.0 && idx[1] >= 0.0 && idx[0] < nx as f64 && idx[1] < ny as f64 {
             let (ix, iy) = (idx[0] as usize, idx[1] as usize);
             let found = value_at(ctx, &plane, level, overview, ix, iy);
-            ctx.share_pointer(pointer_at(m, [idx[0] - 0.5, idx[1] - 0.5]));
+            ctx.share_pointer(pointer_at(m, [idx[0] - 0.5, idx[1] - 0.5]), level_at(m));
             let f = found.map(|x| x.1).unwrap_or(1);
             let (cx, cy) = ((ix / f * f) as f64, (iy / f * f) as f64);
             let cell = Rect::from_two_pos(
@@ -656,6 +656,24 @@ pub(crate) fn pointer_at(m: &MapPane, fi: [f64; 2]) -> pointer::At {
     } else {
         pointer::At::Plane([pointer::axis_at(cx, fi[0]), pointer::axis_at(cy, fi[1])])
     }
+}
+
+/// The vertical level the map shows, if it has a vertical dimension.
+pub(crate) fn level_at(m: &MapPane) -> Option<pointer::AxisAt> {
+    (0..m.var.ndim())
+        .filter(|&d| d != m.x_dim && d != m.y_dim)
+        .find(|&d| {
+            matches!(
+                m.cf.dims.get(d).map(|c| c.kind),
+                Some(firstlook_core::cf::AxisKind::Vertical { .. })
+            )
+        })
+        .and_then(|d| {
+            Some(pointer::axis_at(
+                m.coords.get(d)?,
+                *m.indices.get(d)? as f64,
+            ))
+        })
 }
 
 /// Where `at` falls on this map's grid (fractional x, y cell index).
@@ -1049,6 +1067,15 @@ pub(crate) fn cell_menu(
             format!("Plot along {} at this {}", name(m.y_dim), name(m.x_dim)),
             m.y_dim,
         );
+        ui.separator();
+        if ui
+            .button("Copy as Python (netCDF4)")
+            .on_hover_text("Code that reads what this map shows (the same step and the part on screen) with netCDF4 and plots it with matplotlib")
+            .clicked()
+        {
+            ctx.actions.push(Action::CopyPython(ctx.id));
+            ui.close();
+        }
     });
 }
 

@@ -11,6 +11,7 @@ pub mod icons;
 pub mod jobs;
 pub mod mesh_pane;
 pub mod panes;
+mod python_code;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod remote;
 #[cfg(not(target_arch = "wasm32"))]
@@ -264,6 +265,8 @@ pub enum PlotAs {
 /// Things panes and panels ask the app to do (applied after drawing).
 pub enum Action {
     Focus(PaneId),
+    /// Copy Python (netCDF4) that reads what the pane shows.
+    CopyPython(PaneId),
     Pick {
         pane: PaneId,
         ix: usize,
@@ -2436,6 +2439,7 @@ impl FirstLookApp {
                     }
                 }
                 Action::Pick { pane, ix, iy } => self.pick(pane, ix, iy),
+                Action::CopyPython(p) => self.copy_python(Some(p)),
                 Action::ProfileAt {
                     pane,
                     along,

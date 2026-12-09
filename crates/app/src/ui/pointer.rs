@@ -40,6 +40,9 @@ pub(crate) enum At {
 pub(crate) struct Pointer {
     pub from: PaneId,
     pub at: At,
+    /// The vertical level there, when the pane shows one (a 3-D view's
+    /// point, or the level a map is on), for 3-D views to mark.
+    pub z: Option<AxisAt>,
     /// What the pane under the pointer is linked by: steps (the chain
     /// button) and Link view. Panes linked the same way follow it.
     pub steps: bool,
@@ -187,6 +190,7 @@ mod tests {
         let p = Pointer {
             from: 1,
             at: At::LonLat([0.0, 0.0]),
+            z: None,
             steps: true,
             view: false,
         };

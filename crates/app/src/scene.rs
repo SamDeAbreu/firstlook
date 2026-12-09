@@ -635,7 +635,7 @@ impl ScenePane {
     }
 
     /// Fraction (0–1) along world axis `k` of coordinate value `v`.
-    fn frac_of(&self, k: usize, v: f64) -> Option<f32> {
+    pub(crate) fn frac_of(&self, k: usize, v: f64) -> Option<f32> {
         if let Some(SceneData::Points { extent, .. }) = &self.data {
             let [a, b] = extent[k];
             return (b != a).then(|| (v as f32 - a) / (b - a));

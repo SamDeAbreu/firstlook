@@ -292,7 +292,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MeshPane, ui: &mut Ui) {
         let v = m.values.as_ref().and_then(|v| v.data.get(c).copied());
         let q = view.to_plane(rect, pos);
         if let Some(ll) = params.inverse(q[0], q[1]) {
-            ctx.share_pointer(super::pointer::At::LonLat(ll));
+            ctx.share_pointer(super::pointer::At::LonLat(ll), None);
         }
         let poly: Vec<Pos2> = g
             .geometry

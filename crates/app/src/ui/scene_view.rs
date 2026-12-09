@@ -97,32 +97,36 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
         };
         // Hover: the value and coordinates under the pointer.
         if !ctx.print
-            && ctx.settings.show_hover_card
             && !resp.dragged()
             && let Some(ptr) = resp.hover_pos()
             && let Some(h) = firstlook_render::probe(&pick_input(s, rect, ptr, &content, globe))
         {
             let readout = readout(s, &h, globe);
+            if let Some((at, z)) = shared_place(s, &h, globe) {
+                ctx.share_pointer(at, z);
+            }
             let swatch = readout.value.and_then(|v| {
                 let i = ctx.colormaps.index_of(&s.color.cmap)?;
                 let t = scene_norm(s).apply(v) as f32;
                 let [r, g, b] = ctx.colormaps.get(i).sample(t, s.color.reversed);
                 Some(egui::Color32::from_rgb(r, g, b))
             });
-            super::hover::card_with(
-                ui,
-                rect,
-                ptr,
-                s.var.display_name(),
-                // No units on "the Earth's surface" or "nothing drawn here".
-                if readout.value.is_some() {
-                    s.var.units().unwrap_or("")
-                } else {
-                    ""
-                },
-                swatch,
-                &readout,
-            );
+            if ctx.settings.show_hover_card {
+                super::hover::card_with(
+                    ui,
+                    rect,
+                    ptr,
+                    s.var.display_name(),
+                    // No units on "the Earth's surface" or "nothing drawn here".
+                    if readout.value.is_some() {
+                        s.var.units().unwrap_or("")
+                    } else {
+                        ""
+                    },
+                    swatch,
+                    &readout,
+                );
+            }
             *ctx.hover = Some(readout);
         }
         // Double-click: turn around the point under the pointer.
@@ -209,6 +213,39 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
                 runs
             };
             a.paint(&painter, &map);
+        }
+        // The pointer over another linked pane: where it is in this box.
+        if let Some(ptr) = ctx.pointer.clone()
+            && let Some(mark) = mark_of(s, &ptr, globe)
+        {
+            let eye: [f32; 3] = s.camera.eye().into();
+            let to_screen = |w: [f32; 3]| -> Option<egui::Pos2> {
+                if globe.is_some() && behind_the_globe(eye, w) {
+                    return None;
+                }
+                let n = s.camera.project(aspect, w)?;
+                Some(pos2(
+                    rect.center().x + n[0] * rect.width() / 2.0,
+                    rect.center().y - n[1] * rect.height() / 2.0,
+                ))
+            };
+            if let Some([a, b]) = mark.column
+                && let (Some(a), Some(b)) = (to_screen(a), to_screen(b))
+            {
+                painter.line_segment(
+                    [a, b],
+                    egui::Stroke::new(3.0, Color32::from_black_alpha(120)),
+                );
+                painter.line_segment([a, b], egui::Stroke::new(1.2, Color32::WHITE));
+            }
+            if let Some(p) = to_screen(mark.at) {
+                let label = if mark.has_value {
+                    super::pointer::value_label(mark.value, s.var.units())
+                } else {
+                    String::new()
+                };
+                super::pointer::crosshair(&painter, rect, p, &label, dark);
+            }
         }
         // The globe shows its own orientation (pole up, coastlines).
         if !ctx.print && globe.is_none() {
@@ -358,6 +395,133 @@ fn behind_the_globe(eye: [f32; 3], w: [f32; 3]) -> bool {
     }
     let t = -b - disc.sqrt();
     t > 0.0 && t < len
+}
+
+/// The place under the pointer, for the other linked panes: longitude and
+/// latitude (or grid coordinates) and the level when it is in the data.
+fn shared_place(
+    s: &ScenePane,
+    h: &firstlook_render::Probe,
+    globe: Option<firstlook_render::GlobeGeom>,
+) -> Option<(super::pointer::At, Option<super::pointer::AxisAt>)> {
+    use super::pointer::{At, axis_at};
+    if s.points.is_some() {
+        return None;
+    }
+    let at = s.coords_at(h.pos);
+    let (x, y) = (at[0]?, at[1]?);
+    let (cx, cy) = (s.coords.get(s.x_dim)?, s.coords.get(s.y_dim)?);
+    let place = if is_lonlat(s) {
+        At::LonLat([x, y])
+    } else {
+        At::Plane([axis_at(cx, cx.index_of(x)?), axis_at(cy, cy.index_of(y)?)])
+    };
+    // A level only for a point in the data (not the Earth or empty space).
+    let z = match (h.value, at[2], s.z_dim, globe) {
+        (Some(_), Some(z), Some(d), _) => {
+            let c = s.coords.get(d)?;
+            c.index_of(z).map(|i| axis_at(c, i))
+        }
+        _ => None,
+    };
+    Some((place, z))
+}
+
+fn is_lonlat(s: &ScenePane) -> bool {
+    use firstlook_core::cf::AxisKind;
+    s.cf.dims.get(s.x_dim).map(|c| c.kind) == Some(AxisKind::Longitude)
+        && s.cf.dims.get(s.y_dim).map(|c| c.kind) == Some(AxisKind::Latitude)
+}
+
+/// Where a linked pane's pointer is in this view (world coordinates).
+struct Mark {
+    at: [f32; 3],
+    /// The column through it, bottom to top, when the level is not known.
+    column: Option<[[f32; 3]; 2]>,
+    value: Option<f32>,
+    /// A value belongs there (else the place is marked without one).
+    has_value: bool,
+}
+
+fn mark_of(
+    s: &ScenePane,
+    ptr: &super::pointer::Pointer,
+    globe: Option<firstlook_render::GlobeGeom>,
+) -> Option<Mark> {
+    use super::pointer::{At, index_of_degrees, index_on};
+    if s.points.is_some() {
+        return None;
+    }
+    let (cx, cy) = (s.coords.get(s.x_dim)?, s.coords.get(s.y_dim)?);
+    let (x, y) = match &ptr.at {
+        At::LonLat([lon, lat]) if is_lonlat(s) => {
+            index_of_degrees(cx, *lon)?;
+            index_of_degrees(cy, *lat)?;
+            (*lon, *lat)
+        }
+        At::Plane([ax, ay]) => (
+            cx.value_at(index_on(cx, ax)?),
+            cy.value_at(index_on(cy, ay)?),
+        ),
+        _ => return None,
+    };
+    let (fx, fy) = (s.frac_of(0, x)?, s.frac_of(1, y)?);
+    match (s.kind, &s.data) {
+        (SceneKind::Surface, Some(SceneData::Surface(g))) => {
+            let (w, gh) = (g.width as usize, g.height as usize);
+            let (i, j) = (
+                (fx * (w.max(2) - 1) as f32).round() as usize,
+                (fy * (gh.max(2) - 1) as f32).round() as usize,
+            );
+            let v = g.data.get(j.min(gh - 1) * w + i.min(w - 1)).copied();
+            let mut at = s.world_of(x, y, None)?;
+            let h = s.half();
+            if let Some(v) = v.filter(|v| v.is_finite()) {
+                at[1] = (scene_norm(s).raw(v as f64).clamp(0.0, 1.0) as f32 - 0.5) * 2.0 * h[1];
+            }
+            Some(Mark {
+                at,
+                column: None,
+                value: v,
+                has_value: true,
+            })
+        }
+        (SceneKind::Volume, Some(SceneData::Volume(vol))) => {
+            let zc = s.coords.get(s.z_dim?)?;
+            let ends = [s.value_of(2, 0.0)?, s.value_of(2, 1.0)?];
+            let column = [
+                s.world_of(x, y, Some(ends[0]))?,
+                s.world_of(x, y, Some(ends[1]))?,
+            ];
+            let z = ptr
+                .z
+                .as_ref()
+                .and_then(|z| index_on(zc, z))
+                .map(|i| zc.value_at(i));
+            let _ = globe;
+            match z.and_then(|z| Some((z, s.frac_of(2, z)?))) {
+                Some((z, fz)) => {
+                    let idx = |f: f32, n: u32| ((f * n as f32) as usize).min(n.max(1) as usize - 1);
+                    let (nx, ny) = (vol.nx as usize, vol.ny as usize);
+                    let (i, j, k) = (idx(fx, vol.nx), idx(fy, vol.ny), idx(fz, vol.nz));
+                    Some(Mark {
+                        at: s.world_of(x, y, Some(z))?,
+                        column: Some(column),
+                        value: vol.data.get((k * ny + j) * nx + i).copied(),
+                        has_value: true,
+                    })
+                }
+                // The level is not known: the column, marked at its top.
+                None => Some(Mark {
+                    at: column[1],
+                    column: Some(column),
+                    value: None,
+                    has_value: false,
+                }),
+            }
+        }
+        _ => None,
+    }
 }
 
 fn scene_norm(s: &ScenePane) -> Norm {

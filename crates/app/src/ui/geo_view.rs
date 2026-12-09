@@ -652,7 +652,7 @@ pub fn show(
         let found = super::map_view::value_at(ctx, &plane, level, overview, ix, iy);
         let q = view.to_plane(rect, pos);
         if let Some(ll) = params.inverse(q[0], q[1]) {
-            ctx.share_pointer(pointer::At::LonLat(ll));
+            ctx.share_pointer(pointer::At::LonLat(ll), super::map_view::level_at(m));
         }
         let mut readout = hover::readout(m, ix, iy, found.map(|x| x.0));
         readout
