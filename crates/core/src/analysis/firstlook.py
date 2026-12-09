@@ -65,20 +65,35 @@ class Lazy(np.lib.mixins.NDArrayOperatorsMixin):
         return self.fl._memo[key][1]
 
     def __array_ufunc__(self, uf, method, *args, **kw):
-        if method != "__call__" or kw:
-            return NotImplemented
+        if method != "__call__" or kw:  # np.sum, out=...: on the computed values
+            args = [np.asarray(a) if isinstance(a, Lazy) else a for a in args]
+            return getattr(uf, method)(*args, **kw)
         return self.fl._lazy(Lazy.dims_of(*args), uf, *args)
 
     def __array__(self, dtype=None, copy=None):
         return np.asarray(self.fl.at(self), dtype=dtype)
+
+    def __bool__(self):
+        return bool(np.asarray(self))
+
+    def __getitem__(self, key):
+        raise TypeError("compute it first: fl.at(v)[...] or np.asarray(v)[...]")
+
+    def __len__(self):
+        raise TypeError("compute it first: len(fl.at(v))")
+
+    @property
+    def shape(self):
+        raise AttributeError("compute it first: fl.at(v).shape")
 
     def __repr__(self):
         return f"<{', '.join(self.dims)}: computed when used>"
 
     @staticmethod
     def dims_of(*args):
+        """The union of the arguments' dimensions, in the order of the one with most."""
         dims = []
-        for a in args:
+        for a in sorted(args, key=lambda a: -len(getattr(a, "dims", None) or ())):
             dims += [d for d in getattr(a, "dims", None) or () if d not in dims]
         return dims
 
@@ -104,27 +119,30 @@ class FirstLook:
 
 #> sphere
     X, Y = ("lon", "x"), ("lat", "y")
-    R = property(lambda self: self.grid["R"])
+    R = property(lambda self: self._grid("R", "the planet radius in metres"))
 #> flat
     X, Y = ("x",), ("y",)
 #> end
 
     def __init__(self, ds, grid, acc=2, **steps):
-        self.ds, self.grid, self.acc, self._memo = ds, grid, acc, {}
+        self.ds, self.grid, self.acc, self._memo = ds, grid, self._acc(acc), {}
         self.steps = {d: self._step(d, s) for d, s in steps.items()}
 
     def read(self, name, ds=None):
         """Variable name (of file ds, by default the one given here)."""
         v = ds or self.ds
-        for g in name.strip("/").split("/")[:-1]:
-            v = v.groups[g]
-        v = v.variables[name.split("/")[-1]]
+        try:
+            for g in name.strip("/").split("/")[:-1]:
+                v = v.groups[g]
+            v = v.variables[name.split("/")[-1]]
+        except KeyError:
+            raise KeyError(f"no variable {name} in the file") from None
         return Lazy(self, v.dimensions, lambda w: self._read(v, w))
 
     def pos(self, dim, k=None):
         """Positions along dim (at indices k, which may run past the ends of a
         periodic dimension)."""
-        p = np.ma.filled(np.ma.asarray(self.grid[dim][1], dtype=np.float64), np.nan)
+        p = np.ma.filled(np.ma.asarray(self._grid(dim)[1], dtype=np.float64), np.nan)
         if k is None:
             return p
         return p[k % len(p)] + (k // len(p)) * (self.grid[dim][2] or 0.0)
@@ -139,7 +157,10 @@ class FirstLook:
 #> flat
         Per unit of the positions in grid."""
 #> end
-        acc = acc or self.acc
+        acc = self.acc if acc is None else self._acc(acc)
+        if order < 1:
+            raise ValueError("order must be 1 or more")
+        self._grid(dim)
         h = 2 * ((order + 1) // 2) - 2 + acc  # neighbours a point's stencils reach
         return self._lazy(f.dims, lambda f: self._d(f, dim, order, acc), f,
                           need=lambda w: self._pad(w, {dim: h}))
@@ -164,32 +185,33 @@ class FirstLook:
     def div(self, u, v, x=None, y=None, acc=None):
         """du/dx + dv/dy."""
         x, y = x or self._dim(u, *self.X), y or self._dim(u, *self.Y)
-        return self._dv(u, v, x, y, acc or self.acc, 1.0)
+        return self._dv(u, v, x, y, self.acc if acc is None else self._acc(acc), 1.0)
 
     def vort(self, u, v, x=None, y=None, acc=None):
         """dv/dx - du/dy."""
         x, y = x or self._dim(u, *self.X), y or self._dim(u, *self.Y)
-        return self._dv(v, u, x, y, acc or self.acc, -1.0)
+        return self._dv(v, u, x, y, self.acc if acc is None else self._acc(acc), -1.0)
 
     def laplacian(self, f, acc=None):
         return self.div(self.ddx(f, acc), self.ddy(f, acc), acc=acc)
 
     def reduce(self, f, dim, kind="mean", rng=None):
         """mean, sum, min, max, std, var, median or integral of f along dim, over
-        indices rng=(a, b) (all by default; past the end wraps round a periodic
-        dimension), skipping missing values. dim stays, with length 1."""
+        indices rng (a range or list; all by default; past the end wraps round a
+        periodic dimension), skipping missing values. dim stays, with length 1."""
+        kr = None if rng is None else np.unique(np.asarray(list(rng), dtype=np.int64))
+
         def run(f):
             a, j = self._along(f, dim)
             k = f.idx[dim]
-            if rng is not None and not np.array_equal(k, np.arange(*rng)):
-                k = np.arange(*rng)
-                a = np.take(a, k % a.shape[j], axis=j)
+            if kr is not None and k is not None:
+                a, k = np.take(a, self._find(dim, k, kr), axis=j), kr
             r = self._reduce(a, j, kind, self.pos(dim, k) if kind == "integral" else None)
             if kind == "integral":
                 r = r * self._metric(f, dim, r.ndim, True)
             return Field(r, f.dims, {**f.idx, dim: None})
         return self._lazy(f.dims, run, f, need=lambda w: {
-            **self._drop(w, dim), **({dim: np.arange(*rng)} if rng is not None else {})})
+            **self._drop(w, dim), **({dim: kr} if kr is not None else {})})
 
     def mean(self, f, dim, rng=None):
         return self.reduce(f, dim, "mean", rng)
@@ -330,12 +352,19 @@ class FirstLook:
         """f computed at the steps set here, with its dimensions in the order of
         dims. A dimension at one step is dropped, so it need not be listed."""
         if isinstance(f, Lazy):
-            self._memo = {}
+            fls = {id(self): self, id(f.fl): f.fl}.values()
             try:
                 f = f.ev({d: np.atleast_1d(s) for d, s in self.steps.items()})
             finally:
-                self._memo = {}
-        dims = [d for d in (f.dims if dims is None else dims) if not self._one(d)]
+                for g in fls:
+                    g._memo = {}
+        if not isinstance(f, Field) or f.dims is None:
+            return np.asarray(f)
+        dims = (dims,) if isinstance(dims, str) else f.dims if dims is None else dims
+        for d in dims:
+            if d not in f.dims and d not in self.grid and d not in self.steps:
+                raise ValueError(f"{d} is not a dimension of this value {f.dims}")
+        dims = [d for d in dims if not self._one(d)]
         a, keep, idx = np.asarray(f), [], {}
         for d in f.dims:
             s, k = self.steps.get(d), f.idx[d]
@@ -364,6 +393,8 @@ class FirstLook:
                 if Ellipsis in key:
                     k = key.index(Ellipsis)
                     key = key[:k] + (slice(None),) * (len(dims) - len(key) + 1) + key[k + 1:]
+                if len(key) > len(dims):
+                    raise IndexError(f"{len(key)} indices for {len(dims)} dimensions {dims}")
                 at = {}
                 for d, i in zip(dims, key):
                     if not isinstance(i, slice) or i != slice(None):
@@ -391,19 +422,54 @@ class FirstLook:
     def _drop(w, *dims):
         return {d: r for d, r in w.items() if d not in dims}
 
+    def _find(self, dim, k, want):
+        """Where the indices want are in k (or, round a periodic dimension, their
+        equivalents)."""
+        n = len(self.grid[dim][1]) if self.grid.get(dim, (0, 0, None))[2] else 0
+        at = {int(v): i for i, v in enumerate(k)}
+        at.update({int(v) % n: i for i, v in enumerate(k) if n and int(v) % n not in at})
+        if any(int(v) not in at and not (n and int(v) % n in at) for v in want):
+            raise IndexError(f"{dim}: indices {list(want)} are not all in the values given")
+        return np.array([at[int(v)] if int(v) in at else at[int(v) % n] for v in want])
+
     def _one(self, d):
         return isinstance(self.steps.get(d), (int, np.integer))
 
+    def _grid(self, key, what="(kind, positions, period)"):
+        if key not in self.grid:
+            raise KeyError(f"{key} is not in grid: add grid[{key!r}] = {what}")
+        return self.grid[key]
+
+    @staticmethod
+    def _acc(acc):
+        if int(acc) != acc or acc < 1:
+            raise ValueError(f"acc must be a whole number from 1 (2: second order), not {acc}")
+        return int(acc)
+
+    def _size(self, d):
+        """Length of dimension d, from grid or the file (None if neither has it)."""
+        if d in self.grid:
+            return len(self.grid[d][1])
+        g = [self.ds]
+        while g:
+            if d in g[0].dimensions:
+                return g[0].dimensions[d].size
+            g += list(getattr(g.pop(0), "groups", {}).values())
+        return None
+
     def _step(self, d, s):
         """Step(s) s along d as an index or sorted indices, negatives from the end."""
-        n = len(self.grid[d][1]) if d in self.grid else (
-            self.ds.dimensions[d].size if d in self.ds.dimensions else None)
+        n = self._size(d)
+        if n is None:
+            raise ValueError(f"{d} is not a dimension of the file or grid")
         if isinstance(s, slice):
-            s = range(*s.indices(n)) if n else range(s.start or 0, s.stop, s.step or 1)
-        if isinstance(s, (int, np.integer)):
-            return int(s) + n if n and s < 0 else int(s)
+            s = range(*s.indices(n))
+        if np.ndim(s) == 0:
+            if int(s) != s:
+                raise ValueError(f"{d}={s}: steps are indices (whole numbers)")
+            return int(s) + n if s < 0 else int(s)
         k = np.asarray(list(s), dtype=np.int64)
-        return np.unique(np.where(k < 0, k + (n or 0), k))
+        return np.unique(np.where(k < 0, k + n, k))
 
     def _read(self, v, w):
         key, dims, idx, take = [], [], {}, []
@@ -413,8 +479,6 @@ class FirstLook:
                 k = w.get(d, np.arange(n))
                 if self.grid.get(d, (0, 0, None))[2] is None:
                     k = k[(k >= 0) & (k < n)]
-                elif np.unique(k % n).size == n:
-                    k = np.arange(n)
                 if k.size == 0:
                     raise IndexError(f"no step of {d} in 0..{n - 1}")
             dims.append(d)
@@ -447,7 +511,7 @@ class FirstLook:
         for d in f.dims:
             if self.grid.get(d, ("",))[0] in kinds:
                 return d
-        raise ValueError(f"no dimension of kind {' or '.join(kinds)} in grid")
+        raise ValueError(f"none of {f.dims} is of kind {' or '.join(kinds)} in grid")
 
     def _period(self, dim, k):
         n = len(self.grid[dim][1])
@@ -466,7 +530,7 @@ class FirstLook:
 
     def _coslat(self, f, ndim):
         for j, d in enumerate(f.dims):
-            if self.grid.get(d, ("",))[0] == "lat":
+            if self.grid.get(d, ("",))[0] == "lat" and f.idx[d] is not None:
                 shape = [1] * ndim
                 shape[j] = -1
                 return np.cos(self.pos(d, f.idx[d])).reshape(shape)
@@ -485,6 +549,8 @@ class FirstLook:
 
         def run(fx, fy):
             self._along(fx, x), self._along(fy, y)
+            if fx.idx[x] is None or fy.idx[y] is None:  # reduced away: no metric terms
+                return self._d(fx, x, 1, acc) + sign * self._d(fy, y, 1, acc)
             dims, idx, (a, b) = Field.common(fx, fy)
             j = dims.index(y)
             shape = [1] * len(dims)

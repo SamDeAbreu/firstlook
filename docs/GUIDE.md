@@ -175,7 +175,7 @@ Everything FirstLook does, and how. For installing it see [INSTALL.md](INSTALL.m
   vort_u_v = fl.at(compute_vort_u_v(fl), ("lat", "lon"))  # ...
   ```
 
-  The object fixes the step (or steps) the pane shows, so only that slice is computed: change `time=0` to another index, give several steps as `time=(2, 3, 4, 5)` or `time=[0, 10, 20]` (gaps allowed), or a range as `time=range(10, 20)`; zoomed maps use `lon=range(a, b)` for the part on screen. `acc` is the accuracy of every derivative (2: second order; 4 or 6 use more points), and any one call can take its own, as in `fl.ddx(u, acc=4)`. `fl.read("u")` and the methods on it, `fl.ddx(u)`, `fl.ddy(u)`, `fl.ddt(u)`, `fl.d(u, "lev")`, `fl.d(u, "lev", 2)`, `fl.vort(u, v)`, `fl.div(u, v)`, `fl.laplacian(t)`, `fl.mean(t, "lon")`, and numpy arithmetic between them (lined up by dimension name), only note what to compute. `fl.at(value, dims)` (or `np.asarray(value)`, or plotting it) computes it, reading just what each step needs: a derivative's neighbours (also across nested derivatives, and around the end of a periodic longitude), every time step for a mean over time, and nothing more, so a derivative along a dimension fixed at one step needs no extra arguments. `at` returns the values at the steps set, with the dimensions in the order given; a dimension at one step is dropped and need not be listed (`fl.at(v, ("lat", "lon"))` at `time=3`), one with several steps must be. Derivatives are centred finite differences with weights for the actual grid spacing (Fornberg 1988), one-sided at the edges and next to missing values, and per metre along longitude and latitude. The metric terms on the sphere (and the radius set in FirstLook) appear only for data on longitude and latitude; scripts for x/y grids have none. Each derived variable is a short `compute_NAME(fl)` function with its formula, so writing another one means a few lines in the same style. Line plots, which need every step, index `FirstLook(ds, grid).var(compute_NAME, dims)` like a netCDF variable, which computes just the steps indexed. The values match FirstLook's (tests check every operation). Derivatives on curvilinear or unstructured meshes and spectral derivatives are not covered yet.
+  The object fixes the step (or steps) the pane shows, so only that slice is computed: change `time=0` to another index, give several steps as `time=(2, 3, 4, 5)` or `time=[0, 10, 20]` (gaps allowed), or a range as `time=range(10, 20)`; zoomed maps use `lon=range(a, b)` for the part on screen. `acc` is the accuracy of every derivative (2: second order; 4 or 6 use more points), and any one call can take its own, as in `fl.ddx(u, acc=4)`. `fl.read("u")` and the methods on it, `fl.ddx(u)`, `fl.ddy(u)`, `fl.ddt(u)`, `fl.d(u, "lev")`, `fl.d(u, "lev", 2)`, `fl.vort(u, v)`, `fl.div(u, v)`, `fl.laplacian(t)`, `fl.mean(t, "lon")`, and numpy arithmetic between them (lined up by dimension name), only note what to compute. `fl.at(value, dims)` (or `np.asarray(value)`, or plotting it) computes it, reading just what each step needs: a derivative's neighbours (also across nested derivatives, and around the end of a periodic longitude), every time step for a mean over time, and nothing more, so a derivative along a dimension fixed at one step needs no extra arguments. `at` returns the values at the steps set, with the dimensions in the order given; a dimension at one step is dropped and need not be listed (`fl.at(v, ("lat", "lon"))` at `time=3`), one with several steps must be. Derivatives are centred finite differences with weights for the actual grid spacing (Fornberg 1988), one-sided at the edges and next to missing values, and per metre along longitude and latitude. The metric terms on the sphere (and the radius set in FirstLook) appear only for data on longitude and latitude; scripts for x/y grids have none. Each derived variable is a short `compute_NAME(fl)` function with its formula, so writing another one means a few lines in the same style. Worked examples, on longitude/latitude and on x/y/z grids, are in [Copied Python: examples](#copied-python-examples). Line plots, which need every step, index `FirstLook(ds, grid).var(compute_NAME, dims)` like a netCDF variable, which computes just the steps indexed. The values match FirstLook's (tests check every operation). Derivatives on curvilinear or unstructured meshes and spectral derivatives are not covered yet.
 - **File dialogs**: Open, Save and Export use the system's file dialog. On Linux that needs the desktop portal (`xdg-desktop-portal`) or `zenity`, which a cluster login node, a remote desktop or a minimal install may lack. FirstLook then opens its own file browser and says why at the top: type or paste a path, or go through the folders (double-click to open, **Up**, **Home**); it remembers the last folder, warns before replacing a file, and filters by the expected file types. Set `FIRSTLOOK_FILE_DIALOG=builtin` to always use it.
 - Dark (default) and light themes, an About dialog with licenses and shortcuts, and `firstlook info FILE` for an `ncdump -h`-style listing.
 
@@ -229,3 +229,97 @@ firstlook serve ~/data/run1 ~/data/obs.nc # show these in a web browser (prints 
 | Delete a figure panel, text or arrow | Select it and press Delete (or Backspace) |
 | Connect to a cluster | **Remote** in the top bar → **Connect to remote…** |
 | Browse remote files | **Open remote** on the start page, **File → View → Open remote…**, or click the connection in the status bar → **Browse files** (opens by itself after connecting) |
+
+## Copied Python: examples
+
+A script from **Copy as Python** for a derived variable carries a small `FirstLook` class, a `grid` dict (each dimension's kind, positions and period, plus `"R"`, the planet radius, on longitude/latitude data) and a `compute_NAME(fl)` function per derived variable. The same class is there for anything else you want to compute. Three ideas cover it:
+
+- `fl = FirstLook(ds, grid, time=3)` chooses the steps: an index (`time=3`, `time=-1` for the last), several (`time=(0, 8, 16)` or a list, gaps allowed, returned in order), or a range (`lon=range(0, 90)`). Dimensions not named are whole. `acc=4` sets the accuracy of every derivative (default 2, second order).
+- `fl.read("u")` and the operations on it (`fl.ddx`, `fl.ddy`, `fl.ddz`, `fl.ddt`, `fl.d(f, "lev", order)`, `fl.vort`, `fl.div`, `fl.gradmag`, `fl.laplacian`, `fl.mean(f, "lon")`, `fl.reduce(f, "time", "max")`, numpy arithmetic and functions) only note what to compute. Values with different dimensions line up by name.
+- `fl.at(value, ("lat", "lon"))` computes it, reading just what is needed (a derivative's neighbours, every step for a mean), and returns an array with the dimensions in that order. Dimensions at one step are dropped and need not be listed. Plotting the value, or `np.asarray(value)`, also computes it.
+
+Derivatives are centred finite differences with weights for the actual spacing (Fornberg 1988), second order unless `acc` says otherwise, one-sided at the edges and next to missing values, and per metre along longitude, latitude, x, y and z (when the positions are in metres). The values match FirstLook's.
+
+### On longitude and latitude
+
+```python
+lon, lat = ds["lon"][:], ds["lat"][:]
+
+# 1. A map at one step: relative vorticity.
+fl = FirstLook(ds, grid, time=10)
+u, v = fl.read("u"), fl.read("v")
+plt.pcolormesh(lon, lat, fl.at(fl.vort(u, v), ("lat", "lon")) * 1e5, cmap="RdBu_r")
+
+# 2. Fourth order, plotted without at, with wind arrows.
+fl = FirstLook(ds, grid, time=10, acc=4)
+plt.pcolormesh(lon, lat, fl.gradmag(fl.read("T")) * 1e6)
+s = (slice(None, None, 6), slice(None, None, 6))
+plt.quiver(lon[s[1]], lat[s[0]], np.asarray(u)[s], np.asarray(v)[s])
+
+# 3. Several steps at once: a (time, lat, lon) array.
+fl = FirstLook(ds, grid, time=(0, 8, 16))
+dTdt = fl.at(fl.ddt(fl.read("T")), ("time", "lat", "lon"))
+for k, t in enumerate(fl.steps["time"]):
+    plt.plot(lon, dTdt[k, 60] * 86400, label=f"time step {t}")
+
+# 4. A time series at a point (lat index 60, lon index 45); ddx still gets its neighbours.
+fl = FirstLook(ds, grid, lat=60, lon=45)
+plt.plot(ds["time"][:], fl.at(fl.ddx(fl.read("T")), ("time",)))
+
+# 5. Zonal means against latitude.
+fl = FirstLook(ds, grid, time=10)
+u = fl.read("u")
+plt.plot(fl.at(fl.mean(u, "lon"), ("lat",)), lat)
+plt.plot(fl.at(fl.mean(fl.ddy(u), "lon"), ("lat",)) * 1e6, lat)
+
+# 6. A Hovmöller diagram: one latitude, every time, part of the longitudes.
+fl = FirstLook(ds, grid, lat=60, lon=range(0, 90))
+anom = fl.read("T") - fl.mean(fl.read("T"), "time")
+plt.pcolormesh(lon[0:90], ds["time"][:], fl.at(anom, ("time", "lon")), cmap="RdBu_r")
+```
+
+![The six examples on a synthetic 1° file](screenshots/python-examples-sphere.png)
+
+### On x, y and z
+
+The script for an x/y/z grid has no planet radius and no cos(latitude) terms; `grid` lists the positions in metres (x is periodic here, with the domain length as its period):
+
+```python
+grid = {
+    "time": ("t", ds["time"][:], None),
+    "z": ("z", ds["z"][:], None),          # stretched levels are fine
+    "y": ("y", ds["y"][:], None),
+    "x": ("x", ds["x"][:], 6400.0),
+}
+x, y, z = ds["x"][:], ds["y"][:], ds["z"][:]
+
+# 1. A horizontal slice: vertical vorticity at one height and time.
+fl = FirstLook(ds, grid, time=5, z=20)
+plt.pcolormesh(x, y, fl.at(fl.vort(fl.read("u"), fl.read("v")), ("y", "x")), cmap="RdBu_r")
+
+# 2. A vertical section: N² = db/dz at one y.
+fl = FirstLook(ds, grid, time=5, y=16)
+plt.pcolormesh(x, z, fl.at(fl.ddz(fl.read("b")), ("z", "x")))
+
+# 3. A horizontal-mean profile: the buoyancy flux <w b>.
+fl = FirstLook(ds, grid, time=5)
+wb = fl.mean(fl.mean(fl.read("w") * fl.read("b"), "x"), "y")
+plt.plot(fl.at(wb, ("z",)), z)
+
+# 4. Every time step: the largest |du/dx + dv/dy|, second and fourth order.
+for acc in (2, 4):
+    fl = FirstLook(ds, grid, z=range(5, 35), acc=acc)
+    d = fl.at(fl.div(fl.read("u"), fl.read("v")), ("time", "z", "y", "x"))
+    plt.semilogy(ds["time"][:], np.nanmax(np.abs(d), axis=(1, 2, 3)), label=f"acc={acc}")
+```
+
+![The four examples on a synthetic box](screenshots/python-examples-box.png)
+
+### Good to know
+
+- Steps are indices, not coordinate values: `lat=60` is the 61st latitude.
+- `ddt` and `d` along a dimension are per unit of its positions in `grid` (convert time to seconds there for per-second rates).
+- Each `fl.at`, plot or `np.asarray` computes the value again; compute once (`a = fl.at(v, ...)`) to use it twice. `np.sum`, `np.nanmax` and the like work on a value directly; indexing and `.shape` need the computed array.
+- Plain arrays line up the numpy way (by the last dimensions). To use a coordinate in a formula, read it as a variable, `fl.read("y") * fl.read("b")`, and it lines up by name.
+- A derivative needs the dimension it is along: a dimension averaged away (`fl.mean(u, "lon")`) has none, and `fl.ddx` of it is missing (NaN).
+- Mistakes stop with a message saying what to do: a step name that is not a dimension (`levl=5`), an index out of range, a dimension missing from `grid`, a dimension with several steps left out of `at`, or `if value > 0:` on a whole field.

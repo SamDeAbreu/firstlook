@@ -476,7 +476,7 @@ impl Gen<'_> {
                 range,
                 ..
             } => {
-                let r = range.map_or(String::new(), |(a, b)| format!(", ({a}, {b})"));
+                let r = range.map_or(String::new(), |(a, b)| format!(", range({a}, {b})"));
                 let g = self.value(None, input)?;
                 match &spec.op {
                     Op::Mean { .. } => format!("fl.mean({g}, {}{r})", py_str(dim)),
