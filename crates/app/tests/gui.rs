@@ -399,7 +399,7 @@ fn python_computes_derived_variables_as_firstlook_does() {
     let map_code = h.state().python_for_pane(map).unwrap();
     assert!(map_code.contains("class FirstLook"), "{map_code}");
     assert!(
-        map_code.contains("fl = FirstLook(ds, grid, time=0)"),
+        map_code.contains("fl = FirstLook(ds, grid, time=0, acc=2)"),
         "{map_code}"
     );
     let code = h.state().python_for_pane(p).unwrap();

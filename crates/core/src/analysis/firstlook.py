@@ -1,26 +1,27 @@
 class Field(np.ndarray):
     """A numpy array that knows its dimensions, so arithmetic between Fields lines
-    them up by name. idx: the indices held along each (None: length 1, broadcast);
-    fixed: the dimensions read at one step, and which."""
+    them up by name. idx: the indices held along each (None: length 1, broadcast)."""
 
-    def __new__(cls, a, dims, idx, fixed=None):
+    def __new__(cls, a, dims, idx):
         f = np.asarray(a).view(cls)
-        f.dims, f.idx, f.fixed = tuple(dims), dict(idx), dict(fixed or {})
+        f.dims, f.idx = tuple(dims), dict(idx)
         return f
 
     def __array_finalize__(self, obj):
         self.dims = None  # what numpy makes from a Field is a plain array
 
     def __array_ufunc__(self, uf, method, *args, **kw):
+        if any(isinstance(a, Lazy) for a in args):
+            return NotImplemented
         out = kw.get("out")
         if out:
             kw["out"] = tuple(np.asarray(o) for o in out)
-        dims, idx, fixed, args = Field.common(*args)
+        dims, idx, args = Field.common(*args)
         r = getattr(uf, method)(*args, **kw)
         if out:
             return out[0] if len(out) == 1 else out
         if method == "__call__" and dims is not None and np.ndim(r) == len(dims):
-            return Field(r, dims, idx, fixed)
+            return Field(r, dims, idx)
         return r
 
     @staticmethod
@@ -29,11 +30,8 @@ class Field(np.ndarray):
         fs = [a for a in args if isinstance(a, Field) and a.dims is not None]
         plain = [np.asarray(a) if isinstance(a, Field) else a for a in args]
         if not fs:
-            return None, None, None, plain
-        dims, idx, fixed = [], {}, {}
-        for f in fs:
-            dims += [d for d in f.dims if d not in dims]
-            fixed.update(f.fixed)
+            return None, None, plain
+        dims, idx = Lazy.dims_of(*fs), {}
         for d in dims:
             ks = [f.idx[d] for f in fs if d in f.dims and f.idx[d] is not None]
             idx[d] = ks[0] if ks else None
@@ -49,21 +47,57 @@ class Field(np.ndarray):
                 x = np.transpose(x, [a.dims.index(d) for d in dims if d in a.dims])
                 n = iter(x.shape)
                 plain[i] = x.reshape([next(n) if d in a.dims else 1 for d in dims])
-        return dims, idx, fixed, plain
+        return dims, idx, plain
+
+
+class Lazy(np.lib.mixins.NDArrayOperatorsMixin):
+    """A value computed when used (fl.at(v, dims), np.asarray(v), a plot), from
+    just the indices needed. Arithmetic and numpy ufuncs on it give more of them."""
+
+    def __init__(self, fl, dims, fn):
+        self.fl, self.dims, self.fn = fl, tuple(dims), fn
+
+    def ev(self, want):
+        """The Field holding at least indices want = {dim: (a, b)} (other dims whole)."""
+        key = (id(self), tuple(sorted(want.items())))
+        if key not in self.fl._memo:
+            self.fl._memo[key] = (self, self.fn(want))
+        return self.fl._memo[key][1]
+
+    def __array_ufunc__(self, uf, method, *args, **kw):
+        if method != "__call__" or kw:
+            return NotImplemented
+        return self.fl._lazy(Lazy.dims_of(*args), uf, *args)
+
+    def __array__(self, dtype=None, copy=None):
+        return np.asarray(self.fl.at(self), dtype=dtype)
+
+    def __repr__(self):
+        return f"<{', '.join(self.dims)}: computed when used>"
+
+    @staticmethod
+    def dims_of(*args):
+        dims = []
+        for a in args:
+            dims += [d for d in getattr(a, "dims", None) or () if d not in dims]
+        return dims
 
 
 class FirstLook:
     """Read a netCDF file's variables and compute with them as FirstLook does.
 
-    fl = FirstLook(ds, grid, time=5) reads every variable at time step 5 (an index);
-    y=(10, 20) would read indices 10 to 19. Dimensions not named are read whole.
+    fl = FirstLook(ds, grid, time=5) works at time step 5 (an index); y=(10, 20)
+    would be indices 10 to 19. Dimensions not named are whole. acc: the accuracy
+    of derivatives (2: second order). fl.read and the operations only note what
+    to compute; fl.at(v, dims) or np.asarray(v) computes it, reading just what
+    each operation needs (a derivative's neighbours, all steps for a mean).
 #> sphere
     grid holds, per dimension, (kind, positions, period): kind "lon" or "lat"
     (positions in radians, on a sphere of radius grid["R"] metres), "x", "y", "z",
-    "t" or "". Values come as Fields; NaN marks missing values.
+    "t" or "". NaN marks missing values.
 #> flat
     grid holds, per dimension, (kind, positions, period): kind "x", "y", "z", "t"
-    or "". Values come as Fields; NaN marks missing values.
+    or "". NaN marks missing values.
 #> end
     """
 
@@ -74,53 +108,17 @@ class FirstLook:
     X, Y = ("x",), ("y",)
 #> end
 
-    def __init__(self, ds, grid, **at):
-        self.ds, self.grid, self.steps = ds, grid, at
+    def __init__(self, ds, grid, acc=2, **steps):
+        self.ds, self.grid, self.acc, self._memo = ds, grid, acc, {}
+        self.steps = {d: self._step(d, s) for d, s in steps.items()}
 
-    def read(self, name, wide=None, ds=None):
-        """Variable `name` at the steps set here. wide={dim: n} also reads n steps
-        either side (derivatives need them), {dim: None} all of dim and
-        {dim: (a, b)} indices a to b - 1. ds: another file."""
+    def read(self, name, ds=None):
+        """Variable name (of file ds, by default the one given here)."""
         v = ds or self.ds
         for g in name.strip("/").split("/")[:-1]:
             v = v.groups[g]
         v = v.variables[name.split("/")[-1]]
-        wide = wide or {}
-        key, dims, idx, fixed, take = [], [], {}, {}, []
-        for d, n in zip(v.dimensions, v.shape):
-            s, w = self.steps.get(d), wide.get(d, 0)
-            if n == 1:
-                k = None
-            elif isinstance(w, tuple):
-                k = np.arange(*w)
-            elif (d in wide and w is None) or s is None:
-                k = np.arange(n)
-            elif isinstance(s, tuple):
-                k = np.arange(s[0] - w, s[1] + w)
-            elif w:
-                k = np.arange(s - w, s + w + 1)
-            else:
-                key.append(int(s))
-                fixed[d] = int(s)
-                continue
-            if k is not None:
-                if self.grid.get(d, (0, 0, None))[2] is None:
-                    k = k[(k >= 0) & (k < n)]
-                elif len(k) >= n:
-                    k = np.arange(n)
-            dims.append(d)
-            idx[d] = k
-            if k is None:
-                key.append(slice(None))
-            elif k[0] >= 0 and k[-1] < n:
-                key.append(slice(int(k[0]), int(k[-1]) + 1))
-            else:  # around the end of a periodic dimension
-                key.append(slice(None))
-                take.append((len(dims) - 1, k % n))
-        a = np.ma.filled(np.ma.asarray(v[tuple(key)], dtype=np.float64), np.nan)
-        for j, k in take:
-            a = np.take(a, k, axis=j)
-        return Field(a, dims, idx, fixed)
+        return Lazy(self, v.dimensions, lambda w: self._read(v, w))
 
     def pos(self, dim, k=None):
         """Positions along dim (at indices k, which may run past the ends of a
@@ -130,7 +128,7 @@ class FirstLook:
             return p
         return p[k % len(p)] + (k // len(p)) * (self.grid[dim][2] or 0.0)
 
-    def d(self, f, dim, order=1, acc=2):
+    def d(self, f, dim, order=1, acc=None):
         """d^order f / d dim^order by finite differences: centred, accurate to order
         acc (2: second order, the default; 4 or 6 use more points), with weights
         for the actual spacing (Fornberg 1988), one-sided at the edges and next
@@ -140,53 +138,57 @@ class FirstLook:
 #> flat
         Per unit of the positions in grid."""
 #> end
-        a, j = self._along(f, dim)
-        r = self._deriv(a, j, self.pos(dim, f.idx[dim]), order, acc, self._period(dim, f.idx[dim]))
-        return Field(r * self._metric(f, dim, r.ndim) ** order, f.dims, f.idx, f.fixed)
+        acc = acc or self.acc
+        h = 2 * ((order + 1) // 2) - 2 + acc  # neighbours a point's stencils reach
+        return self._lazy(f.dims, lambda f: self._d(f, dim, order, acc), f,
+                          need=lambda w: self._pad(w, {dim: h}))
 
-    def ddx(self, f, acc=2):
+    def ddx(self, f, acc=None):
         return self.d(f, self._dim(f, *self.X), 1, acc)
 
-    def ddy(self, f, acc=2):
+    def ddy(self, f, acc=None):
         return self.d(f, self._dim(f, *self.Y), 1, acc)
 
-    def ddz(self, f, acc=2):
+    def ddz(self, f, acc=None):
         return self.d(f, self._dim(f, "z"), 1, acc)
 
-    def ddt(self, f, acc=2):
+    def ddt(self, f, acc=None):
         return self.d(f, self._dim(f, "t"), 1, acc)
 
-    def gradmag(self, f, x=None, y=None, acc=2):
+    def gradmag(self, f, x=None, y=None, acc=None):
         """|grad f|."""
         x, y = x or self._dim(f, *self.X), y or self._dim(f, *self.Y)
         return np.hypot(self.d(f, x, 1, acc), self.d(f, y, 1, acc))
 
-    def div(self, u, v, x=None, y=None, acc=2):
+    def div(self, u, v, x=None, y=None, acc=None):
         """du/dx + dv/dy."""
         x, y = x or self._dim(u, *self.X), y or self._dim(u, *self.Y)
-        return self._dv(u, v, x, y, acc, 1.0)
+        return self._dv(u, v, x, y, acc or self.acc, 1.0)
 
-    def vort(self, u, v, x=None, y=None, acc=2):
+    def vort(self, u, v, x=None, y=None, acc=None):
         """dv/dx - du/dy."""
         x, y = x or self._dim(u, *self.X), y or self._dim(u, *self.Y)
-        return self._dv(v, u, x, y, acc, -1.0)
+        return self._dv(v, u, x, y, acc or self.acc, -1.0)
 
-    def laplacian(self, f, acc=2):
+    def laplacian(self, f, acc=None):
         return self.div(self.ddx(f, acc), self.ddy(f, acc), acc=acc)
 
     def reduce(self, f, dim, kind="mean", rng=None):
         """mean, sum, min, max, std, var, median or integral of f along dim, over
         indices rng=(a, b) (all by default; past the end wraps round a periodic
         dimension), skipping missing values. dim stays, with length 1."""
-        a, j = self._along(f, dim)
-        k = f.idx[dim]
-        if rng is not None and not np.array_equal(k, np.arange(*rng)):
-            k = np.arange(*rng)
-            a = np.take(a, k % a.shape[j], axis=j)
-        r = self._reduce(a, j, kind, self.pos(dim, k) if kind == "integral" else None)
-        if kind == "integral":
-            r = r * self._metric(f, dim, r.ndim, True)
-        return Field(r, f.dims, {**f.idx, dim: None}, f.fixed)
+        def run(f):
+            a, j = self._along(f, dim)
+            k = f.idx[dim]
+            if rng is not None and not np.array_equal(k, np.arange(*rng)):
+                k = np.arange(*rng)
+                a = np.take(a, k % a.shape[j], axis=j)
+            r = self._reduce(a, j, kind, self.pos(dim, k) if kind == "integral" else None)
+            if kind == "integral":
+                r = r * self._metric(f, dim, r.ndim, True)
+            return Field(r, f.dims, {**f.idx, dim: None})
+        return self._lazy(f.dims, run, f, need=lambda w: {
+            **self._drop(w, dim), **({dim: tuple(rng)} if rng is not None else {})})
 
     def mean(self, f, dim, rng=None):
         return self.reduce(f, dim, "mean", rng)
@@ -195,31 +197,34 @@ class FirstLook:
         """Values along the straight line from a to b (fractional indices along x
         and y, cell i spanning [i, i + 1)), bilinear between the four cells around
         each point, missing cells left out. The line becomes dimension dim."""
-        t = np.arange(n) / (n - 1) if n > 1 else np.zeros(1)
-        g = np.moveaxis(np.asarray(f), (f.dims.index(x), f.dims.index(y)), (-2, -1))
-        nx, ny = g.shape[-2:]
-
-        def corner(p, size):
-            if size < 2:
-                return np.zeros(len(p), int), np.zeros(len(p))
-            u = np.clip(p - 0.5, 0, size - 1)
-            i0 = np.minimum(np.floor(u).astype(int), size - 2)
-            return i0, u - i0
-
-        i0, fx = corner(a[0] + (b[0] - a[0]) * t, nx)
-        j0, fy = corner(a[1] + (b[1] - a[1]) * t, ny)
-        i1, j1 = np.minimum(i0 + 1, nx - 1), np.minimum(j0 + 1, ny - 1)
-        s = w = 0.0
-        for i, j, wt in ((i0, j0, (1 - fx) * (1 - fy)), (i1, j0, fx * (1 - fy)),
-                         (i0, j1, (1 - fx) * fy), (i1, j1, fx * fy)):
-            v = g[..., i, j]
-            ok = np.isfinite(v) & (wt > 0)
-            s = s + np.where(ok, v * wt, 0.0)
-            w = w + np.where(ok, wt, 0.0)
-        with np.errstate(all="ignore"):
-            r = np.where(w > 1e-9, s / np.where(w > 1e-9, w, 1.0), np.nan)
         dims = [d for d in f.dims if d not in (x, y)]
-        return Field(r, dims + [dim], {**{d: f.idx[d] for d in dims}, dim: np.arange(n)}, f.fixed)
+
+        def run(f):
+            t = np.arange(n) / (n - 1) if n > 1 else np.zeros(1)
+            g = np.moveaxis(np.asarray(f), (f.dims.index(x), f.dims.index(y)), (-2, -1))
+            nx, ny = g.shape[-2:]
+
+            def corner(p, size):
+                if size < 2:
+                    return np.zeros(len(p), int), np.zeros(len(p))
+                u = np.clip(p - 0.5, 0, size - 1)
+                i0 = np.minimum(np.floor(u).astype(int), size - 2)
+                return i0, u - i0
+
+            i0, fx = corner(a[0] + (b[0] - a[0]) * t, nx)
+            j0, fy = corner(a[1] + (b[1] - a[1]) * t, ny)
+            i1, j1 = np.minimum(i0 + 1, nx - 1), np.minimum(j0 + 1, ny - 1)
+            s = w = 0.0
+            for i, j, wt in ((i0, j0, (1 - fx) * (1 - fy)), (i1, j0, fx * (1 - fy)),
+                             (i0, j1, (1 - fx) * fy), (i1, j1, fx * fy)):
+                v = g[..., i, j]
+                ok = np.isfinite(v) & (wt > 0)
+                s = s + np.where(ok, v * wt, 0.0)
+                w = w + np.where(ok, wt, 0.0)
+            with np.errstate(all="ignore"):
+                r = np.where(w > 1e-9, s / np.where(w > 1e-9, w, 1.0), np.nan)
+            return Field(r, dims + [dim], {**{d: f.idx[d] for d in dims}, dim: np.arange(n)})
+        return self._lazy(dims + [dim], run, f, need=lambda w: self._drop(w, x, y, dim))
 
     def distance(self, x, y, a, b, n, dim, metres=False):
         """Distance from the start at each point of the section from a to b:
@@ -252,42 +257,52 @@ class FirstLook:
             step = np.hypot(np.diff(at(x, px)), np.diff(at(y, py))) / 1000
         else:
             step = np.hypot(np.diff(px), np.diff(py))
-        return Field(np.concatenate([[0.0], np.cumsum(step)]), (dim,), {dim: np.arange(n)})
+        r = Field(np.concatenate([[0.0], np.cumsum(step)]), (dim,), {dim: np.arange(n)})
+        return Lazy(self, (dim,), lambda w: r)
 
     def align(self, f, tables):
         """f interpolated onto another grid: per (dim, new dim, i0, i1, w, none), the
         two neighbours and the weight of i1 at each point of the new dimension
         (none: outside it). Missing neighbours are left out while half the
         weight remains."""
-        x = np.asarray(f)
-        ok = ~np.isnan(x)
-        s, wsum = np.where(ok, x, 0.0), ok.astype(np.float64)
-        dims, idx = list(f.dims), dict(f.idx)
-        for dim, new, i0, i1, w, none in tables:
-            j = dims.index(dim)
-            shape = [1] * x.ndim
-            shape[j] = -1
-            keep, ww = (~np.asarray(none)).reshape(shape), np.asarray(w).reshape(shape)
-            s = (np.take(s, i0, axis=j) * (1 - ww) + np.take(s, i1, axis=j) * ww) * keep
-            wsum = (np.take(wsum, i0, axis=j) * (1 - ww) + np.take(wsum, i1, axis=j) * ww) * keep
-            dims[j] = new
-            del idx[dim]
-            idx[new] = np.arange(len(i0))
-        with np.errstate(all="ignore"):
-            r = np.where(wsum >= 0.5 - 1e-12, s / np.where(wsum > 0, wsum, 1.0), np.nan)
-        return Field(r, dims, idx, f.fixed)
+        new = {t[0]: t[1] for t in tables}
+
+        def run(f):
+            x = np.asarray(f)
+            ok = ~np.isnan(x)
+            s, wsum = np.where(ok, x, 0.0), ok.astype(np.float64)
+            dims, idx = list(f.dims), dict(f.idx)
+            for dim, nd, i0, i1, w, none in tables:
+                j = dims.index(dim)
+                shape = [1] * x.ndim
+                shape[j] = -1
+                keep, ww = (~np.asarray(none)).reshape(shape), np.asarray(w).reshape(shape)
+                s = (np.take(s, i0, axis=j) * (1 - ww) + np.take(s, i1, axis=j) * ww) * keep
+                wsum = (np.take(wsum, i0, axis=j) * (1 - ww) + np.take(wsum, i1, axis=j) * ww) * keep
+                dims[j] = nd
+                del idx[dim]
+                idx[nd] = np.arange(len(i0))
+            with np.errstate(all="ignore"):
+                r = np.where(wsum >= 0.5 - 1e-12, s / np.where(wsum > 0, wsum, 1.0), np.nan)
+            return Field(r, dims, idx)
+        return self._lazy([new.get(d, d) for d in f.dims], run, f,
+                          need=lambda w: self._drop(w, *new, *new.values()))
 
     def rename(self, f, old, new):
         """f with dimension old called new."""
-        idx = {(new if d == old else d): k for d, k in f.idx.items()}
-        return Field(np.asarray(f), [new if d == old else d for d in f.dims], idx, f.fixed)
+        def run(f):
+            idx = {(new if d == old else d): k for d, k in f.idx.items()}
+            return Field(np.asarray(f), [new if d == old else d for d in f.dims], idx)
+        return self._lazy([new if d == old else d for d in f.dims], run, f, need=lambda w: {
+            (old if d == new else d): r for d, r in w.items() if d != old})
 
-    @staticmethod
-    def lift(fn, *args):
+    def lift(self, fn, *args):
         """fn on plain arrays of the arguments, lined up by dimension."""
-        dims, idx, fixed, plain = Field.common(*args)
-        r = fn(*plain)
-        return r if dims is None else Field(r, dims, idx, fixed)
+        def run(*args):
+            dims, idx, plain = Field.common(*args)
+            r = fn(*plain)
+            return r if dims is None else Field(r, dims, idx)
+        return self._lazy(Lazy.dims_of(*args), run, *args)
 
     def where(self, c, a, b):
         """a where c is not 0, else b; missing where c is."""
@@ -310,12 +325,20 @@ class FirstLook:
         """Halves away from zero."""
         return np.copysign(np.floor(np.abs(x) + 0.5), x)
 
-    def at(self, f, dims):
-        """f at the steps set here, with its dimensions in the order of dims."""
+    def at(self, f, dims=None):
+        """f computed at the steps set here (a dimension at one step is dropped),
+        with its dimensions in the order of dims."""
+        if isinstance(f, Lazy):
+            self._memo = {}
+            try:
+                f = f.ev({d: s if isinstance(s, tuple) else (s, s + 1) for d, s in self.steps.items()})
+            finally:
+                self._memo = {}
+        dims = f.dims if dims is None else dims
         a, key, keep = np.asarray(f), [], []
         for d in f.dims:
             s, k = self.steps.get(d), f.idx[d]
-            if isinstance(s, (int, np.integer)) or (k is None and d not in dims):
+            if not isinstance(s, (tuple, type(None))) or (k is None and d not in dims):
                 key.append(0 if k is None else int(np.searchsorted(k, s)))
             elif isinstance(s, tuple) and k is not None:
                 key.append(slice(*(int(i) for i in np.searchsorted(k, s))))
@@ -327,9 +350,9 @@ class FirstLook:
         order = [d for d in dims if d in keep]
         a = np.transpose(a, [keep.index(d) for d in order])
         n = iter(a.shape)
-        out = [d for d in dims if d in keep or not isinstance(self.steps.get(d), (int, np.integer))]
+        out = [d for d in dims if d in keep or isinstance(self.steps.get(d), (tuple, type(None)))]
         a = a.reshape([next(n) if d in keep else 1 for d in out])
-        return Field(a, out, {d: f.idx.get(d) for d in out}, f.fixed)
+        return Field(a, out, {d: f.idx.get(d) for d in out})
 
     def var(self, fn, dims):
         """fn(fl) indexed like a netCDF4 variable with dimensions dims: v[5, :, 10:20]
@@ -348,20 +371,74 @@ class FirstLook:
                         at[d] = int(i)
                     elif i.start is not None or i.stop is not None:
                         at[d] = (i.start or 0, i.stop)
+                g = FirstLook(fl.ds, fl.grid, fl.acc, **at)
                 with np.errstate(all="ignore"), warnings.catch_warnings():
                     warnings.simplefilter("ignore", RuntimeWarning)
-                    r = fn(FirstLook(fl.ds, fl.grid, **at))
+                    r = g.at(fn(g), dims)
                 return np.ma.masked_invalid(np.asarray(r))
 
         return Var()
 
+    def _lazy(self, dims, fn, *args, need=None):
+        """fn of the arguments' values, holding need(want) when it holds want."""
+        return Lazy(self, dims, lambda w: fn(*[
+            a.ev(need(w) if need else w) if isinstance(a, Lazy) else a for a in args]))
+
+    @staticmethod
+    def _pad(w, pads):
+        return {d: (a - pads[d], None if b is None else b + pads[d]) if d in pads else (a, b)
+                for d, (a, b) in w.items()}
+
+    @staticmethod
+    def _drop(w, *dims):
+        return {d: r for d, r in w.items() if d not in dims}
+
+    def _step(self, d, s):
+        """Step s along d with negative and open ends resolved."""
+        n = len(self.grid[d][1]) if d in self.grid else (
+            self.ds.dimensions[d].size if d in self.ds.dimensions else None)
+        fix = (lambda i: i + n if n and i < 0 else i)
+        if isinstance(s, tuple):
+            return (fix(s[0] or 0), n if s[1] is None else fix(s[1]))
+        return fix(int(s))
+
+    def _read(self, v, w):
+        key, dims, idx, take = [], [], {}, []
+        for d, n in zip(v.dimensions, v.shape):
+            k = None
+            if n > 1:
+                a, b = w.get(d, (0, n))
+                k = np.arange(a, n if b is None else b)
+                if self.grid.get(d, (0, 0, None))[2] is None:
+                    k = k[(k >= 0) & (k < n)]
+                elif len(k) >= n:
+                    k = np.arange(n)
+            dims.append(d)
+            idx[d] = k
+            if k is None:
+                key.append(slice(None))
+            elif k[0] >= 0 and k[-1] < n:
+                key.append(slice(int(k[0]), int(k[-1]) + 1))
+            else:  # around the end of a periodic dimension
+                key.append(slice(None))
+                take.append((len(dims) - 1, k % n))
+        a = np.ma.filled(np.ma.asarray(v[tuple(key)], dtype=np.float64), np.nan)
+        for j, k in take:
+            a = np.take(a, k, axis=j)
+        return Field(a, dims, idx)
+
+    def _d(self, f, dim, order, acc):
+        a, j = self._along(f, dim)
+        r = self._deriv(a, j, self.pos(dim, f.idx[dim]), order, acc, self._period(dim, f.idx[dim]))
+        return Field(r * self._metric(f, dim, r.ndim) ** order, f.dims, f.idx)
+
     def _along(self, f, dim):
         if dim not in f.dims:
-            raise ValueError(f"{dim} is read at one step: read with wide={{{dim!r}: 4}} to work along it")
+            raise ValueError(f"{dim} is not a dimension of {f.dims}")
         return np.asarray(f), f.dims.index(dim)
 
     def _dim(self, f, *kinds):
-        for d in list(f.dims) + list(f.fixed):
+        for d in f.dims:
             if self.grid.get(d, ("",))[0] in kinds:
                 return d
         raise ValueError(f"no dimension of kind {' or '.join(kinds)} in grid")
@@ -387,9 +464,6 @@ class FirstLook:
                 shape = [1] * ndim
                 shape[j] = -1
                 return np.cos(self.pos(d, f.idx[d])).reshape(shape)
-        for d, i in f.fixed.items():
-            if self.grid.get(d, ("",))[0] == "lat":
-                return np.cos(self.pos(d)[i])
         return None
 
     @staticmethod
@@ -402,15 +476,18 @@ class FirstLook:
         (dfx/dlon + sign d(fy cos lat)/dlat) / (R cos lat)."""
         if (self.grid[x][0], self.grid[y][0]) != ("lon", "lat"):
             return self.d(fx, x, 1, acc) + sign * self.d(fy, y, 1, acc)
-        self._along(fx, x), self._along(fy, y)
-        dims, idx, fixed, (a, b) = Field.common(fx, fy)
-        j = dims.index(y)
-        shape = [1] * len(dims)
-        shape[j] = -1
-        c = np.cos(self.pos(y, idx[y])).reshape(shape)
-        da = self._deriv(a, dims.index(x), self.pos(x, idx[x]), 1, acc, self._period(x, idx[x]))
-        db = self._deriv(b * c, j, self.pos(y, idx[y]), 1, acc, self._period(y, idx[y]))
-        return Field((da + sign * db) * self._inv(self.R * c), dims, idx, fixed)
+
+        def run(fx, fy):
+            self._along(fx, x), self._along(fy, y)
+            dims, idx, (a, b) = Field.common(fx, fy)
+            j = dims.index(y)
+            shape = [1] * len(dims)
+            shape[j] = -1
+            c = np.cos(self.pos(y, idx[y])).reshape(shape)
+            da = self._deriv(a, dims.index(x), self.pos(x, idx[x]), 1, acc, self._period(x, idx[x]))
+            db = self._deriv(b * c, j, self.pos(y, idx[y]), 1, acc, self._period(y, idx[y]))
+            return Field((da + sign * db) * self._inv(self.R * c), dims, idx)
+        return self._lazy(Lazy.dims_of(fx, fy), run, fx, fy, need=lambda w: self._pad(w, {x: acc, y: acc}))
 #> flat
     def _metric(self, f, dim, ndim, integral=False):
         return 1.0

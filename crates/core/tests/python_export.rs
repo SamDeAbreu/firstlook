@@ -311,7 +311,7 @@ fn python_computes_what_firstlook_does() {
         (
             "by hand: vort",
             vort,
-            "fl.at(fl.vort(fl.read(\"u\", wide={\"lat\": None}), fl.read(\"v\", wide={\"lat\": None})), (\"lat\", \"lon\"))",
+            "fl.at(fl.vort(fl.read(\"u\"), fl.read(\"v\")), (\"lat\", \"lon\"))",
         ),
     ] {
         let mut py = script(&code, &a, "...");

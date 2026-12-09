@@ -659,10 +659,19 @@ impl FirstLookApp {
                 .collect();
             let mut args = vec!["ds".to_string(), code.grid.clone()];
             args.extend(steps);
-            let note = if notes.is_empty() {
+            let mut note: Vec<String> = Vec::new();
+            if !notes.is_empty() {
+                note.push(format!("{}: change the step here", notes.join(", ")));
+            }
+            let derivs = ["fl.d(", "fl.gradmag(", "fl.div(", "fl.vort("];
+            if derivs.iter().any(|d| code.body.contains(d)) {
+                args.push("acc=2".into());
+                note.push("acc: accuracy of derivatives (2: second order)".into());
+            }
+            let note = if note.is_empty() {
                 String::new()
             } else {
-                format!("  # {}: change the step here", notes.join(", "))
+                format!("  # {}", note.join("; "))
             };
             let _ = writeln!(out, "fl = FirstLook({}){note}", args.join(", "));
             let shown: Vec<&str> = m
@@ -675,8 +684,15 @@ impl FirstLookApp {
                 .collect();
             let _ = writeln!(
                 out,
-                "{name} = {}(fl){region}  # ({}) {}{}, NaN where missing",
+                "{name} = fl.at({}(fl), {}){region}  # ({}) {}{}, NaN where missing",
                 code.object,
+                py_tuple(
+                    &m.var
+                        .dims
+                        .iter()
+                        .map(|d| d.name.as_str())
+                        .collect::<Vec<_>>()
+                ),
                 shown.join(", "),
                 m.var.display_name(),
                 units_of(&m.var)
@@ -1091,6 +1107,16 @@ fn axis_label(c: &Coord) -> String {
     match &c.dim.units {
         Some(u) if c.dim.time.is_none() => format!("{} [{u}]", c.dim.dim),
         _ => c.dim.dim.clone(),
+    }
+}
+
+/// `("a", "b")`, with the trailing comma of a 1-tuple.
+fn py_tuple(items: &[&str]) -> String {
+    let q: Vec<String> = items.iter().map(|s| py_str(s)).collect();
+    if q.len() == 1 {
+        format!("({},)", q[0])
+    } else {
+        format!("({})", q.join(", "))
     }
 }
 

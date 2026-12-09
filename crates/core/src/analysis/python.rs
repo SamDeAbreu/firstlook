@@ -15,7 +15,7 @@ use crate::cf::{AxisKind, VarCf};
 use crate::error::{Error, Result};
 use crate::source::{DataSource, Location};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 /// Python for one derived variable.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -24,7 +24,7 @@ pub struct PythonCode {
     pub helpers: Vec<(String, String)>,
     /// Code defining the grid and [`Self::object`] from the open dataset.
     pub body: String,
-    /// The function computing the variable: `object(FirstLook(ds, grid, time=0))`.
+    /// The function computing the variable, lazily: `fl.at(object(fl), dims)`.
     pub object: String,
     /// The name of the grid [`Self::body`] defines.
     pub grid: String,
@@ -77,59 +77,6 @@ fn tuple(v: &[String]) -> String {
     } else {
         format!("({})", v.join(", "))
     }
-}
-
-/// How much more than the selection a read takes along a dimension.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum W {
-    /// Steps either side.
-    Pad(usize),
-    Whole,
-    /// Indices `a..b` (beyond the ends on a periodic dimension).
-    Range(isize, isize),
-}
-
-type Wide = BTreeMap<String, W>;
-
-fn pad(w: &Wide, dim: &str, h: usize) -> Wide {
-    let mut w = w.clone();
-    if h == 0 {
-        return w;
-    }
-    let e = match w.get(dim) {
-        None => W::Pad(h),
-        Some(W::Pad(k)) => W::Pad(k + h),
-        Some(W::Whole) => W::Whole,
-        Some(W::Range(a, b)) => W::Range(a - h as isize, b + h as isize),
-    };
-    w.insert(dim.to_string(), e);
-    w
-}
-
-fn set(w: &Wide, dim: &str, e: W) -> Wide {
-    let mut w = w.clone();
-    w.insert(dim.to_string(), e);
-    w
-}
-
-fn wide_text(w: &Wide) -> String {
-    let items: Vec<String> = w
-        .iter()
-        .map(|(d, e)| {
-            let v = match e {
-                W::Pad(k) => k.to_string(),
-                W::Whole => "None".into(),
-                W::Range(a, b) => format!("({a}, {b})"),
-            };
-            format!("{}: {v}", py_str(d))
-        })
-        .collect();
-    format!("{{{}}}", items.join(", "))
-}
-
-/// Steps either side a derivative needs (see `fd::halo`).
-fn halo(order: u8, acc: u8) -> usize {
-    super::fd::halo(order as usize, acc as usize)
 }
 
 /// `, n` and `, acc=a` where they are not the defaults.
@@ -346,10 +293,9 @@ impl Gen<'_> {
         Ok(())
     }
 
-    /// The local holding `path`'s values (read, or computed), reading
-    /// `wide` beyond the selection.
-    fn value(&mut self, file: Option<&str>, path: &str, wide: &Wide) -> Result<String> {
-        let key = format!("{file:?}|{path}|{wide:?}");
+    /// The local holding `path`'s values (read, or computed).
+    fn value(&mut self, file: Option<&str>, path: &str) -> Result<String> {
+        let key = format!("{file:?}|{path}");
         if let Some(n) = self.memo.get(&key) {
             return Ok(n.clone());
         }
@@ -359,9 +305,6 @@ impl Gen<'_> {
             }
             let n = self.local(&Self::short(path));
             let mut args = vec![py_str(path.trim_start_matches('/'))];
-            if !wide.is_empty() {
-                args.push(format!("wide={}", wide_text(wide)));
-            }
             if let Some(f) = file {
                 args.push(format!("ds={}", self.other(f)));
             }
@@ -369,13 +312,13 @@ impl Gen<'_> {
                 .push(format!("{n} = fl.read({})", args.join(", ")));
             n
         } else {
-            self.derived(path, wide)?
+            self.derived(path)?
         };
         self.memo.insert(key, name.clone());
         Ok(name)
     }
 
-    fn derived(&mut self, path: &str, wide: &Wide) -> Result<String> {
+    fn derived(&mut self, path: &str) -> Result<String> {
         let (spec, var) = self
             .s
             .derived_entry(path)
@@ -418,11 +361,7 @@ impl Gen<'_> {
                         "spectral derivatives are not in the Python export".into(),
                     ));
                 }
-                let mut w = wide.clone();
-                for st in steps {
-                    w = pad(&w, &st.dim, halo(st.order, *accuracy));
-                }
-                let mut e = self.value(None, input, &w)?;
+                let mut e = self.value(None, input)?;
                 for st in steps {
                     e = format!(
                         "fl.d({e}, {}{})",
@@ -440,7 +379,7 @@ impl Gen<'_> {
             } => {
                 self.mesh_check(&[input])?;
                 let d = if *y { &axes.y } else { &axes.x };
-                let f = self.value(None, input, &pad(wide, d, halo(1, *accuracy)))?;
+                let f = self.value(None, input)?;
                 format!("fl.d({f}, {}{})", py_str(d), d_args(1, *accuracy))
             }
             Op::GradientMagnitude {
@@ -449,8 +388,7 @@ impl Gen<'_> {
                 accuracy,
             } => {
                 self.mesh_check(&[input])?;
-                let h = halo(1, *accuracy);
-                let f = self.value(None, input, &pad(&pad(wide, &axes.x, h), &axes.y, h))?;
+                let f = self.value(None, input)?;
                 format!(
                     "fl.gradmag({f}, {}, {}{})",
                     py_str(&axes.x),
@@ -471,9 +409,7 @@ impl Gen<'_> {
                 accuracy,
             } => {
                 self.mesh_check(&[u, v])?;
-                let h = halo(1, *accuracy);
-                let w = pad(&pad(wide, &axes.x, h), &axes.y, h);
-                let (fu, fv) = (self.value(None, u, &w)?, self.value(None, v, &w)?);
+                let (fu, fv) = (self.value(None, u)?, self.value(None, v)?);
                 format!(
                     "fl.{}({fu}, {fv}, {}, {}{})",
                     if matches!(spec.op, Op::Vorticity { .. }) {
@@ -495,12 +431,11 @@ impl Gen<'_> {
                 accuracy,
             } => {
                 self.mesh_check(&[u, v, w])?;
-                let (acc, h) = (*accuracy, halo(1, *accuracy));
+                let acc = *accuracy;
                 let z = axes.z.clone().unwrap_or_default();
                 match component {
                     Component::Z => {
-                        let wd = pad(&pad(wide, &axes.x, h), &axes.y, h);
-                        let (fu, fv) = (self.value(None, u, &wd)?, self.value(None, v, &wd)?);
+                        let (fu, fv) = (self.value(None, u)?, self.value(None, v)?);
                         format!(
                             "fl.vort({fu}, {fv}, {}, {}{})",
                             py_str(&axes.x),
@@ -514,8 +449,8 @@ impl Gen<'_> {
                         } else {
                             (u, &z, w, &axes.x)
                         };
-                        let fa = self.value(None, a, &pad(wide, ad, h))?;
-                        let fb = self.value(None, b, &pad(wide, bd, h))?;
+                        let fa = self.value(None, a)?;
+                        let fb = self.value(None, b)?;
                         format!(
                             "fl.d({fa}, {}{a2}) - fl.d({fb}, {}{a2})",
                             py_str(ad),
@@ -541,20 +476,11 @@ impl Gen<'_> {
                 range,
                 ..
             } => {
-                let (w, r) = match range {
-                    Some((a, b)) => (
-                        set(wide, dim, W::Range(*a as isize, *b as isize)),
-                        format!(", ({a}, {b})"),
-                    ),
-                    None => (set(wide, dim, W::Whole), String::new()),
-                };
-                let g = self.value(None, input, &w)?;
+                let r = range.map_or(String::new(), |(a, b)| format!(", ({a}, {b})"));
+                let g = self.value(None, input)?;
                 match &spec.op {
                     Op::Mean { .. } => format!("fl.mean({g}, {}{r})", py_str(dim)),
-                    Op::Anomaly { .. } => {
-                        let f = self.value(None, input, wide)?;
-                        format!("{f} - fl.mean({g}, {}{r})", py_str(dim))
-                    }
+                    Op::Anomaly { .. } => format!("{g} - fl.mean({g}, {}{r})", py_str(dim)),
                     Op::Reduce { kind, .. } => format!(
                         "fl.reduce({g}, {}, {}{r})",
                         py_str(dim),
@@ -564,8 +490,8 @@ impl Gen<'_> {
                 }
             }
             Op::Difference { a, b } => {
-                let va = self.value(a.file.as_deref(), &a.var, wide)?;
-                let vb = self.value(b.file.as_deref(), &b.var, wide)?;
+                let va = self.value(a.file.as_deref(), &a.var)?;
+                let vb = self.value(b.file.as_deref(), &b.var)?;
                 format!("{va} - {vb}")
             }
             Op::Convert {
@@ -574,7 +500,7 @@ impl Gen<'_> {
                 offset,
                 ..
             } => {
-                let f = self.value(None, input, wide)?;
+                let f = self.value(None, input)?;
                 format!("{f} * {} + {}", num(*scale), num(*offset))
             }
             Op::Section {
@@ -586,10 +512,7 @@ impl Gen<'_> {
                 n,
             } => {
                 let line = var.dims.last().map(|d| d.name.clone()).unwrap_or_default();
-                let mut w = wide.clone();
-                w.remove(&line);
-                let w = set(&set(&w, x_dim, W::Whole), y_dim, W::Whole);
-                let f = self.value(None, input, &w)?;
+                let f = self.value(None, input)?;
                 format!(
                     "fl.section({f}, {}, {}, ({}, {}), ({}, {}), {n}, {})",
                     py_str(x_dim),
@@ -628,7 +551,7 @@ impl Gen<'_> {
                     if metres { ", metres=True" } else { "" }
                 )
             }
-            Op::Expr { .. } => self.expr(path, wide, &mut lines)?,
+            Op::Expr { .. } => self.expr(path, &mut lines)?,
         };
         self.lines.extend(lines);
         let name = self.local(&base);
@@ -637,14 +560,13 @@ impl Gen<'_> {
     }
 
     /// An expression's result, its leaves read into `lines` first.
-    fn expr(&mut self, path: &str, wide: &Wide, lines: &mut Vec<String>) -> Result<String> {
+    fn expr(&mut self, path: &str, lines: &mut Vec<String>) -> Result<String> {
         let p = self
             .s
             .prepared(path)
             .ok_or_else(|| Error::Other(format!("{path} is not ready")))?;
         let mut leaves = Vec::new();
         for (l, maps) in p.c.leaves.iter().zip(&p.maps) {
-            let mut lw = Wide::new();
             let mut renames = Vec::new();
             let mut tables = Vec::new();
             for (j, m) in maps.iter().enumerate() {
@@ -652,17 +574,11 @@ impl Gen<'_> {
                 match m {
                     Map::Direct(r) => {
                         let rn = &p.c.dims[*r].name;
-                        if rn == ln {
-                            if let Some(e) = wide.get(rn) {
-                                lw.insert(ln.clone(), e.clone());
-                            }
-                        } else {
-                            lw.insert(ln.clone(), W::Whole);
+                        if rn != ln {
                             renames.push((ln.clone(), rn.clone()));
                         }
                     }
                     Map::Interp(r, t) => {
-                        lw.insert(ln.clone(), W::Whole);
                         let i0: Vec<String> =
                             t.iter().map(|e| e.map_or(0, |x| x.0).to_string()).collect();
                         let i1: Vec<String> =
@@ -685,7 +601,7 @@ impl Gen<'_> {
                     Map::Broadcast => {}
                 }
             }
-            let v = self.value(l.file.as_deref(), &l.path, &lw)?;
+            let v = self.value(l.file.as_deref(), &l.path)?;
             if tables.is_empty() && renames.is_empty() {
                 leaves.push(v);
                 continue;
@@ -807,7 +723,7 @@ impl DerivedSource {
             names: HashSet::new(),
             prefix: prefix.to_string(),
         };
-        let r = g.value(None, path, &Wide::new())?;
+        let r = g.value(None, path)?;
         let object = g.global(&format!("compute_{}", var.name));
         let grid_name = g.global("grid");
         let dims: Vec<String> = var.dims.iter().map(|d| d.name.clone()).collect();
@@ -846,10 +762,7 @@ impl DerivedSource {
             body.push_str(l);
             body.push('\n');
         }
-        body.push_str(&format!(
-            "    return fl.at({r}, {})\n",
-            tuple(&dims.iter().map(|d| py_str(d)).collect::<Vec<_>>())
-        ));
+        body.push_str(&format!("    return {r}\n"));
         let helper = if g.sphere { HELPER_SPHERE } else { HELPER_FLAT };
         Ok(PythonCode {
             helpers: vec![(helper.to_string(), class_text(g.sphere))],
