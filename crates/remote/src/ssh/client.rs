@@ -14,7 +14,7 @@ use russh::client::{self, AuthResult, Handle, KeyboardInteractiveAuthResponse};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -286,11 +286,16 @@ impl SshConnection {
             d2.store(true, Ordering::Relaxed);
         });
         let (in_tx, mut in_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let sent = Arc::new(AtomicU64::new(0));
+        let s2 = sent.clone();
         rt.spawn(async move {
             while let Some(bytes) = in_rx.recv().await {
+                let n = bytes.len() as u64;
+                // Returns once the server's window has taken the bytes.
                 if write_half.data_bytes(bytes).await.is_err() {
                     return;
                 }
+                s2.fetch_add(n, Ordering::Relaxed);
             }
             let _ = write_half.eof().await;
         });
@@ -304,6 +309,7 @@ impl SshConnection {
             stderr,
             exit,
             done,
+            sent,
         })
     }
 
@@ -358,13 +364,36 @@ impl SshConnection {
             "p={q}; mkdir -p \"$(dirname \"$p\")\" && cat > \"$p.part\" && chmod 755 \"$p.part\" && mv -f \"$p.part\" \"$p\""
         );
         let mut ex = self.exec(&cmd)?;
-        let chunk = 256 * 1024;
-        for (i, piece) in data.chunks(chunk).enumerate() {
+        let total = data.len().max(1) as f32;
+        // The writer only queues bytes: progress is what SSH has sent, and
+        // at most `AHEAD` bytes wait in the queue.
+        const CHUNK: usize = 256 * 1024;
+        const AHEAD: u64 = 4 * CHUNK as u64;
+        let wait_sent = |upto: u64| -> Result<(), String> {
+            loop {
+                let sent = ex.sent.load(Ordering::Relaxed);
+                progress(sent as f32 / total);
+                if sent >= upto {
+                    return Ok(());
+                }
+                if ex.done.load(Ordering::Relaxed) || ex.exit.lock().is_some() {
+                    return Err(format!(
+                        "upload interrupted: {}",
+                        ex.stderr.lines().join("\n")
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let mut queued = 0u64;
+        for piece in data.chunks(CHUNK) {
+            wait_sent(queued.saturating_sub(AHEAD))?;
             ex.writer
                 .write_all(piece)
                 .map_err(|e| format!("upload interrupted: {e}"))?;
-            progress(((i + 1) * chunk).min(data.len()) as f32 / data.len().max(1) as f32);
+            queued += piece.len() as u64;
         }
+        wait_sent(queued)?;
         drop(ex.writer);
         let mut sink = Vec::new();
         let _ = ex.reader.read_to_end(&mut sink);
@@ -396,6 +425,8 @@ pub struct ExecStream {
     pub stderr: StderrLog,
     pub exit: Arc<Mutex<Option<i32>>>,
     pub done: Arc<AtomicBool>,
+    /// Bytes written so far that SSH has sent (`writer` only queues them).
+    pub sent: Arc<AtomicU64>,
 }
 
 struct ChanReader {

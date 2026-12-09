@@ -74,7 +74,18 @@ fn remote_mode_over_ssh() {
     assert_eq!(p.arch, "x86_64");
     assert!(p.version.is_none() && p.has_slurm);
     let bin = std::fs::read(env!("CARGO_BIN_EXE_firstlook")).unwrap();
-    launch::upload(&ssh, &bin, launch::DEFAULT_AGENT_PATH, &|_| {}).unwrap();
+    let steps = Mutex::new(Vec::new());
+    launch::upload(&ssh, &bin, launch::DEFAULT_AGENT_PATH, &|f| {
+        steps.lock().unwrap().push(f)
+    })
+    .unwrap();
+    // Progress follows what SSH sent: it climbs from 0 to 1 (not straight
+    // to 1 while the bytes are only queued).
+    let steps = steps.into_inner().unwrap();
+    assert!(steps.windows(2).all(|w| w[0] <= w[1]), "{steps:?}");
+    assert_eq!(steps.last(), Some(&1.0));
+    let partway = steps.iter().filter(|f| **f > 0.05 && **f < 0.95).count();
+    assert!(partway >= 3, "progress jumped: {steps:?}");
     assert!(
         launch::probe(&ssh, launch::DEFAULT_AGENT_PATH)
             .unwrap()
