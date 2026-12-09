@@ -10,6 +10,7 @@ use crate::mesh_pane::MeshPane;
 use crate::panes::{LinePane, MapPane, Pane, PaneId, Series, SeriesKind};
 use crate::scene::ScenePane;
 use firstlook_core::Variable;
+use firstlook_core::analysis::PythonCode;
 use firstlook_core::cf::AxisKind;
 use firstlook_core::coords::Coord;
 use firstlook_core::source::Location;
@@ -309,6 +310,7 @@ struct Reads<'a> {
     helpers: Vec<(String, String)>,
     defs: String,
     objects: Vec<((crate::state::DatasetId, String), String)>,
+    codes: Vec<((crate::state::DatasetId, String), PythonCode)>,
     /// Ask the sources directly (blocking), or only use fetched code and
     /// list what is missing.
     blocking: bool,
@@ -322,6 +324,7 @@ impl<'a> Reads<'a> {
             helpers: vec![],
             defs: String::new(),
             objects: vec![],
+            codes: vec![],
             blocking: app.python_blocking,
             missing: vec![],
         }
@@ -366,17 +369,34 @@ impl<'a> Reads<'a> {
             self.objects.push((key, name.clone()));
             return Ok(name);
         };
-        for h in code.helpers {
-            if !self.helpers.iter().any(|x| x.0 == h.0) {
+        use firstlook_core::analysis::{HELPER_FLAT, HELPER_SPHERE};
+        for h in code.helpers.clone() {
+            // The sphere's version of the class does all the other does.
+            if h.0 == HELPER_SPHERE {
+                self.helpers.retain(|x| x.0 != HELPER_FLAT);
+            }
+            let covered = h.0 == HELPER_FLAT && self.helpers.iter().any(|x| x.0 == HELPER_SPHERE);
+            if !covered && !self.helpers.iter().any(|x| x.0 == h.0) {
                 self.helpers.push(h);
             }
         }
         if !self.defs.is_empty() {
-            self.defs.push('\n');
+            self.defs.push_str("\n\n");
         }
         self.defs.push_str(&code.body);
-        self.objects.push((key, code.object.clone()));
-        Ok(code.object)
+        let text = code.indexed(ds);
+        self.codes.push((key.clone(), code));
+        self.objects.push((key, text.clone()));
+        Ok(text)
+    }
+
+    /// The code of derived variable `path` of dataset `d`, once [`Self::var`]
+    /// has asked for it.
+    fn code(&self, d: crate::state::DatasetId, path: &str) -> Option<&PythonCode> {
+        self.codes
+            .iter()
+            .find(|(k, _)| k.0 == d && k.1 == path)
+            .map(|(_, c)| c)
     }
 
     /// A coordinate's variable, if it has one.
@@ -611,26 +631,72 @@ impl FirstLookApp {
         let mut out = header(cmap.as_ref().is_some_and(|c| c.1));
         out.push_str(&open_text("ds", &loc));
         let split = out.len();
-        let _ = writeln!(
-            out,
-            "var = {}  # {}{}",
-            reads.var(m.dataset, "ds", &m.var.path)?,
-            m.var.display_name(),
-            units_of(&m.var)
-        );
-        if !notes.is_empty() {
-            let _ = writeln!(out, "# {}", notes.join(", "));
-        }
+        let var = reads.var(m.dataset, "ds", &m.var.path)?;
         let region = if matches!((&xi, &yi), (Idx::All, Idx::All)) {
             ""
         } else {
             "  # the part on screen"
         };
-        let _ = writeln!(
-            out,
-            "{name} = var{}{region}  # masked where missing",
-            index_text(&idx)
-        );
+        if let Some(code) = reads.code(m.dataset, &m.var.path) {
+            // A derived variable: computed at the steps shown.
+            let steps: Vec<String> = m
+                .var
+                .dims
+                .iter()
+                .zip(&idx)
+                .filter_map(|(d, i)| {
+                    let v = match i {
+                        Idx::At(k) => k.to_string(),
+                        Idx::Range(a, b) => format!("({a}, {b})"),
+                        Idx::All => return None,
+                    };
+                    Some(if is_ident(&d.name) {
+                        format!("{}={v}", d.name)
+                    } else {
+                        format!("**{{{}: {v}}}", py_str(&d.name))
+                    })
+                })
+                .collect();
+            let mut args = vec!["ds".to_string(), code.grid.clone()];
+            args.extend(steps);
+            let note = if notes.is_empty() {
+                String::new()
+            } else {
+                format!("  # {}: change the step here", notes.join(", "))
+            };
+            let _ = writeln!(out, "fl = FirstLook({}){note}", args.join(", "));
+            let shown: Vec<&str> = m
+                .var
+                .dims
+                .iter()
+                .zip(&idx)
+                .filter(|(_, i)| !matches!(i, Idx::At(_)))
+                .map(|(d, _)| d.name.as_str())
+                .collect();
+            let _ = writeln!(
+                out,
+                "{name} = {}(fl){region}  # ({}) {}{}, NaN where missing",
+                code.object,
+                shown.join(", "),
+                m.var.display_name(),
+                units_of(&m.var)
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "var = {var}  # {}{}",
+                m.var.display_name(),
+                units_of(&m.var)
+            );
+            if !notes.is_empty() {
+                let _ = writeln!(out, "# {}", notes.join(", "));
+            }
+            let _ = writeln!(
+                out,
+                "{name} = var{}{region}  # masked where missing",
+                index_text(&idx)
+            );
+        }
         let (xc, yc) = (&m.coords[m.x_dim], &m.coords[m.y_dim]);
         let (xn, yn) = (py_name(&xc.dim.dim), py_name(&yc.dim.dim));
         let (xv, yv) = (
@@ -1026,6 +1092,13 @@ fn axis_label(c: &Coord) -> String {
         Some(u) if c.dim.time.is_none() => format!("{} [{u}]", c.dim.dim),
         _ => c.dim.dim.clone(),
     }
+}
+
+/// Whether `s` can be written as a Python keyword argument.
+fn is_ident(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with(|c: char| c.is_ascii_digit())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 #[cfg(test)]

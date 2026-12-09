@@ -185,8 +185,8 @@ fn serve_checks_token_origin_and_paths() {
                 },
             ) {
                 Response::Python(code) => {
-                    assert!(code.body.contains("ds.variables[\"sst\"]"), "{}", code.body);
-                    assert_eq!(code.object, "twice");
+                    assert!(code.body.contains("fl.read(\"sst\")"), "{}", code.body);
+                    assert_eq!(code.object, "compute_twice");
                 }
                 r => panic!("{r:?}"),
             }

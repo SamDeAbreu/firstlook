@@ -1946,7 +1946,7 @@ impl DerivedSource {
     /// Horizontal (and vertical) dimensions of a variable for vector
     /// operators: by axis kind, else its last two dimensions; on meshes the
     /// cells.
-    fn axes_of(&self, path: &str) -> Result<Axes> {
+    pub(super) fn axes_of(&self, path: &str) -> Result<Axes> {
         let var = self.variable(path)?;
         let meta = self.meta_with_hidden();
         let cf = VarCf::analyze(&meta, &var);

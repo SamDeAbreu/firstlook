@@ -17,7 +17,7 @@ pub mod spectral;
 pub mod units;
 
 pub use geometry::{AxisGeom, AxisPhys, EARTH_RADIUS_M, axes_for};
-pub use python::PythonCode;
+pub use python::{HELPER_FLAT, HELPER_SPHERE, PythonCode};
 pub use source::{DerivedSource, Resolver};
 
 use serde::{Deserialize, Serialize};

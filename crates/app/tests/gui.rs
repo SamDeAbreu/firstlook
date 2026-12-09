@@ -397,7 +397,11 @@ fn python_computes_derived_variables_as_firstlook_does() {
     });
     // The map's script runs too.
     let map_code = h.state().python_for_pane(map).unwrap();
-    assert!(map_code.contains("Derived("), "{map_code}");
+    assert!(map_code.contains("class FirstLook"), "{map_code}");
+    assert!(
+        map_code.contains("fl = FirstLook(ds, grid, time=0)"),
+        "{map_code}"
+    );
     let code = h.state().python_for_pane(p).unwrap();
     assert!(code.contains("def _fornberg"), "{code}");
     if std::env::var("SHOW_PY").is_ok() {

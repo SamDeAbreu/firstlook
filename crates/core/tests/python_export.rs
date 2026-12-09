@@ -73,7 +73,7 @@ fn script(code: &PythonCode, ds: &Path, idx: &str) -> String {
     s.push_str(&format!(
         "\nout = np.ma.filled(np.ma.asarray({}[{idx}], dtype=np.float64), np.nan)\n\
          print(json.dumps([None if np.isnan(x) else float(x) for x in np.ravel(out)]))\n",
-        code.object
+        code.indexed("ds")
     ));
     s
 }
@@ -297,6 +297,37 @@ fn python_computes_what_firstlook_does() {
             same(&format!("{name} (window)"), &got, &want, atol);
         }
     }
+    // The class on its own, at one time step: a derivative written by hand
+    // (and a vorticity of fields read at that step) match FirstLook's.
+    let (_, ddx) = defined.iter().find(|(n, _)| *n == "ddx").unwrap();
+    let (_, vort) = defined.iter().find(|(n, _)| *n == "vort").unwrap();
+    let code = src.python_code(&ddx.path, "ds", "").unwrap();
+    for (name, var, user) in [
+        (
+            "by hand: ddx",
+            ddx,
+            "fl.at(fl.ddx(fl.read(\"temp\")), (\"lev\", \"lat\", \"lon\"))",
+        ),
+        (
+            "by hand: vort",
+            vort,
+            "fl.at(fl.vort(fl.read(\"u\", wide={\"lat\": None}), fl.read(\"v\", wide={\"lat\": None})), (\"lat\", \"lon\"))",
+        ),
+    ] {
+        let mut py = script(&code, &a, "...");
+        let cut = py.rfind("\nout = ").unwrap();
+        py.truncate(cut);
+        py.push_str(&format!(
+            "\nfl = FirstLook(ds, grid, time=2)\nout = np.asarray({user})\n\
+             print(json.dumps([None if np.isnan(x) else float(x) for x in np.ravel(out)]))\n"
+        ));
+        let got = run(&py, &dir, "by_hand");
+        let mut slab: Vec<DimSlice> = var.shape().iter().map(|&k| DimSlice::range(0, k)).collect();
+        slab[0] = DimSlice::index(2);
+        let want = read(&src, &var.path, &Hyperslab(slab));
+        same(name, &got, &want, 0.0);
+    }
+
     // Another planet: the values follow the radius, and the Python uses it.
     src.set_radius(3_389_500.0).unwrap();
     for (name, var) in &defined {
@@ -304,7 +335,11 @@ fn python_computes_what_firstlook_does() {
             continue;
         }
         let code = src.python_code(&var.path, "ds", "").unwrap();
-        assert!(code.body.contains("R = 3389500"), "{name}: {}", code.body);
+        assert!(
+            code.body.contains("\"R\": 3389500.0"),
+            "{name}: {}",
+            code.body
+        );
         let want = read(&src, &var.path, &full(var));
         let got = run(&script(&code, &a, "..."), &dir, name);
         same(&format!("{name} (R = 3389.5 km)"), &got, &want, 0.0);
@@ -457,7 +492,7 @@ ds.close()
         py.push_str(&code.body);
         py.push_str(&format!(
             "\nt0 = time.time()\nout = {}[1]\nprint({:?}, out.shape, f\"{{time.time() - t0:.2f}} s\")\n",
-            code.object, name
+            code.indexed("ds"), name
         ));
         std::fs::write(dir.join(format!("{name}.py")), py).unwrap();
     }
