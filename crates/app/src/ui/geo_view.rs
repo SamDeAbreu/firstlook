@@ -7,7 +7,7 @@ use super::map_view::{
     key, overlay_paints, overlay_readout, paint_id, prefetch_next, status_badge, tiles_in,
     update_stats, want,
 };
-use super::{colorbar, hover};
+use super::{colorbar, hover, pointer};
 use crate::Action;
 use crate::panes::{GeoView, MapPane};
 use crate::tilestore::gpu_id;
@@ -649,13 +649,10 @@ pub fn show(
         && idx[1] < ny as f64
     {
         let (ix, iy) = (idx[0] as usize, idx[1] as usize);
-        let mut found = None;
-        for l in level..=overview {
-            let t = (ix / (TILE << l), iy / (TILE << l));
-            if let Some(tile) = ctx.store.get(&key(&plane, l, t)) {
-                found = tile.value_at_source(ix, iy).map(|v| (v, tile.factor));
-                break;
-            }
+        let found = super::map_view::value_at(ctx, &plane, level, overview, ix, iy);
+        let q = view.to_plane(rect, pos);
+        if let Some(ll) = params.inverse(q[0], q[1]) {
+            ctx.share_pointer(pointer::At::LonLat(ll));
         }
         let mut readout = hover::readout(m, ix, iy, found.map(|x| x.0));
         readout
@@ -672,6 +669,31 @@ pub fn show(
             hover::card(ui, rect, pos, m, ctx.colormaps, &readout);
         }
         *ctx.hover = Some(readout);
+    }
+    // ---- The pointer over another linked pane. ----
+    if let Some(ptr) = ctx.pointer.clone()
+        && let pointer::At::LonLat([lon, lat]) = ptr.at
+        && let Some(q) = params.forward(lon, lat)
+    {
+        let p = to_screen(q);
+        // Off this grid: the place is marked without a value.
+        let label = match index_at(&view, rect, &params, &lut, p)
+            .filter(|i| i[0] >= 0.0 && i[1] >= 0.0 && i[0] < nx as f64 && i[1] < ny as f64)
+        {
+            Some(i) => {
+                let v = super::map_view::value_at(
+                    ctx,
+                    &plane,
+                    level,
+                    overview,
+                    i[0] as usize,
+                    i[1] as usize,
+                );
+                pointer::value_label(v.map(|x| x.0), m.var.units())
+            }
+            None => String::new(),
+        };
+        pointer::crosshair(&painter, rect, p, &label, dark);
     }
     if !ctx.print {
         status_badge(ui, rect, m, !overview_done);

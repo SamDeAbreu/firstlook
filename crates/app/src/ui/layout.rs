@@ -45,6 +45,26 @@ pub struct PaneCtx<'a> {
     /// In a figure: the panel is selected for editing, so its tools (line,
     /// box, polygon, a click for a time series) work.
     pub tools: bool,
+    /// The pointer over another linked pane, to mark here.
+    pub pointer: Option<super::pointer::Pointer>,
+    /// Where the pointer is over this pane, for the other linked panes.
+    pub pointer_out: &'a mut Option<super::pointer::Pointer>,
+    /// "Link view" is on (with `linked`, what the pointer reaches).
+    pub link_view: bool,
+}
+
+impl PaneCtx<'_> {
+    /// Share the pointer's place with the other linked panes.
+    pub(crate) fn share_pointer(&mut self, at: super::pointer::At) {
+        if !self.print && !self.exporting {
+            *self.pointer_out = Some(super::pointer::Pointer {
+                from: self.id,
+                at,
+                steps: self.linked,
+                view: self.link_view,
+            });
+        }
+    }
 }
 
 /// Where each pane was drawn this frame (and on which layer), for export.
@@ -76,6 +96,9 @@ pub struct Shell<'a> {
     pub figure_tabs: (Vec<String>, usize),
     /// The panes in this layout (`panes` also holds figure panels' panes).
     pub view_panes: Vec<PaneId>,
+    /// The pointer over a linked pane last frame, and this frame's.
+    pub pointer: Option<super::pointer::Pointer>,
+    pub pointer_out: &'a mut Option<super::pointer::Pointer>,
 }
 
 impl Shell<'_> {
@@ -102,6 +125,11 @@ impl Behavior<PaneId> for Shell<'_> {
         };
         let looping = self.looping;
         let linked = entry.linked;
+        let link_view = entry.pane.link_view();
+        let pointer = self
+            .pointer
+            .clone()
+            .filter(|p| !self.exporting && p.reaches(id, linked, link_view));
         let Some(entry) = self.panes.get_mut(&id) else {
             return UiResponse::None;
         };
@@ -124,6 +152,9 @@ impl Behavior<PaneId> for Shell<'_> {
             linked,
             time_cursor: self.time_cursor,
             tools: false,
+            pointer,
+            pointer_out: self.pointer_out,
+            link_view,
         };
         self.rects.insert(id, (ui.max_rect(), ui.layer_id()));
         let bg = crate::theme::canvas_bg(ui.visuals().dark_mode);

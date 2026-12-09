@@ -18,6 +18,7 @@ pub(crate) mod line_view;
 pub(crate) mod map_view;
 pub(crate) mod mesh_view;
 mod notices;
+pub(crate) mod pointer;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod remote_ui;
 pub(crate) mod scene_view;
@@ -87,6 +88,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
                     let time_cursor = app.time_cursor().and_then(|c| c.date);
                     let figure_tabs = app.figure_tab_names();
                     let view_panes = app.view_pane_ids();
+                    let mut pointer_out = None;
                     let mut shell = layout::Shell {
                         panes: &mut app.panes,
                         store: &mut app.store,
@@ -113,8 +115,15 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
                         time_cursor,
                         figure_tabs,
                         view_panes,
+                        pointer: app.pointer.clone(),
+                        pointer_out: &mut pointer_out,
                     };
                     app.tree.ui(&mut shell, ui);
+                    // The other linked panes follow the pointer next frame.
+                    if app.pointer != pointer_out {
+                        app.pointer = pointer_out;
+                        ui.ctx().request_repaint();
+                    }
                 }
                 app.canvas_rect = Some((ui.max_rect(), ui.layer_id()));
                 if !app.exporting {

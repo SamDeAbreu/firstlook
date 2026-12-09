@@ -290,6 +290,10 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MeshPane, ui: &mut Ui) {
         && let Some(g) = &m.geom
     {
         let v = m.values.as_ref().and_then(|v| v.data.get(c).copied());
+        let q = view.to_plane(rect, pos);
+        if let Some(ll) = params.inverse(q[0], q[1]) {
+            ctx.share_pointer(super::pointer::At::LonLat(ll));
+        }
         let poly: Vec<Pos2> = g
             .geometry
             .polygon(c)
@@ -369,6 +373,21 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MeshPane, ui: &mut Ui) {
                 ("lon".into(), format!("{lon:.3}")),
             ],
         });
+    }
+
+    // ---- The pointer over another linked pane. ----
+    if let Some(ptr) = ctx.pointer.clone()
+        && let super::pointer::At::LonLat([lon, lat]) = ptr.at
+        && let Some(q) = params.forward(lon, lat)
+    {
+        let label = match m.geom.as_ref().and_then(|g| g.geometry.cell_at(lon, lat)) {
+            Some(c) => super::pointer::value_label(
+                m.values.as_ref().and_then(|v| v.data.get(c).copied()),
+                m.var.units(),
+            ),
+            None => String::new(),
+        };
+        super::pointer::crosshair(&painter, rect, to_screen(q), &label, dark);
     }
 
     // ---- Status ----

@@ -511,6 +511,7 @@ pub fn draw_page(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, editing: boo
         );
         child.set_clip_rect(data.intersect(painter.clip_rect()));
         *child.visuals_mut() = egui::Visuals::light();
+        let mut pointer_sink = None;
         let mut pctx = PaneCtx {
             id: panel.pane,
             store,
@@ -531,6 +532,9 @@ pub fn draw_page(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, editing: boo
             linked: false,
             time_cursor: None,
             tools: editing && selected_pane == Some(panel.pane),
+            pointer: None,
+            pointer_out: &mut pointer_sink,
+            link_view: false,
         };
         match &mut entry.pane {
             Pane::Map(m) => crate::ui::map_view::show(&mut pctx, m, &mut child),

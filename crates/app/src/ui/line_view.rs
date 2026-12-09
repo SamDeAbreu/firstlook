@@ -446,6 +446,62 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
         legend(&painter, plot, p, text, weak, dark);
     }
 
+    // The pointer over another linked line plot along the same kind of
+    // axis: a line there, and this plot's values at it.
+    let x_kind = p
+        .primary()
+        .map(|s| s.x_coord())
+        .map(|x| (x.dim.time.is_some(), x.dim.units.clone()));
+    if let Some(ptr) = ctx.pointer.clone()
+        && let super::pointer::At::Line { x, time, units } = &ptr.at
+        && let Some((my_time, my_units)) = &x_kind
+        && my_time == time
+        && (*time || my_units == units)
+        && (lo..=hi).contains(x)
+    {
+        let [h0, h1] = f.across(*x);
+        let halo = Stroke::new(3.0, Color32::from_black_alpha(110));
+        painter.line_segment([h0, h1], halo);
+        painter.line_segment([h0, h1], Stroke::new(1.5, Color32::WHITE));
+        let mut lines: Vec<(Color32, String, String)> = Vec::new();
+        for (s, xs) in p.series.iter().zip(&xs_cache) {
+            let (true, Some(v)) = (s.visible, s.values()) else {
+                continue;
+            };
+            let Some(i) = nearest(xs, *x) else { continue };
+            let val = v[i] as f64;
+            if val.is_finite() {
+                clip.circle(
+                    f.at(xs[i], val),
+                    4.0,
+                    s.color,
+                    Stroke::new(1.5, Color32::WHITE),
+                );
+            }
+            let vt = if val.is_finite() {
+                format_data_value(val)
+            } else {
+                "missing".into()
+            };
+            lines.push((
+                s.color,
+                s.label.clone(),
+                format!("  {vt} {}", s.var.units().unwrap_or("")),
+            ));
+        }
+        let mid = pos2((h0.x + h1.x) / 2.0, (h0.y + h1.y) / 2.0);
+        hover_box(
+            &painter,
+            plot,
+            mid,
+            &format_x(tx.as_ref(), *x, step / 4.0),
+            &lines,
+            text,
+            dark,
+            ui.visuals().window_stroke.color,
+        );
+    }
+
     // Hover: values of every series at the pointer's coordinate.
     if let Some(ptr) = resp.hover_pos()
         && plot.expand(6.0).contains(ptr)
@@ -464,6 +520,13 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
             .unwrap_or(xv);
         let [h0, h1] = f.across(shown_x);
         painter.line_segment([h0, h1], Stroke::new(1.0, weak));
+        if let Some((time, units)) = x_kind.clone() {
+            ctx.share_pointer(super::pointer::At::Line {
+                x: shown_x,
+                time,
+                units,
+            });
+        }
         // (color, series name, value): a long name is shortened to fit.
         let mut lines: Vec<(Color32, String, String)> = Vec::new();
         let mut readout = HoverReadout::default();

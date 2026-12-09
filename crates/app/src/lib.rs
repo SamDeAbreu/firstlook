@@ -482,6 +482,8 @@ pub struct FirstLookApp {
     pub(crate) mesh_cache: HashMap<String, std::sync::Arc<mesh_pane::MeshGeom>>,
     mesh_loading: std::collections::HashSet<String>,
     pub(crate) hover: Option<HoverReadout>,
+    /// The pointer over a linked pane, marked on the others.
+    pub(crate) pointer: Option<ui::pointer::Pointer>,
     pub(crate) opening: Vec<PathBuf>,
     pub(crate) frame_ms: f32,
     pub(crate) has_gpu: bool,
@@ -650,6 +652,7 @@ impl FirstLookApp {
             mesh_cache: HashMap::new(),
             mesh_loading: Default::default(),
             hover: None,
+            pointer: None,
             opening: Vec::new(),
             frame_ms: 0.0,
             has_gpu,

@@ -86,7 +86,7 @@ fn is_lon(c: &Coord) -> bool {
 
 /// The fractional index of coordinate value `x`, trying ±360° for a
 /// longitude that sits outside the grid (0–360 against −180–180).
-fn index_of(c: &Coord, x: f64) -> Option<f64> {
+pub(crate) fn index_of(c: &Coord, x: f64) -> Option<f64> {
     let n = c.len() as f64;
     let i = c.index_of(x)?;
     if (-0.5..=n - 0.5).contains(&i) || !is_lon(c) {

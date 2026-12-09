@@ -2,7 +2,7 @@
 //! colorbar, hover card, picked points and averaged areas.
 
 use super::layout::PaneCtx;
-use super::{axes, colorbar, hover};
+use super::{axes, colorbar, hover, pointer};
 use crate::Action;
 use crate::panes::MapPane;
 use crate::state::LimitsMode;
@@ -575,14 +575,8 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
         let idx = mp.to_index(pos);
         if idx[0] >= 0.0 && idx[1] >= 0.0 && idx[0] < nx as f64 && idx[1] < ny as f64 {
             let (ix, iy) = (idx[0] as usize, idx[1] as usize);
-            let mut found = None;
-            for l in level..=overview {
-                let t = (ix / (TILE << l), iy / (TILE << l));
-                if let Some(tile) = ctx.store.get(&key(&plane, l, t)) {
-                    found = tile.value_at_source(ix, iy).map(|v| (v, tile.factor));
-                    break;
-                }
-            }
+            let found = value_at(ctx, &plane, level, overview, ix, iy);
+            ctx.share_pointer(pointer_at(m, [idx[0] - 0.5, idx[1] - 0.5]));
             let f = found.map(|x| x.1).unwrap_or(1);
             let (cx, cy) = ((ix / f * f) as f64, (iy / f * f) as f64);
             let cell = Rect::from_two_pos(
@@ -612,8 +606,68 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
             *ctx.hover = Some(readout);
         }
     }
+    // ---- The pointer over another linked pane. ----
+    if let Some(ptr) = ctx.pointer.clone()
+        && let Some(fi) = pointer_index(m, &ptr.at)
+    {
+        let p = mp.to_screen([fi[0] + 0.5, fi[1] + 0.5]);
+        let (ix, iy) = (
+            (fi[0].round().max(0.0) as usize).min(nx - 1),
+            (fi[1].round().max(0.0) as usize).min(ny - 1),
+        );
+        let v = value_at(ctx, &plane, level, overview, ix, iy).map(|x| x.0);
+        pointer::crosshair(
+            &painter,
+            rect,
+            p,
+            &pointer::value_label(v, m.var.units()),
+            dark,
+        );
+    }
     if !ctx.print {
         status_badge(ui, rect, m, !overview_done);
+    }
+}
+
+/// The value at source cell (`ix`, `iy`) from the finest tile loaded
+/// between `level` and `overview`, with that tile's cell size.
+pub(crate) fn value_at(
+    ctx: &mut PaneCtx,
+    plane: &PlaneKey,
+    level: u32,
+    overview: u32,
+    ix: usize,
+    iy: usize,
+) -> Option<(f32, usize)> {
+    for l in level..=overview {
+        let t = (ix / (TILE << l), iy / (TILE << l));
+        if let Some(tile) = ctx.store.get(&key(plane, l, t)) {
+            return tile.value_at_source(ix, iy).map(|v| (v, tile.factor));
+        }
+    }
+    None
+}
+
+/// The place at fractional cell index `fi` (x, y), for linked panes.
+pub(crate) fn pointer_at(m: &MapPane, fi: [f64; 2]) -> pointer::At {
+    let (cx, cy) = (&m.coords[m.x_dim], &m.coords[m.y_dim]);
+    if m.is_geographic() {
+        pointer::At::LonLat([cx.value_at(fi[0]), cy.value_at(fi[1])])
+    } else {
+        pointer::At::Plane([pointer::axis_at(cx, fi[0]), pointer::axis_at(cy, fi[1])])
+    }
+}
+
+/// Where `at` falls on this map's grid (fractional x, y cell index).
+pub(crate) fn pointer_index(m: &MapPane, at: &pointer::At) -> Option<[f64; 2]> {
+    let (cx, cy) = (&m.coords[m.x_dim], &m.coords[m.y_dim]);
+    match at {
+        pointer::At::LonLat([lon, lat]) if m.is_geographic() => Some([
+            pointer::index_of_degrees(cx, *lon)?,
+            pointer::index_of_degrees(cy, *lat)?,
+        ]),
+        pointer::At::Plane([x, y]) => Some([pointer::index_on(cx, x)?, pointer::index_on(cy, y)?]),
+        _ => None,
     }
 }
 
