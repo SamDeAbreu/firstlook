@@ -356,6 +356,12 @@ impl FirstLookApp {
         self.focused
     }
 
+    /// The notices on screen (for tests).
+    #[doc(hidden)]
+    pub fn notice_texts(&self) -> Vec<String> {
+        self.notices.iter().map(|n| n.text.clone()).collect()
+    }
+
     /// [`Self::python_for_pane`] for the focused pane.
     #[doc(hidden)]
     pub fn python_for_focused(&self) -> Result<String, String> {
@@ -363,12 +369,8 @@ impl FirstLookApp {
     }
 
     /// Copy the focused pane's Python to the clipboard, saying so.
-    pub(crate) fn copy_python(&mut self, id: Option<PaneId>) {
-        let res = match id.or(self.focused) {
-            Some(id) => self.python_for_pane(id),
-            None => Err("no pane is focused".into()),
-        };
-        match res {
+    pub(crate) fn copy_python(&mut self, id: PaneId) {
+        match self.python_for_pane(id) {
             Ok(code) => {
                 self.egui_ctx.copy_text(code);
                 self.notify(

@@ -2439,7 +2439,7 @@ impl FirstLookApp {
                     }
                 }
                 Action::Pick { pane, ix, iy } => self.pick(pane, ix, iy),
-                Action::CopyPython(p) => self.copy_python(Some(p)),
+                Action::CopyPython(p) => self.copy_python(p),
                 Action::ProfileAt {
                     pane,
                     along,

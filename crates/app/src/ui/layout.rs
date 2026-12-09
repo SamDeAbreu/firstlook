@@ -297,6 +297,20 @@ impl Behavior<PaneId> for Shell<'_> {
                 ui.close();
             }
         });
+        let has_plot = self
+            .panes
+            .get(&active)
+            .is_some_and(|e| !matches!(e.pane, crate::panes::Pane::Empty));
+        if has_plot
+            && icons::small(
+                ui,
+                icons::Icon::Code,
+                "Copy as Python: code that reads what this pane shows (the same variable, steps and region) with netCDF4 and plots it with matplotlib",
+            )
+            .clicked()
+        {
+            self.actions.push(Action::CopyPython(active));
+        }
         if icons::small(ui, icons::Icon::SplitDown, "Split: new pane below").clicked() {
             self.actions.push(Action::Split {
                 pane: active,

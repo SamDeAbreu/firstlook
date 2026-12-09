@@ -245,6 +245,14 @@ fn copy_as_python_reads_what_each_pane_shows() {
             "time = 2000-01-01",
         ],
     );
+    // The button at the top of the pane copies it.
+    h.get_by_label_contains("Copy as Python").click();
+    wait(&mut h, "the copied notice", |h| {
+        h.state()
+            .notice_texts()
+            .iter()
+            .any(|t| t.starts_with("Python code copied"))
+    });
     // A variable in a group, as a line plot along depth.
     h.get_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("temp  (")))
         .click();

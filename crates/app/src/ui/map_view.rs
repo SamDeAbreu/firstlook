@@ -1067,15 +1067,6 @@ pub(crate) fn cell_menu(
             format!("Plot along {} at this {}", name(m.y_dim), name(m.x_dim)),
             m.y_dim,
         );
-        ui.separator();
-        if ui
-            .button("Copy as Python (netCDF4)")
-            .on_hover_text("Code that reads what this map shows (the same step and the part on screen) with netCDF4 and plots it with matplotlib")
-            .clicked()
-        {
-            ctx.actions.push(Action::CopyPython(ctx.id));
-            ui.close();
-        }
     });
 }
 

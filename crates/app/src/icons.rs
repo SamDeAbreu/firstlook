@@ -48,6 +48,8 @@ pub enum Icon {
     Export,
     /// A page with panels (Figure mode).
     Figure,
+    /// "</>": code.
+    Code,
 }
 
 pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -371,6 +373,11 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             ]);
             line(&[(3.0, 8.0), (13.0, 8.0)]);
             line(&[(8.0, 2.0), (8.0, 8.0)]);
+        }
+        Icon::Code => {
+            line(&[(5.5, 4.0), (1.5, 8.0), (5.5, 12.0)]);
+            line(&[(10.5, 4.0), (14.5, 8.0), (10.5, 12.0)]);
+            line(&[(9.5, 2.5), (6.5, 13.5)]);
         }
         Icon::Export => {
             line(&[(8.0, 10.5), (8.0, 2.0)]);
