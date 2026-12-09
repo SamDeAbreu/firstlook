@@ -101,7 +101,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
                     }
                 );
                 let (row, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
+                    ui.allocate_exact_size(vec2(ui.available_width(), 84.0), Sense::hover());
                 if card(
                     ui,
                     row,
@@ -186,28 +186,32 @@ fn card(
         if hot { accent } else { v.strong_text_color() },
     );
     let x = icon_r.right() + 18.0;
-    p.text(
-        pos2(x, rect.center().y - 14.0),
-        Align2::LEFT_CENTER,
-        title,
-        FontId::proportional(18.0),
-        v.strong_text_color(),
-    );
-    p.text(
-        pos2(x, rect.center().y + 8.0),
-        Align2::LEFT_CENTER,
-        desc,
-        FontId::proportional(12.5),
-        v.text_color(),
-    );
-    if !hint.is_empty() {
-        p.text(
-            pos2(x, rect.center().y + 25.0),
-            Align2::LEFT_CENTER,
-            hint,
-            FontId::proportional(11.0),
-            v.weak_text_color(),
+    let width = (rect.right() - pad - x).max(10.0);
+    // One line each, cut with "…" when too long for the card.
+    let line = |text: &str, size: f32, color: Color32| {
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            text.to_owned(),
+            FontId::proportional(size),
+            color,
         );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
+    let mut rows = vec![
+        line(title, 18.0, v.strong_text_color()),
+        line(desc, 12.5, v.text_color()),
+    ];
+    if !hint.is_empty() {
+        rows.push(line(hint, 11.0, v.weak_text_color()));
+    }
+    // The block of lines, centred in the card.
+    let gap = 4.0;
+    let total: f32 = rows.iter().map(|g| g.size().y).sum::<f32>() + gap * (rows.len() - 1) as f32;
+    let mut y = rect.center().y - total / 2.0;
+    for g in rows {
+        let h = g.size().y;
+        p.galley(pos2(x, y), g, Color32::PLACEHOLDER);
+        y += h + gap;
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
