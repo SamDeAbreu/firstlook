@@ -113,11 +113,23 @@ const FD: &str = r#"def _fornberg(x0, x, m):
     return c
 
 
+def _weights(pos, s, at, size, order):
+    """Fornberg weights for the stencils pos[s:s+size] at pos[at], one row per
+    point, computed once per distinct (scaled) stencil shape."""
+    x = pos[s[:, None] + np.arange(size)] - pos[at][:, None]
+    scale = np.abs(x).max(axis=1, keepdims=True)
+    key = np.round(x / scale, 9)
+    uniq, inv = np.unique(key, axis=0, return_inverse=True)
+    w = np.array([_fornberg(0.0, u, order)[order] for u in uniq])
+    return w[np.reshape(inv, -1)] / scale**order
+
+
 def _deriv(f, axis, pos, order, acc, period=None):
     """d^order f / dpos^order along `axis`: centred finite differences of
     accuracy `acc`, one-sided near edges and missing values (the nearest
     stencil with no missing value, then the smallest one)."""
-    f = np.moveaxis(f, axis, -1)
+    f = np.moveaxis(np.asarray(f, dtype=np.float64), axis, -1)
+    pos = np.asarray(pos, dtype=np.float64)
     n = f.shape[-1]
     m = 2 * ((order + 1) // 2) - 1 + acc
     h = m - 1
@@ -132,32 +144,44 @@ def _deriv(f, axis, pos, order, acc, period=None):
     sizes = [min(m, big)]
     if order + 1 != sizes[0]:
         sizes.append(order + 1)
-    if sizes[0] >= order + 1:
-        for size in sizes:
-            if size > big:
-                continue
-            r = (size - 1) // 2
-            for d in range(size):
-                for shift in (0,) if d == 0 else (-d, d):
-                    s = i - r + shift
-                    ok = (s >= 0) & (s + size <= big) & (s <= i) & (s + size > i)
-                    at = np.nonzero(ok)[0]
-                    if at.size == 0:
-                        continue
-                    w = np.array([_fornberg(pos[p], pos[s[p]:s[p] + size], order)[order] for p in at])
-                    val = np.zeros(f.shape[:-1] + (at.size,))
-                    valid = np.ones(val.shape, bool)
-                    for k in range(size):
-                        x = f[..., s[at] + k]
-                        valid &= ~np.isnan(x)
-                        val += w[:, k] * np.nan_to_num(x)
-                    fill = valid & ~done[..., at]
-                    sub = out[..., at]
-                    sub[fill] = val[fill]
-                    out[..., at] = sub
-                    d_sub = done[..., at]
-                    d_sub |= fill
-                    done[..., at] = d_sub
+    # Positions along the axis where some value is still to be found.
+    need = np.ones(big, bool)
+    passes = [] if sizes[0] < order + 1 else [
+        (size, d, shift)
+        for size in sizes if size <= big
+        for d in range(size)
+        for shift in ((0,) if d == 0 else (-d, d))
+    ]
+    for size, d, shift in passes:
+        r = (size - 1) // 2
+        s = i - r + shift
+        at = np.nonzero(need & (s >= 0) & (s + size <= big) & (s <= i) & (s + size > i))[0]
+        if at.size == 0:
+            continue
+        w = _weights(pos, s[at], at, size, order)
+        # Missing values propagate through the sum: a NaN result means the
+        # stencil touched one, and the point waits for the next stencil.
+        if at[-1] - at[0] + 1 == at.size:  # a run: slices, no copies
+            a0, b0 = at[0], s[at[0]]
+            val = w[:, 0] * f[..., b0:b0 + at.size]
+            for k in range(1, size):
+                val += w[:, k] * f[..., b0 + k:b0 + k + at.size]
+            o, dn = out[..., a0:a0 + at.size], done[..., a0:a0 + at.size]
+            fill = ~dn & ~np.isnan(val)
+            np.copyto(o, val, where=fill)
+            dn |= fill
+        else:
+            val = w[:, 0] * f[..., s[at]]
+            for k in range(1, size):
+                val += w[:, k] * f[..., s[at] + k]
+            o, dn = out[..., at], done[..., at]
+            fill = ~dn & ~np.isnan(val)
+            np.copyto(o, val, where=fill)
+            dn |= fill
+            out[..., at], done[..., at] = o, dn
+        need = ~done.reshape(-1, big).all(axis=0)
+        if not need.any():
+            break
     if period is not None:
         out = out[..., h:h + n]
     return np.moveaxis(out, -1, axis)

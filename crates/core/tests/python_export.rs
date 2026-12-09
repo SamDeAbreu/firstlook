@@ -297,3 +297,82 @@ fn python_computes_what_firstlook_does() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The scripts for a 4096² field, to time by hand:
+/// `FL_PY_BIG=DIR cargo test -p firstlook-core --test python_export big -- --ignored`
+/// writes DIR/big.nc and DIR/<name>.py, and prints how long FirstLook takes.
+#[test]
+#[ignore]
+fn big_grid_scripts() {
+    let Ok(dir) = std::env::var("FL_PY_BIG") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let make = r#"
+import sys, numpy as np, netCDF4
+n = 4096
+ds = netCDF4.Dataset(sys.argv[1] + "/big.nc", "w")
+for d in ("time", "y", "x"):
+    ds.createDimension(d, 2 if d == "time" else n)
+x = ds.createVariable("x", "f8", ("x",)); x.units = "m"; x[:] = np.arange(n) * 10.0
+y = ds.createVariable("y", "f8", ("y",)); y.units = "m"; y[:] = np.arange(n) * 10.0
+X, Y = np.meshgrid(np.arange(n) / n, np.arange(n) / n)
+for name in ("u", "v"):
+    v = ds.createVariable(name, "f4", ("time", "y", "x"), zlib=True, chunksizes=(1, 512, 512), fill_value=np.float32(-9999))
+    v.units = "m s-1"
+    for t in range(2):
+        f = np.sin(7 * X + t) * np.cos(5 * Y) + (0.3 if name == "v" else 0) * X
+        f[100:140, 200:260] = np.nan   # an island
+        v[t] = f
+ds.close()
+"#;
+    let mk = dir.join("make.py");
+    std::fs::write(&mk, make).unwrap();
+    assert!(
+        Command::new("python3")
+            .arg(&mk)
+            .arg(&dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let a = dir.join("big.nc");
+    let src = DerivedSource::new(
+        firstlook_core::open::open_path(&a).unwrap(),
+        new_block_cache(1 << 30),
+        None,
+    );
+    for (name, s) in [
+        ("ddx", "ddx(u)"),
+        ("vort", "vort(u, v)"),
+        ("gradmag4", "gradmag(u)"),
+        ("lap", "laplacian(u)"),
+        ("speed", "sqrt(u**2 + v**2)"),
+    ] {
+        let acc = if name.ends_with('4') { 4 } else { 2 };
+        let var = src.define(&expr(s, acc, vec![])).unwrap();
+        let code = src.python_code(&var.path, "ds", "").unwrap();
+        let shape = var.shape();
+        let mut slab: Vec<DimSlice> = shape.iter().map(|&k| DimSlice::range(0, k)).collect();
+        slab[0] = DimSlice::index(1);
+        let t0 = std::time::Instant::now();
+        let _ = read(&src, &var.path, &Hyperslab(slab));
+        println!("{name}: FirstLook {:.2} s", t0.elapsed().as_secs_f64());
+        let mut py = String::from("import time, warnings\nimport numpy as np\nimport netCDF4\n\n");
+        for (_, h) in &code.helpers {
+            py.push_str(h);
+            py.push_str("\n\n");
+        }
+        py.push_str(&format!(
+            "ds = netCDF4.Dataset({:?})\n",
+            a.display().to_string()
+        ));
+        py.push_str(&code.body);
+        py.push_str(&format!(
+            "\nt0 = time.time()\nout = {}[1]\nprint({:?}, out.shape, f\"{{time.time() - t0:.2f}} s\")\n",
+            code.object, name
+        ));
+        std::fs::write(dir.join(format!("{name}.py")), py).unwrap();
+    }
+}
