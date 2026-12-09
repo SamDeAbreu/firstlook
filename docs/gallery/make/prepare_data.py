@@ -13,6 +13,8 @@ the definitions in the session files.
 Synthetic data, made by the scripts beside this one:
   hurricane.nc   an idealized hurricane, radar reflectivity in 3-D (fast).
   turbulence.nc  decaying 2-D turbulence, 384² (about 10 minutes).
+  convection.nc  convection in a spherical shell, like Earth's mantle
+                 (about 10 minutes).
 
 Needs numpy, xarray, netCDF4.
 """
@@ -70,6 +72,7 @@ def main():
     fetch("eraint_uvz.nc", work)
     synthetic(work, "hurricane.py", "hurricane.nc")
     synthetic(work, "turbulence.py", "turbulence.nc")
+    synthetic(work, "convection.py", "convection.nc")
     # Session and figure files with this data folder filled in.
     sessions = os.path.join(HERE, "sessions")
     for f in sorted(os.listdir(sessions)):

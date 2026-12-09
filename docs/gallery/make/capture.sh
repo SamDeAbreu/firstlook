@@ -3,7 +3,7 @@
 #
 # Usage: capture.sh WORKDIR [example...]
 #   WORKDIR   the folder prepare_data.py filled (data + session files)
-#   example   el-nino | globe | hurricane | turbulence | figure
+#   example   el-nino | globe | hurricane | turbulence | figure | convection
 #             (default: all of them)
 #
 # Runs on Linux with a virtual display: Xvfb, xdotool, ImageMagick (import),
@@ -20,7 +20,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
 WORK=$(cd "${1:?usage: capture.sh WORKDIR [example...]}" && pwd)
 shift
-EXAMPLES=${*:-el-nino globe hurricane turbulence figure}
+EXAMPLES=${*:-el-nino globe hurricane turbulence figure convection}
 APP=${FIRSTLOOK:-$REPO/target/release/firstlook}
 GALLERY=$REPO/docs/gallery
 FRAMES=$WORK/frames
@@ -135,6 +135,30 @@ hurricane() {
   webp "$d" 20 "scale=960:-1:flags=lanczos" 72 hurricane-volume.webp
 }
 
+# Convection in a spherical shell: the app's orbit export of the cutaway
+# globe (the focused pane), 72 frames of 5°.
+convection() {
+  rm -f "$OUT"/*.mp4
+  start "$WORK/convection.firstlook" 1600 900
+  sleep 10; settle 6; sleep 6
+  click 163 18 870       # UI position: File
+  click 200 49 870       # UI position: File → View ▸
+  click 400 201 870      # UI position: File → View → Export view…
+  click 694 112 870      # UI position: Export → Animation
+  click 740 234 870      # UI position: Orbit the camera
+  click 625 312 870      # UI position: Save…
+  xdotool mousemove 150 600
+  echo "rendering the orbit (each frame waits until drawn; slow without a GPU)…"
+  until grep -q "Exported\|Export failed" "$WORK/app.log"; do
+    pgrep -x firstlook >/dev/null || { echo "the app exited"; exit 1; }
+    sleep 10
+  done
+  sleep 3
+  local d; d=$(fresh conv)
+  ffmpeg -loglevel error -y -i "$(ls "$OUT"/*.mp4 | head -1)" "$d/f%03d.png"
+  webp "$d" 12 "scale=720:-1:flags=lanczos" 78 mantle-convection.webp
+}
+
 # Turbulence: vorticity and the vorticity gradient FirstLook derives, two
 # time steps a frame.
 turbulence() {
@@ -175,6 +199,7 @@ for e in $EXAMPLES; do
     hurricane) hurricane ;;
     turbulence) turbulence ;;
     figure) figure ;;
+    convection) convection ;;
     *) echo "unknown example: $e"; exit 1 ;;
   esac
 done

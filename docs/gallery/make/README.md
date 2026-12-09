@@ -10,6 +10,7 @@ after the UI changes. The pictures in `docs/gallery/` come from the app itself.
 | `hurricane-volume.webp` | `hurricane.nc` (synthetic) | `hurricane.firstlook` | `capture.sh WORK hurricane` (the app's orbit export) |
 | `turbulence.webp` | `turbulence.nc` (synthetic) | `turb.firstlook` | `capture.sh WORK turbulence` |
 | `figure-el-nino.png` | `ersst.nc` | `enso-figure.firstlook-figure` | `capture.sh WORK figure` |
+| `mantle-convection.webp` | `convection.nc` (synthetic) | `convection.firstlook` | `capture.sh WORK convection` (the app's orbit export) |
 
 The MPAS screenshot in the gallery is `docs/screenshots/m7-mpas-vorticity.png`
 from milestone 7.
@@ -27,8 +28,8 @@ from milestone 7.
   - Everything else is derived in FirstLook from definitions in the session
     files: the Niño 3.4 index, the equatorial section, vorticity and the
     vorticity gradient.
-- `hurricane.py`, `turbulence.py`: the synthetic data. The turbulence run
-  takes about 10 minutes.
+- `hurricane.py`, `turbulence.py`, `convection.py`: the synthetic data. The
+  turbulence run and the convection field take about 10 minutes each.
 - `sessions/*.in`: the exact views. They are FirstLook session and figure
   files with `@DATA@` in place of the data folder. To change what an example
   shows:
@@ -80,7 +81,8 @@ from milestone 7.
 - A few steps click at fixed positions, marked `UI position` in
   `capture.sh`:
   - the path bar, in the globe step;
-  - the File menu and the Export dialogs, in the hurricane and figure steps.
+  - the File menu and the Export dialogs, in the hurricane, convection and
+    figure steps.
 
   If those controls move, take a screenshot and update the coordinates:
 
