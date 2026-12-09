@@ -251,6 +251,26 @@ impl DataSource for RemoteSource {
         self.defined.lock().clone()
     }
 
+    fn python_code(
+        &self,
+        path: &str,
+        ds: &str,
+        prefix: &str,
+    ) -> Result<firstlook_core::analysis::PythonCode> {
+        match self.call(
+            |handle| Request::Python {
+                handle,
+                path: path.to_string(),
+                ds: ds.to_string(),
+                prefix: prefix.to_string(),
+            },
+            &CancelToken::new(),
+        )? {
+            Response::Python(code) => Ok(code),
+            _ => Err(Error::Other("unexpected reply".into())),
+        }
+    }
+
     fn remove_derived(&self, path: &str) -> Result<()> {
         let removed = match self.call(
             |handle| Request::Undefine {

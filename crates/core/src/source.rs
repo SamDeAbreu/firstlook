@@ -162,6 +162,21 @@ pub trait DataSource: Send + Sync {
         vec![]
     }
 
+    /// Python (netCDF4 + numpy) computing derived variable `path` the way
+    /// it is computed here, from the dataset open as `ds`; the names it
+    /// defines start with `prefix`.
+    fn python_code(
+        &self,
+        path: &str,
+        ds: &str,
+        prefix: &str,
+    ) -> Result<crate::analysis::PythonCode> {
+        let _ = (path, ds, prefix);
+        Err(Error::Other(
+            "this source cannot write Python for derived variables".into(),
+        ))
+    }
+
     /// CF-decoded values of `var` over `slab` for display only, where a
     /// source can send them more compactly than exact floats (a remote
     /// source sends half floats over the values' own range). `None`: read

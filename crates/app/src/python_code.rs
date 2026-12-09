@@ -129,12 +129,11 @@ fn step_note(c: &Coord, i: usize) -> String {
 
 /// Reading the coordinate of dimension `d` over `idx` into `name`, or a
 /// plain index range where the dimension has no coordinate variable.
-fn coord_text(ds: &str, name: &str, c: &Coord, idx: &Idx) -> String {
-    match &c.dim.var {
-        Some(p) => {
-            let read = format!("{}{}", access(ds, p), index_text(std::slice::from_ref(idx)));
+fn coord_text(var: Option<&str>, name: &str, c: &Coord, idx: &Idx) -> String {
+    match var {
+        Some(v) => {
+            let read = format!("{v}{}", index_text(std::slice::from_ref(idx)));
             if let Some(t) = &c.dim.time {
-                let v = access(ds, p);
                 let cal = t.calendar.name();
                 let dates = format!(
                     "netCDF4.num2date({read}, {v}.units, getattr({v}, \"calendar\", \"standard\"))"
@@ -299,13 +298,118 @@ fn header(uses_cmocean: bool) -> String {
     h
 }
 
-fn derived_error(v: &Variable) -> Option<String> {
-    v.attr_str(firstlook_core::analysis::DERIVED_ATTR).map(|_| {
-        format!(
-            "{} is a derived variable (computed by FirstLook, not in the file): copy its inputs instead",
-            v.name
-        )
-    })
+/// A derived variable's code: its dataset and path, the dataset's Python
+/// name and the prefix of the names it defines.
+pub(crate) type CodeKey = (crate::state::DatasetId, String, String, String);
+
+/// The variables a script reads: from the file, or computed as FirstLook
+/// computes them (derived variables), with the code that does it.
+struct Reads<'a> {
+    app: &'a FirstLookApp,
+    helpers: Vec<(String, String)>,
+    defs: String,
+    objects: Vec<((crate::state::DatasetId, String), String)>,
+    /// Ask the sources directly (blocking), or only use fetched code and
+    /// list what is missing.
+    blocking: bool,
+    missing: Vec<(CodeKey, firstlook_core::SharedSource)>,
+}
+
+impl<'a> Reads<'a> {
+    fn new(app: &'a FirstLookApp) -> Self {
+        Reads {
+            app,
+            helpers: vec![],
+            defs: String::new(),
+            objects: vec![],
+            blocking: app.python_blocking,
+            missing: vec![],
+        }
+    }
+
+    /// Python text for variable `path` of dataset `d` (open as `ds`), to
+    /// index like a netCDF4 variable.
+    fn var(&mut self, d: crate::state::DatasetId, ds: &str, path: &str) -> Result<String, String> {
+        let open = self
+            .app
+            .datasets
+            .iter()
+            .find(|x| x.id == d)
+            .ok_or("its file is no longer open")?;
+        let derived = open
+            .meta
+            .variable(path)
+            .is_some_and(|v| v.attr_str(firstlook_core::analysis::DERIVED_ATTR).is_some());
+        if !derived {
+            return Ok(access(ds, path));
+        }
+        let key = (d, path.to_string());
+        if let Some((_, o)) = self.objects.iter().find(|(k, _)| *k == key) {
+            return Ok(o.clone());
+        }
+        let prefix = if self.objects.is_empty() {
+            String::new()
+        } else {
+            format!("d{}_", self.objects.len() + 1)
+        };
+        let ckey: CodeKey = (d, path.to_string(), ds.to_string(), prefix.clone());
+        let code = if self.blocking {
+            open.source
+                .python_code(path, ds, &prefix)
+                .map_err(|e| format!("{path}: {e}"))?
+        } else if let Some(c) = self.app.python_cache.get(&ckey) {
+            c.clone()
+        } else {
+            // Fetched in the background; a placeholder meanwhile.
+            self.missing.push((ckey, open.source.clone()));
+            let name = format!("{prefix}pending_{}", self.objects.len());
+            self.objects.push((key, name.clone()));
+            return Ok(name);
+        };
+        for h in code.helpers {
+            if !self.helpers.iter().any(|x| x.0 == h.0) {
+                self.helpers.push(h);
+            }
+        }
+        if !self.defs.is_empty() {
+            self.defs.push('\n');
+        }
+        self.defs.push_str(&code.body);
+        self.objects.push((key, code.object.clone()));
+        Ok(code.object)
+    }
+
+    /// A coordinate's variable, if it has one.
+    fn coord(
+        &mut self,
+        d: crate::state::DatasetId,
+        ds: &str,
+        c: &Coord,
+    ) -> Result<Option<String>, String> {
+        c.dim.var.as_deref().map(|p| self.var(d, ds, p)).transpose()
+    }
+
+    /// Put the helpers and derived variables in `out` at `at` (after the
+    /// files are opened).
+    fn place(self, out: &mut String, at: usize) {
+        if !self.missing.is_empty() {
+            self.app.python_missing.borrow_mut().extend(self.missing);
+            return;
+        }
+        if self.defs.is_empty() {
+            return;
+        }
+        let mut block = String::from(
+            "\n# ---- Derived variables, computed as FirstLook computes them ----\nimport warnings\n\n\n",
+        );
+        for (_, h) in &self.helpers {
+            block.push_str(h);
+            block.push_str("\n\n");
+        }
+        block.push_str(&self.defs);
+        block.push_str("# ---- end of the derived variables ----\n\n");
+        out.insert_str(at, &block);
+    }
 }
 
 impl FirstLookApp {
@@ -356,6 +460,29 @@ impl FirstLookApp {
         self.focused
     }
 
+    /// Define a formula on the first open file and show it in a new pane,
+    /// as the Derive dialog does (for tests).
+    #[doc(hidden)]
+    pub fn define_formula(&mut self, src: &str) -> Result<String, String> {
+        use firstlook_core::analysis::{DerivedSpec, Op};
+        let ds = self.datasets.first().ok_or("no file is open")?;
+        let (id, source) = (ds.id, ds.source.clone());
+        let var = source
+            .define(&DerivedSpec {
+                name: String::new(),
+                op: Op::Expr {
+                    src: src.into(),
+                    units: None,
+                    align: vec![],
+                    accuracy: 2,
+                },
+            })
+            .map_err(|e| e.to_string())?;
+        let path = var.path.clone();
+        self.on_defined(id, Ok(var));
+        Ok(path)
+    }
+
     /// The notices on screen (for tests).
     #[doc(hidden)]
     pub fn notice_texts(&self) -> Vec<String> {
@@ -368,9 +495,31 @@ impl FirstLookApp {
         self.python_for_pane(self.focused.ok_or("no pane is focused")?)
     }
 
-    /// Copy the focused pane's Python to the clipboard, saying so.
+    /// Copy a pane's Python to the clipboard, saying so. The code of
+    /// derived variables is fetched first, in the background (a remote
+    /// agent writes it).
     pub(crate) fn copy_python(&mut self, id: PaneId) {
-        match self.python_for_pane(id) {
+        self.python_blocking = false;
+        self.python_missing.borrow_mut().clear();
+        let res = self.python_for_pane(id);
+        self.python_blocking = true;
+        let missing = std::mem::take(&mut *self.python_missing.borrow_mut());
+        if res.is_ok() && !missing.is_empty() {
+            self.jobs.spawn(move || {
+                let codes = missing
+                    .iter()
+                    .map(|(k, src)| {
+                        let r = src
+                            .python_code(&k.1, &k.2, &k.3)
+                            .map_err(|e| format!("{}: {e}", k.1));
+                        (k.clone(), r)
+                    })
+                    .collect();
+                Some(crate::Msg::PythonCode { pane: id, codes })
+            });
+            return;
+        }
+        match res {
             Ok(code) => {
                 self.egui_ctx.copy_text(code);
                 self.notify(
@@ -382,6 +531,29 @@ impl FirstLookApp {
         }
     }
 
+    /// Fetched code for derived variables: copy again with it.
+    pub(crate) fn on_python_code(
+        &mut self,
+        pane: PaneId,
+        codes: Vec<(
+            CodeKey,
+            Result<firstlook_core::analysis::PythonCode, String>,
+        )>,
+    ) {
+        for (k, r) in codes {
+            match r {
+                Ok(c) => {
+                    self.python_cache.insert(k, c);
+                }
+                Err(e) => {
+                    self.notify(crate::NoticeKind::Error, format!("Copy as Python: {e}"));
+                    return;
+                }
+            }
+        }
+        self.copy_python(pane);
+    }
+
     fn location(&self, d: crate::state::DatasetId) -> Result<Location, String> {
         self.datasets
             .iter()
@@ -391,9 +563,7 @@ impl FirstLookApp {
     }
 
     fn python_map(&self, m: &MapPane) -> Result<String, String> {
-        if let Some(e) = derived_error(&m.var) {
-            return Err(e);
-        }
+        let mut reads = Reads::new(self);
         let loc = self.location(m.dataset)?;
         // The part on screen, for a flat map; projected maps read it all.
         let (nx, ny) = m.extent();
@@ -434,10 +604,11 @@ impl FirstLookApp {
         let cmap = mpl_cmap(&m.color.cmap, m.color.reversed);
         let mut out = header(cmap.as_ref().is_some_and(|c| c.1));
         out.push_str(&open_text("ds", &loc));
+        let split = out.len();
         let _ = writeln!(
             out,
             "var = {}  # {}{}",
-            access("ds", &m.var.path),
+            reads.var(m.dataset, "ds", &m.var.path)?,
             m.var.display_name(),
             units_of(&m.var)
         );
@@ -456,8 +627,12 @@ impl FirstLookApp {
         );
         let (xc, yc) = (&m.coords[m.x_dim], &m.coords[m.y_dim]);
         let (xn, yn) = (py_name(&xc.dim.dim), py_name(&yc.dim.dim));
-        out.push_str(&coord_text("ds", &xn, xc, &xi));
-        out.push_str(&coord_text("ds", &yn, yc, &yi));
+        let (xv, yv) = (
+            reads.coord(m.dataset, "ds", xc)?,
+            reads.coord(m.dataset, "ds", yc)?,
+        );
+        out.push_str(&coord_text(xv.as_deref(), &xn, xc, &xi));
+        out.push_str(&coord_text(yv.as_deref(), &yn, yc, &yi));
         // Rows are y when y comes first in the variable.
         let data = if m.x_dim < m.y_dim {
             format!("{name}.T")
@@ -496,6 +671,7 @@ impl FirstLookApp {
             let _ = writeln!(out, "ax.set_title({})", py_str(&notes.join(", ")));
         }
         out.push_str("plt.show()\n");
+        reads.place(&mut out, split);
         Ok(out)
     }
 
@@ -504,11 +680,7 @@ impl FirstLookApp {
         if series.is_empty() {
             return Err("the line plot has no series shown".into());
         }
-        for s in &series {
-            if let Some(e) = derived_error(&s.var) {
-                return Err(e);
-            }
-        }
+        let mut reads = Reads::new(self);
         // One dataset handle per file.
         let mut files: Vec<crate::state::DatasetId> = Vec::new();
         for s in &series {
@@ -528,6 +700,7 @@ impl FirstLookApp {
         for &f in &files {
             out.push_str(&open_text(&ds_name(f), &self.location(f)?));
         }
+        let split = out.len();
         out.push_str("\nfig, ax = plt.subplots()\n");
         for (k, s) in series.iter().enumerate() {
             let ds = ds_name(s.dataset);
@@ -555,7 +728,11 @@ impl FirstLookApp {
             if !notes.is_empty() {
                 let _ = writeln!(out, "# at {}", notes.join(", "));
             }
-            let read = format!("{}{}", access(&ds, &s.var.path), index_text(&idx));
+            let read = format!(
+                "{}{}",
+                reads.var(s.dataset, &ds, &s.var.path)?,
+                index_text(&idx)
+            );
             match &s.kind {
                 SeriesKind::Area {
                     x_dim,
@@ -577,8 +754,8 @@ impl FirstLookApp {
                         // One weight per row: cos(latitude).
                         Some(w) if w.len() == ny => {
                             let yc = &s.coords[*y_dim];
-                            let lat = match &yc.dim.var {
-                                Some(p) => format!("{}[{y0}:{y1}]", access(&ds, p)),
+                            let lat = match reads.coord(s.dataset, &ds, yc)? {
+                                Some(v) => format!("{v}[{y0}:{y1}]"),
                                 None => format!("np.arange({y0}, {y1})"),
                             };
                             shape[py] = "-1".into();
@@ -640,7 +817,8 @@ impl FirstLookApp {
                     let _ = writeln!(out, "s{n} = {read}");
                 }
             }
-            out.push_str(&coord_text(&ds, &format!("x{n}"), x, &Idx::All));
+            let xv = reads.coord(s.dataset, &ds, x)?;
+            out.push_str(&coord_text(xv.as_deref(), &format!("x{n}"), x, &Idx::All));
             let label = py_str(&s.label);
             if l.swap {
                 let _ = writeln!(out, "ax.plot(s{n}, x{n}, label={label})");
@@ -665,6 +843,7 @@ impl FirstLookApp {
             out.push_str("ax.legend()\n");
         }
         out.push_str("plt.show()\n");
+        reads.place(&mut out, split);
         Ok(out)
     }
 
@@ -672,9 +851,7 @@ impl FirstLookApp {
         if s.points.is_some() {
             return Err("point clouds are read from several variables: not supported yet".into());
         }
-        if let Some(e) = derived_error(&s.var) {
-            return Err(e);
-        }
+        let mut reads = Reads::new(self);
         let loc = self.location(s.dataset)?;
         let name = py_name(&s.var.name);
         let drawn = [Some(s.x_dim), Some(s.y_dim), s.z_dim];
@@ -691,10 +868,11 @@ impl FirstLookApp {
         }
         let mut out = header(false);
         out.push_str(&open_text("ds", &loc));
+        let split = out.len();
         let _ = writeln!(
             out,
             "var = {}  # {}{}",
-            access("ds", &s.var.path),
+            reads.var(s.dataset, "ds", &s.var.path)?,
             s.var.display_name(),
             units_of(&s.var)
         );
@@ -713,7 +891,13 @@ impl FirstLookApp {
         );
         for d in (0..s.var.ndim()).filter(|d| drawn.contains(&Some(*d))) {
             let c = &s.coords[d];
-            out.push_str(&coord_text("ds", &py_name(&c.dim.dim), c, &Idx::All));
+            let v = reads.coord(s.dataset, "ds", c)?;
+            out.push_str(&coord_text(
+                v.as_deref(),
+                &py_name(&c.dim.dim),
+                c,
+                &Idx::All,
+            ));
         }
         let _ = writeln!(
             out,
@@ -741,13 +925,12 @@ impl FirstLookApp {
                 py_str(&format!("mean {}{}", s.var.name, units_of(&s.var)))
             );
         }
+        reads.place(&mut out, split);
         Ok(out)
     }
 
     fn python_mesh(&self, m: &MeshPane) -> Result<String, String> {
-        if let Some(e) = derived_error(&m.var) {
-            return Err(e);
-        }
+        let mut reads = Reads::new(self);
         if m.spec.synth.is_some() {
             return Err("this grid's longitudes and latitudes are computed by FirstLook".into());
         }
@@ -767,10 +950,11 @@ impl FirstLookApp {
         let cmap = mpl_cmap(&m.color.cmap, m.color.reversed);
         let mut out = header(cmap.as_ref().is_some_and(|c| c.1));
         out.push_str(&open_text("ds", &loc));
+        let split = out.len();
         let _ = writeln!(
             out,
             "var = {}  # {}{}",
-            access("ds", &m.var.path),
+            reads.var(m.dataset, "ds", &m.var.path)?,
             m.var.display_name(),
             units_of(&m.var)
         );
@@ -811,6 +995,7 @@ impl FirstLookApp {
             "\nfig, ax = plt.subplots()\n{plot}\nfig.colorbar(im, ax=ax, label={})\nax.set_xlabel(\"longitude\")\nax.set_ylabel(\"latitude\")\nplt.show()",
             py_str(&format!("{}{}", m.var.name, units_of(&m.var)))
         );
+        reads.place(&mut out, split);
         Ok(out)
     }
 }

@@ -382,6 +382,16 @@ impl State {
                 }
                 Response::Removed(removed)
             }
+            Request::Python {
+                handle,
+                path,
+                ds,
+                prefix,
+            } => Response::Python(
+                self.source(handle)?
+                    .python_code(&path, &ds, &prefix)
+                    .map_err(from_core)?,
+            ),
             Request::Redefine { handle, path, spec } => {
                 let src = self.source(handle)?;
                 let before = src.metadata();

@@ -112,6 +112,14 @@ pub enum Request {
         path: String,
         spec: DerivedSpec,
     },
+    /// Python computing a derived variable, from the dataset open as `ds`
+    /// (names it defines start with `prefix`). Answered by `Python`.
+    Python {
+        handle: Handle,
+        path: String,
+        ds: String,
+        prefix: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -214,6 +222,8 @@ pub enum Response {
         added: Vec<Variable>,
         specs: Vec<DerivedSpec>,
     },
+    /// Answer to `Python`.
+    Python(firstlook_core::analysis::PythonCode),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

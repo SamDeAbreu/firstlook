@@ -11,11 +11,13 @@ pub mod expr;
 pub mod fd;
 mod geometry;
 mod mesh_ops;
+mod python;
 mod source;
 pub mod spectral;
 pub mod units;
 
 pub use geometry::{AxisGeom, AxisPhys, EARTH_RADIUS_M, axes_for};
+pub use python::PythonCode;
 pub use source::{DerivedSource, Resolver};
 
 use serde::{Deserialize, Serialize};

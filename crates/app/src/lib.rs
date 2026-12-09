@@ -175,6 +175,15 @@ pub enum Msg {
     /// A served directory's entries (in the browser).
     #[cfg(target_arch = "wasm32")]
     WebDir(Result<(String, Vec<firstlook_protocol::DirEntry>), String>),
+    /// Python for derived variables a pane's script reads, fetched for
+    /// "Copy as Python".
+    PythonCode {
+        pane: PaneId,
+        codes: Vec<(
+            python_code::CodeKey,
+            Result<firstlook_core::analysis::PythonCode, String>,
+        )>,
+    },
     Opened {
         path: PathBuf,
         result: Result<(SharedSource, f64), String>,
@@ -487,6 +496,12 @@ pub struct FirstLookApp {
     pub(crate) hover: Option<HoverReadout>,
     /// The pointer over a linked pane, marked on the others.
     pub(crate) pointer: Option<ui::pointer::Pointer>,
+    /// Python for derived variables, fetched for "Copy as Python".
+    pub(crate) python_cache: HashMap<python_code::CodeKey, firstlook_core::analysis::PythonCode>,
+    /// Scripts ask the sources directly (tests) rather than fetching first.
+    pub(crate) python_blocking: bool,
+    /// Code a script needed and the cache did not have.
+    pub(crate) python_missing: std::cell::RefCell<Vec<(python_code::CodeKey, SharedSource)>>,
     pub(crate) opening: Vec<PathBuf>,
     pub(crate) frame_ms: f32,
     pub(crate) has_gpu: bool,
@@ -656,6 +671,9 @@ impl FirstLookApp {
             mesh_loading: Default::default(),
             hover: None,
             pointer: None,
+            python_cache: HashMap::new(),
+            python_blocking: true,
+            python_missing: Default::default(),
             opening: Vec::new(),
             frame_ms: 0.0,
             has_gpu,
@@ -2336,6 +2354,7 @@ impl FirstLookApp {
                     path,
                     result,
                 } => self.on_redefined(dataset, &path, result),
+                Msg::PythonCode { pane, codes } => self.on_python_code(pane, codes),
                 Msg::Coords { pane, var, coords } => {
                     match self.panes.get_mut(&pane).map(|e| &mut e.pane) {
                         Some(Pane::Map(m)) if m.var.path == var => {
@@ -2439,7 +2458,11 @@ impl FirstLookApp {
                     }
                 }
                 Action::Pick { pane, ix, iy } => self.pick(pane, ix, iy),
-                Action::CopyPython(p) => self.copy_python(p),
+                Action::CopyPython(p) => {
+                    // Fetched afresh: a derived variable may have changed.
+                    self.python_cache.clear();
+                    self.copy_python(p);
+                }
                 Action::ProfileAt {
                     pane,
                     along,

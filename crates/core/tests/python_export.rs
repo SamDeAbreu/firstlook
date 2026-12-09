@@ -1,0 +1,299 @@
+//! The Python written for derived variables computes what FirstLook does.
+//! Needs python3 with numpy and netCDF4; skipped (with a note) without them.
+
+use firstlook_core::analysis::{
+    AlignDim, AlignHow, DerivedSource, DerivedSpec, Field, Op, PythonCode,
+};
+use firstlook_core::tiles::new_block_cache;
+use firstlook_core::{CancelToken, DataSource, DimSlice, Hyperslab};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+fn python_ok() -> bool {
+    Command::new("python3")
+        .args(["-c", "import numpy, netCDF4"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Two files on a 10° global grid with uneven levels and some missing
+/// values; the second is shifted by 5° in longitude.
+const MAKE: &str = r#"
+import sys, numpy as np, netCDF4
+d = sys.argv[1]
+def make(name, shift):
+    ds = netCDF4.Dataset(f"{d}/{name}", "w")
+    nt, nz, ny, nx = 5, 6, 17, 36
+    for n, k in (("time", nt), ("lev", nz), ("lat", ny), ("lon", nx)):
+        ds.createDimension(n, k)
+    t = ds.createVariable("time", "f8", ("time",)); t.units = "days since 2000-01-01"; t[:] = [0, 1, 2, 4, 7]
+    z = ds.createVariable("lev", "f8", ("lev",)); z.units = "m"; z.positive = "down"; z[:] = [0, 10, 30, 60, 100, 150]
+    la = ds.createVariable("lat", "f8", ("lat",)); la.units = "degrees_north"; la[:] = np.linspace(-80, 80, ny)
+    lo = ds.createVariable("lon", "f8", ("lon",)); lo.units = "degrees_east"; lo[:] = np.arange(nx) * 10.0 + shift
+    T, Z, Y, X = np.meshgrid(t[:], z[:], np.deg2rad(la[:]), np.deg2rad(lo[:]), indexing="ij")
+    temp = 280 + 10 * np.cos(Y) * np.sin(2 * X) + 0.05 * Z + 0.3 * T + 2 * np.sin(Z / 40 + X)
+    v = ds.createVariable("temp", "f4", ("time", "lev", "lat", "lon"), fill_value=-999.0)
+    v.units = "K"
+    temp[1, 2, 5, 7] = -999.0
+    temp[3, 0, 9, 0:3] = -999.0
+    v[:] = temp
+    u = ds.createVariable("u", "f4", ("time", "lat", "lon")); u.units = "m s-1"
+    u[:] = 10 * np.cos(Y[:, 0]) + 3 * np.sin(X[:, 0]) * np.cos(T[:, 0])
+    w = ds.createVariable("v", "f4", ("time", "lat", "lon")); w.units = "m s-1"
+    w[:] = 5 * np.sin(2 * X[:, 0]) * np.cos(Y[:, 0]) + T[:, 0]
+    ds.close()
+make("a.nc", 0.0)
+make("b.nc", 5.0)
+"#;
+
+fn expr(src: &str, accuracy: u8, align: Vec<AlignDim>) -> DerivedSpec {
+    DerivedSpec {
+        name: String::new(),
+        op: Op::Expr {
+            src: src.into(),
+            units: None,
+            align,
+            accuracy,
+        },
+    }
+}
+
+fn script(code: &PythonCode, ds: &Path, idx: &str) -> String {
+    let mut s = String::from("import json, warnings\nimport numpy as np\nimport netCDF4\n\n");
+    for (_, h) in &code.helpers {
+        s.push_str(h);
+        s.push_str("\n\n");
+    }
+    s.push_str(&format!(
+        "ds = netCDF4.Dataset({:?})\n",
+        ds.display().to_string()
+    ));
+    s.push_str(&code.body);
+    s.push_str(&format!(
+        "\nout = np.ma.filled(np.ma.asarray({}[{idx}], dtype=np.float64), np.nan)\n\
+         print(json.dumps([None if np.isnan(x) else float(x) for x in np.ravel(out)]))\n",
+        code.object
+    ));
+    s
+}
+
+fn run(script: &str, dir: &Path, name: &str) -> Vec<f64> {
+    let file = dir.join(format!("{name}.py"));
+    std::fs::write(&file, script).unwrap();
+    let out = Command::new("python3").arg(&file).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{name}:\n{}\n{script}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Vec<Option<f64>> = serde_json::from_slice(&out.stdout).unwrap();
+    v.into_iter().map(|x| x.unwrap_or(f64::NAN)).collect()
+}
+
+fn read(src: &dyn DataSource, path: &str, slab: &Hyperslab) -> Vec<f64> {
+    src.read_f64(path, slab, &CancelToken::new())
+        .unwrap()
+        .data
+        .to_vec()
+}
+
+fn same(name: &str, got: &[f64], want: &[f64], atol: f64) {
+    assert_eq!(got.len(), want.len(), "{name}: sizes");
+    let scale = want
+        .iter()
+        .filter(|x| x.is_finite())
+        .fold(0.0f64, |m, x| m.max(x.abs()))
+        .max(1e-30);
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        assert_eq!(g.is_nan(), w.is_nan(), "{name}[{i}]: {g} against {w}");
+        if w.is_finite() {
+            assert!(
+                (g - w).abs() <= 1e-5 * scale + atol,
+                "{name}[{i}]: {g} against {w} (scale {scale})"
+            );
+        }
+    }
+}
+
+#[test]
+fn python_computes_what_firstlook_does() {
+    if !python_ok() {
+        eprintln!("skipped: python3 with numpy and netCDF4 is not available");
+        return;
+    }
+    let dir: PathBuf = std::env::temp_dir().join(format!("fl-py-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let make = dir.join("make.py");
+    std::fs::write(&make, MAKE).unwrap();
+    let st = Command::new("python3")
+        .arg(&make)
+        .arg(&dir)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let a = dir.join("a.nc");
+    let base = firstlook_core::open::open_path(&a).unwrap();
+    let d2 = dir.clone();
+    let resolver: firstlook_core::analysis::Resolver =
+        Arc::new(move |p: &str| firstlook_core::open::open_path(&d2.join(p)));
+    let src = DerivedSource::new(base, new_block_cache(64 << 20), Some(resolver));
+    let lon = |how| {
+        vec![AlignDim {
+            dim: "lon".into(),
+            how,
+        }]
+    };
+    let cases: Vec<(&str, DerivedSpec)> = vec![
+        ("speed", expr("sqrt(u**2 + v**2)", 2, vec![])),
+        ("ddx", expr("ddx(temp)", 2, vec![])),
+        ("ddy4", expr("ddy(temp)", 4, vec![])),
+        ("dz2", expr("d(temp, lev, 2)", 2, vec![])),
+        ("ddt6", expr("ddt(temp)", 6, vec![])),
+        ("gradmag", expr("gradmag(u)", 2, vec![])),
+        ("lap", expr("laplacian(temp)", 2, vec![])),
+        ("div", expr("div(u, v)", 4, vec![])),
+        ("vort", expr("vort(u, v)", 2, vec![])),
+        ("anom", expr("temp - mean(temp, time)", 2, vec![])),
+        (
+            "ranges",
+            expr(
+                "sum(temp, time, \"2000-01-02\", \"2000-01-05\") - median(temp, time)",
+                2,
+                vec![],
+            ),
+        ),
+        ("lonrange", expr("mean(u, lon, 340, 20)", 2, vec![])),
+        (
+            "stats",
+            expr(
+                "std(temp, lev) + var(u, time) - max(u, lat) + min(v, lon)",
+                2,
+                vec![],
+            ),
+        ),
+        ("intz", expr("integrate(temp, lev)", 2, vec![])),
+        ("intx", expr("integrate(u, lon)", 2, vec![])),
+        ("inty", expr("integrate(u, lat)", 2, vec![])),
+        (
+            "logic",
+            expr(
+                "where(temp > 285 and not (u < 0), round(temp / 3) % 4, fillnan(temp, -1) ** 0.5)",
+                2,
+                vec![],
+            ),
+        ),
+        (
+            "nested",
+            expr(
+                "w = u * cos(rad(lat))\nddx(w) + atan2(v, u) + clip(hypot(u, v), 2, 9)",
+                2,
+                vec![],
+            ),
+        ),
+        ("other", expr("u - \"b.nc\":u", 2, lon(AlignHow::Linear))),
+        (
+            "nearest",
+            expr("v * 0 + \"b.nc\":v", 2, lon(AlignHow::Nearest)),
+        ),
+        (
+            "curlx",
+            expr("curl(temp, temp * 2, temp * 3, x)", 2, vec![]),
+        ),
+        (
+            "curly",
+            expr("curl(temp, temp * 2, temp * 3, y)", 4, vec![]),
+        ),
+        (
+            "section",
+            DerivedSpec {
+                name: "sec".into(),
+                op: Op::Section {
+                    var: "/temp".into(),
+                    x_dim: "lon".into(),
+                    y_dim: "lat".into(),
+                    a: [3.2, 1.5],
+                    b: [30.7, 15.2],
+                    n: 40,
+                },
+            },
+        ),
+        (
+            "distance",
+            DerivedSpec {
+                name: "dist".into(),
+                op: Op::SectionDistance {
+                    var: "/temp".into(),
+                    x_dim: "lon".into(),
+                    y_dim: "lat".into(),
+                    a: [3.2, 1.5],
+                    b: [30.7, 15.2],
+                    n: 40,
+                },
+            },
+        ),
+        (
+            "convert",
+            DerivedSpec {
+                name: "celsius".into(),
+                op: Op::Convert {
+                    var: "/temp".into(),
+                    scale: 1.0,
+                    offset: -273.15,
+                    units: "degC".into(),
+                },
+            },
+        ),
+        (
+            "difference",
+            DerivedSpec {
+                name: "du".into(),
+                op: Op::Difference {
+                    a: Field::here("/u"),
+                    b: Field {
+                        file: Some("b.nc".into()),
+                        var: "/u".into(),
+                    },
+                },
+            },
+        ),
+    ];
+    let full = |v: &firstlook_core::model::Variable| Hyperslab::full(&v.shape());
+    // FirstLook keeps intermediate steps (a mean, a reduction) as float32:
+    // a difference of two values near 280 is good to about 1e-4 there.
+    let cancels = [
+        "anom",
+        "ranges",
+        "stats",
+        "logic",
+        "other",
+        "convert",
+        "difference",
+    ];
+    for (name, spec) in cases {
+        let var = src.define(&spec).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let code = src
+            .python_code(&var.path, "ds", "")
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let want = read(&src, &var.path, &full(&var));
+        let got = run(&script(&code, &a, "..."), &dir, name);
+        let atol = if cancels.contains(&name) { 1e-4 } else { 0.0 };
+        same(name, &got, &want, atol);
+        // One step of the first dimension and a window of the last: the
+        // dimensions read only where indexed give the same values.
+        let shape = var.shape();
+        if shape.len() >= 2 && shape[0] > 2 {
+            let n = shape.len();
+            let mut slab: Vec<DimSlice> = shape.iter().map(|&k| DimSlice::range(0, k)).collect();
+            slab[0] = DimSlice::index(2);
+            slab[n - 1] = DimSlice::range(3, 9);
+            let mut idx = vec!["2".to_string()];
+            idx.extend(std::iter::repeat_n(":".to_string(), n - 2));
+            idx.push("3:9".into());
+            let want = read(&src, &var.path, &Hyperslab(slab));
+            let got = run(&script(&code, &a, &idx.join(", ")), &dir, name);
+            same(&format!("{name} (window)"), &got, &want, atol);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

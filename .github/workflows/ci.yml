@@ -35,6 +35,10 @@ jobs:
       - name: Fetch public sample files
         shell: bash
         run: scripts/fetch_samples.sh
+      - name: Python for the "Copy as Python" tests (Linux)
+        if: runner.os == 'Linux'
+        # The tests run the scripts FirstLook writes and compare the values.
+        run: python3 -m pip install --user numpy netCDF4 matplotlib
       - name: Test
         run: cargo test --workspace --no-fail-fast
       - name: Remote mode over real SSH (local cluster-like sshd)

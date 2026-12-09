@@ -159,7 +159,38 @@ fn serve_checks_token_origin_and_paths() {
             path: served.join("sub/a.nc").to_string_lossy().into(),
         },
     ) {
-        Response::Opened { .. } => {}
+        Response::Opened { handle, .. } => {
+            // A derived variable, and the Python that computes it there.
+            let spec = firstlook_core::analysis::DerivedSpec {
+                name: "twice".into(),
+                op: firstlook_core::analysis::Op::Expr {
+                    src: "sst * 2".into(),
+                    units: None,
+                    align: vec![],
+                    accuracy: 2,
+                },
+            };
+            match call(&mut w, 5, Request::Define { handle, spec }) {
+                Response::Defined { .. } => {}
+                r => panic!("{r:?}"),
+            }
+            match call(
+                &mut w,
+                6,
+                Request::Python {
+                    handle,
+                    path: "/twice".into(),
+                    ds: "ds".into(),
+                    prefix: String::new(),
+                },
+            ) {
+                Response::Python(code) => {
+                    assert!(code.body.contains("ds.variables[\"sst\"]"), "{}", code.body);
+                    assert_eq!(code.object, "twice");
+                }
+                r => panic!("{r:?}"),
+            }
+        }
         r => panic!("{r:?}"),
     }
     // Outside, by any route: refused.

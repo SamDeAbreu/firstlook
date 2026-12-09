@@ -345,3 +345,91 @@ fn python_series_match_what_firstlook_computed() {
     drop(h);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn python_computes_derived_variables_as_firstlook_does() {
+    use firstlook_app::Action;
+    let dir = scratch("python-derived");
+    let mut h = app(vec![data("cf_basic.nc")]);
+    wait(&mut h, "the map pane", |h| has(h, "Close this pane"));
+    let first = h.state().focused_id().unwrap();
+    h.state_mut()
+        .define_formula("ddx(sst) * 1e6 + sst - mean(sst, time)")
+        .unwrap();
+    wait(&mut h, "the derived map", |h| {
+        h.state().focused_id().is_some_and(|p| p != first)
+    });
+    let map = h.state().focused_id().unwrap();
+    // A point and a box of the derived variable: two series.
+    h.state_mut().act(Action::Pick {
+        pane: map,
+        ix: 20,
+        iy: 11,
+    });
+    h.state_mut().act(Action::Area {
+        pane: map,
+        x: (10, 20),
+        y: (3, 9),
+    });
+    let line = |h: &Harness<'_, FirstLookApp>| {
+        h.state()
+            .pane_ids()
+            .into_iter()
+            .find(|&p| h.state().series_values(p).len() == 2)
+    };
+    wait(&mut h, "the two series", |h| {
+        line(h).is_some_and(|p| h.state().series_values(p).iter().all(Option::is_some))
+    });
+    let p = line(&h).unwrap();
+    let want: Vec<Vec<f32>> = h
+        .state()
+        .series_values(p)
+        .into_iter()
+        .map(Option::unwrap)
+        .collect();
+    // The button fetches the derived variable's code in the background.
+    h.state_mut().act(Action::CopyPython(map));
+    wait(&mut h, "the copied notice", |h| {
+        h.state()
+            .notice_texts()
+            .iter()
+            .any(|t| t.starts_with("Python code copied"))
+    });
+    // The map's script runs too.
+    let map_code = h.state().python_for_pane(map).unwrap();
+    assert!(map_code.contains("Derived("), "{map_code}");
+    let code = h.state().python_for_pane(p).unwrap();
+    assert!(code.contains("def _fornberg"), "{code}");
+    if std::env::var("SHOW_PY").is_ok() {
+        eprintln!("-----\n{map_code}\n-----\n{code}");
+    }
+    if run_python(&map_code, &dir).is_some_and(|o| !o.status.success()) {
+        let o = run_python(&map_code, &dir).unwrap();
+        panic!("{map_code}\n{}", String::from_utf8_lossy(&o.stderr));
+    }
+    let code = format!(
+        "{code}\nimport json\nprint(json.dumps([[float(v) for v in np.ma.filled(np.ma.asarray(s, dtype=float), np.nan)] for s in (s1, s2)]))\n"
+    );
+    let Some(out) = run_python(&code, &dir) else {
+        return;
+    };
+    assert!(
+        out.status.success(),
+        "{code}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let got: Vec<Vec<f64>> = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    for (k, (g, w)) in got.iter().zip(&want).enumerate() {
+        assert_eq!(g.len(), w.len(), "series {}", k + 1);
+        for (a, b) in g.iter().zip(w) {
+            assert!(
+                (a - *b as f64).abs() <= 1e-4 * a.abs().max(1.0),
+                "series {}: Python {g:?} vs FirstLook {w:?}\n{code}",
+                k + 1
+            );
+        }
+    }
+    drop(h);
+    let _ = std::fs::remove_dir_all(dir);
+}

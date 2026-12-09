@@ -77,13 +77,13 @@ pub struct DerivedSource {
 }
 
 /// An expression ready to evaluate: how each leaf lines up with the result.
-struct Prepared {
-    c: Compiled,
-    maps: Vec<Vec<Map>>,
+pub(super) struct Prepared {
+    pub(super) c: Compiled,
+    pub(super) maps: Vec<Vec<Map>>,
 }
 
 /// How one dimension of a leaf reaches the result.
-enum Map {
+pub(super) enum Map {
     /// The same positions as the result's dimension `r`.
     Direct(usize),
     /// Length 1 (a reduced dimension): broadcast.
@@ -310,6 +310,37 @@ impl DerivedSource {
             .variable(path)
             .cloned()
             .ok_or_else(|| Error::NoSuchVariable(path.to_string()))
+    }
+
+    // ---- for the Python export ----
+
+    /// A derived variable's spec and metadata (hidden helpers too).
+    pub(super) fn derived_entry(&self, path: &str) -> Option<(DerivedSpec, Variable)> {
+        self.derived(path).map(|d| (d.spec.clone(), d.var.clone()))
+    }
+
+    pub(super) fn geom_of(&self, path: &str) -> Result<Arc<Vec<AxisGeom>>> {
+        self.geom(path)
+    }
+
+    pub(super) fn meta_hidden(&self) -> DatasetMeta {
+        self.meta_with_hidden()
+    }
+
+    pub(super) fn variable_of(&self, path: &str) -> Result<Variable> {
+        self.variable(path)
+    }
+
+    pub(super) fn on_mesh(&self, path: &str) -> Result<bool> {
+        Ok(self.mesh_spec(&self.variable(path)?).is_some())
+    }
+
+    pub(super) fn prepared(&self, path: &str) -> Option<Arc<Prepared>> {
+        self.exprs.lock().get(path).cloned()
+    }
+
+    pub(super) fn radius(&self) -> f64 {
+        self.radius
     }
 
     fn geom(&self, path: &str) -> Result<Arc<Vec<AxisGeom>>> {
@@ -2248,6 +2279,10 @@ impl DataSource for DerivedSource {
 
     fn derived_specs(&self) -> Vec<DerivedSpec> {
         self.specs()
+    }
+
+    fn python_code(&self, path: &str, ds: &str, prefix: &str) -> Result<super::PythonCode> {
+        self.derived_python(path, ds, prefix)
     }
 }
 
