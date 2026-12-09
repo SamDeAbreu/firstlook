@@ -53,6 +53,17 @@ Every picture below is the FirstLook window or one of its exports. The text besi
     </td>
   </tr>
   <tr>
+    <td width="58%"><img src="docs/gallery/mantle-convection.webp" width="100%" alt="A globe with one octant cut away, swinging back and forth in FirstLook: cold sheets mark the surface, and the cut faces show hot plumes rising from the core and cold slabs sinking through the mantle"></td>
+    <td>
+      <b>Inside a convecting planet</b><br><br>
+      <b>Data:</b> temperature in a spherical shell like Earth's mantle, 96 depths × 240 × 480, with plumes rising from the core and cold sheets sinking from the surface (synthetic).<br><br>
+      <b>In FirstLook:</b><br>
+      • <b>Globe → All z levels (shell)</b> draws every depth as a layer of the globe, as thick as the real mantle (<i>Shell thickness</i> 45%).<br>
+      • The <b>crop</b> cuts out an octant (90° of longitude, northern half), with solid cut faces showing the inside.<br>
+      • The swing is part of an orbit recorded with <i>Export view → Animation → Orbit the camera</i>.
+    </td>
+  </tr>
+  <tr>
     <td width="58%"><img src="docs/gallery/turbulence.webp" width="100%" alt="FirstLook stepping through a turbulence simulation: vorticity, and the vorticity gradient FirstLook computed"></td>
     <td>
       <b>Analysis while you step through time</b><br><br>

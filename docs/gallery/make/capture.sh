@@ -136,7 +136,7 @@ hurricane() {
 }
 
 # Convection in a spherical shell: the app's orbit export of the cutaway
-# globe (the focused pane), 72 frames of 5°.
+# globe (the focused pane), 72 frames of 5°, cut to a swing.
 convection() {
   rm -f "$OUT"/*.mp4
   start "$WORK/convection.firstlook" 1600 900
@@ -154,9 +154,14 @@ convection() {
     sleep 10
   done
   sleep 3
-  local d; d=$(fresh conv)
-  ffmpeg -loglevel error -y -i "$(ls "$OUT"/*.mp4 | head -1)" "$d/f%03d.png"
-  webp "$d" 12 "scale=720:-1:flags=lanczos" 78 mantle-convection.webp
+  local all d; all=$(fresh conv-all); d=$(fresh conv)
+  ffmpeg -loglevel error -y -i "$(ls "$OUT"/*.mp4 | head -1)" "$all/f%03d.png"
+  # Only the swing where the cut faces you (frames 64-72 and 1-12, about
+  # ±55°), forward then back, so it loops without a jump.
+  local frames=($(seq -f %03g 64 72) $(seq -f %03g 1 12)) i=0 k
+  for ((k = ${#frames[@]} - 2; k >= 1; k--)); do frames+=("${frames[$k]}"); done
+  for k in "${frames[@]}"; do cp "$all/f$k.png" "$(printf "$d/f%03d.png" $i)"; i=$((i + 1)); done
+  webp "$d" 10 "scale=720:-1:flags=lanczos" 80 mantle-convection.webp
 }
 
 # Turbulence: vorticity and the vorticity gradient FirstLook derives, two
