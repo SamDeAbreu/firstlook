@@ -1,8 +1,8 @@
 //! Derived variables against analytic fields.
 
 use firstlook_core::analysis::{
-    AlignDim, AlignHow, Axes, Component, DerivedSource, DerivedSpec, EARTH_RADIUS_M as A, Field,
-    Method, Op, Step, expr,
+    AlignDim, AlignHow, Axes, AxisMap, Component, DerivedSource, DerivedSpec, EARTH_RADIUS_M as A,
+    Field, Method, Op, Pick, Step, expr,
 };
 use firstlook_core::model::AttrValue;
 use firstlook_core::source::MemSource;
@@ -848,6 +848,7 @@ fn expr(src: &str) -> DerivedSpec {
             units: None,
             align: vec![],
             accuracy: 2,
+            axes: Default::default(),
         },
     }
 }
@@ -892,6 +893,7 @@ fn expressions_elementwise_and_names() {
                 units: Some("bananas".into()),
                 align: vec![],
                 accuracy: 2,
+                axes: Default::default(),
             },
         })
         .unwrap();
@@ -1072,6 +1074,7 @@ fn expressions_ask_before_aligning_grids() {
                 units: None,
                 align,
                 accuracy: 2,
+                axes: Default::default(),
             },
         })
         .unwrap();
@@ -1118,6 +1121,7 @@ fn redefining_updates_dependents_or_restores() {
                 units: None,
                 align: vec![],
                 accuracy: 2,
+                axes: Default::default(),
             },
         },
         expr("u +* 2"),
@@ -1138,6 +1142,7 @@ fn redefining_updates_dependents_or_restores() {
                     units: None,
                     align: vec![],
                     accuracy: 2,
+                    axes: Default::default(),
                 },
             },
         )
@@ -1234,4 +1239,166 @@ fn an_expression_renamed_in_its_text_takes_the_new_name() {
     // Without a name of its own, an edit keeps the old one.
     let (c, _) = src.redefine(&b.path, &expr("t * 4")).unwrap();
     assert_eq!(c.name, "b");
+}
+
+/// A (z, y, x) box whose y has one point, as many models write a 2-D x–z
+/// run. f = x² + 3z, u = x·z, w = z².
+fn one_point_y(dims: [&str; 3]) -> DerivedSource {
+    let (nz, ny, nx) = (5, 1, 7);
+    let mut f = vec![];
+    let mut u = vec![];
+    let mut w = vec![];
+    for k in 0..nz {
+        for i in 0..nx {
+            let (z, x) = (k as f64 * 2.0, i as f64 * 0.5);
+            f.push(x * x + 3.0 * z);
+            u.push(x * z);
+            w.push(z * z);
+        }
+    }
+    let shape = vec![(dims[0], nz), (dims[1], ny), (dims[2], nx)];
+    let m = |n: usize, step: f64| (0..n).map(|i| i as f64 * step).collect::<Vec<_>>();
+    let mem = MemSource::new(
+        "slab",
+        vec![
+            (
+                dims[0],
+                vec![(dims[0], nz)],
+                vec![("units", s("m"))],
+                m(nz, 2.0),
+            ),
+            (
+                dims[1],
+                vec![(dims[1], ny)],
+                vec![("units", s("m"))],
+                m(ny, 1.0),
+            ),
+            (
+                dims[2],
+                vec![(dims[2], nx)],
+                vec![("units", s("m"))],
+                m(nx, 0.5),
+            ),
+            ("f", shape.clone(), vec![], f),
+            ("u", shape.clone(), vec![], u),
+            ("w", shape, vec![], w),
+        ],
+    );
+    DerivedSource::new(Arc::new(mem), new_block_cache(1 << 20), None)
+}
+
+fn with_axes(src: &str, axes: AxisMap) -> DerivedSpec {
+    let mut e = expr(src);
+    if let Op::Expr { axes: a, .. } = &mut e.op {
+        *a = axes;
+    }
+    e
+}
+
+/// Values of f at (z index, x index) of a one-point-y box.
+fn at_zx(src: &DerivedSource, path: &str) -> Vec<Vec<f64>> {
+    read_all(src, path).chunks(7).map(|c| c.to_vec()).collect()
+}
+
+#[test]
+fn a_one_point_dimension_is_left_out() {
+    for dims in [["z", "y", "x"], ["a", "b", "c"]] {
+        let src = one_point_y(dims);
+        // ddx along x, ddz along z (named); y has one point.
+        let v = src.define(&expr("ddx(f)")).unwrap();
+        for row in at_zx(&src, &v.path) {
+            for (i, d) in row.iter().enumerate() {
+                assert!((d - 2.0 * i as f64 * 0.5).abs() < 1e-9, "{dims:?} ddx {d}");
+            }
+        }
+        let e = src.define(&expr("ddy(f)")).unwrap_err().to_string();
+        assert!(e.contains("no y dimension"), "{e}");
+        // gradmag = |ddx|, laplacian = d²f/dx² = 2, div(u, w) = du/dx = z.
+        let g = src.define(&expr("gradmag(f)")).unwrap();
+        for row in at_zx(&src, &g.path) {
+            for (i, d) in row.iter().enumerate() {
+                assert!((d - i as f64).abs() < 1e-9, "{dims:?} gradmag {d}");
+            }
+        }
+        let l = src.define(&expr("laplacian(f)")).unwrap();
+        for x in read_all(&src, &l.path) {
+            assert!((x - 2.0).abs() < 1e-9, "{dims:?} laplacian {x}");
+        }
+        let dv = src.define(&expr("div(u, w)")).unwrap();
+        for (k, row) in at_zx(&src, &dv.path).iter().enumerate() {
+            for d in row {
+                assert!((d - k as f64 * 2.0).abs() < 1e-9, "{dims:?} div {d}");
+            }
+        }
+    }
+    let src = one_point_y(["z", "y", "x"]);
+    let v = src.define(&expr("ddz(f)")).unwrap();
+    for x in read_all(&src, &v.path) {
+        assert!((x - 3.0).abs() < 1e-9, "ddz {x}");
+    }
+    let e = src.define(&expr("d(f, y)")).unwrap_err().to_string();
+    assert!(e.contains("one point"), "{e}");
+}
+
+#[test]
+fn chosen_dimensions_drive_the_derivatives() {
+    let src = one_point_y(["z", "y", "x"]);
+    // An x–z plane: y is z.
+    let xz = AxisMap {
+        y: Pick::Dim("z".into()),
+        ..Default::default()
+    };
+    let v = src.define(&with_axes("ddy(f)", xz.clone())).unwrap();
+    for x in read_all(&src, &v.path) {
+        assert!((x - 3.0).abs() < 1e-9, "ddy {x}");
+    }
+    // ∇²f = 2 + 0; vort(u, w) = dw/dx − du/dy = 0 − x; div = du/dx + dw/dz = z + 2z.
+    let l = src.define(&with_axes("laplacian(f)", xz.clone())).unwrap();
+    for x in read_all(&src, &l.path) {
+        assert!((x - 2.0).abs() < 1e-9, "laplacian {x}");
+    }
+    let vo = src.define(&with_axes("vort(u, w)", xz.clone())).unwrap();
+    for row in at_zx(&src, &vo.path) {
+        for (i, d) in row.iter().enumerate() {
+            assert!((d + i as f64 * 0.5).abs() < 1e-9, "vort {d}");
+        }
+    }
+    let dv = src.define(&with_axes("div(u, w)", xz.clone())).unwrap();
+    for (k, row) in at_zx(&src, &dv.path).iter().enumerate() {
+        for d in row {
+            assert!((d - 3.0 * k as f64 * 2.0).abs() < 1e-9, "div {d}");
+        }
+    }
+    // d(f, x) and ddx follow the choice too; none leaves a direction out.
+    let swap = AxisMap {
+        x: Pick::Dim("z".into()),
+        z: Pick::Dim("x".into()),
+        ..Default::default()
+    };
+    for f in ["ddx(f)", "d(f, x)"] {
+        let v = src.define(&with_axes(f, swap.clone())).unwrap();
+        for x in read_all(&src, &v.path) {
+            assert!((x - 3.0).abs() < 1e-9, "{f} {x}");
+        }
+    }
+    let v = src.define(&with_axes("ddz(f)", swap.clone())).unwrap();
+    for row in at_zx(&src, &v.path) {
+        for (i, d) in row.iter().enumerate() {
+            assert!((d - i as f64).abs() < 1e-9, "ddz {d}");
+        }
+    }
+    let off = AxisMap {
+        x: Pick::Off,
+        ..Default::default()
+    };
+    let e = src
+        .define(&with_axes("gradmag(f)", off.clone()))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("no x or y"), "{e}");
+    let e = src
+        .define(&with_axes("ddx(f)", off))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("no x"), "{e}");
 }

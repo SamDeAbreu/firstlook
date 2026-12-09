@@ -2,7 +2,7 @@
 //! Needs python3 with numpy and netCDF4; skipped (with a note) without them.
 
 use firstlook_core::analysis::{
-    AlignDim, AlignHow, DerivedSource, DerivedSpec, Field, Op, PythonCode,
+    AlignDim, AlignHow, AxisMap, DerivedSource, DerivedSpec, Field, Op, Pick, PythonCode,
 };
 use firstlook_core::tiles::new_block_cache;
 use firstlook_core::{CancelToken, DataSource, DimSlice, Hyperslab};
@@ -55,6 +55,7 @@ fn expr(src: &str, accuracy: u8, align: Vec<AlignDim>) -> DerivedSpec {
             units: None,
             align,
             accuracy,
+            axes: Default::default(),
         },
     }
 }
@@ -438,6 +439,99 @@ ds.close()
         let want = read(&src, &var.path, &Hyperslab::full(&var.shape()));
         let got = run(&script(&code, &a, "..."), &dir, name);
         same(name, &got, &want, 0.0);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn python_follows_chosen_dimensions() {
+    if !python_ok() {
+        eprintln!("skipped: python3 with numpy and netCDF4 is not available");
+        return;
+    }
+    let dir: PathBuf = std::env::temp_dir().join(format!("fl-pyax-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // An x–z slab whose y has one point, and a zonally symmetric sphere
+    // (one longitude).
+    let make = r#"
+import sys, numpy as np, netCDF4
+ds = netCDF4.Dataset(sys.argv[1] + "/slab.nc", "w")
+for d, k in (("z", 6), ("y", 1), ("x", 9)):
+    ds.createDimension(d, k)
+x = ds.createVariable("x", "f8", ("x",)); x.units = "m"; x[:] = np.arange(9) * 50.0
+y = ds.createVariable("y", "f8", ("y",)); y.units = "m"; y[:] = [0.0]
+z = ds.createVariable("z", "f8", ("z",)); z.units = "m"; z[:] = np.arange(6) ** 1.5 * 20.0
+Z, Y, X = np.meshgrid(z[:], y[:], x[:], indexing="ij")
+for name, k in (("u", 1.0), ("w", 2.0)):
+    v = ds.createVariable(name, "f8", ("z", "y", "x"))
+    v[:] = np.sin(X / 150 * k) * np.cos(Z / 90) + Z / 100
+ds.close()
+ds = netCDF4.Dataset(sys.argv[1] + "/zonal.nc", "w")
+ds.createDimension("lat", 30); ds.createDimension("lon", 1)
+la = ds.createVariable("lat", "f8", ("lat",)); la.units = "degrees_north"; la[:] = np.linspace(-70, 70, 30)
+lo = ds.createVariable("lon", "f8", ("lon",)); lo.units = "degrees_east"; lo[:] = [0.0]
+P = np.deg2rad(la[:])[:, None]
+for name, k in (("u", 1.0), ("v", 3.0)):
+    v = ds.createVariable(name, "f8", ("lat", "lon"))
+    v.units = "m s-1"
+    v[:] = np.sin(k * P) * 10
+ds.close()
+"#;
+    let mk = dir.join("make.py");
+    std::fs::write(&mk, make).unwrap();
+    assert!(
+        Command::new("python3")
+            .arg(&mk)
+            .arg(&dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let xz = AxisMap {
+        y: Pick::Dim("z".into()),
+        ..Default::default()
+    };
+    let cases: Vec<(&str, &str, &str, AxisMap)> = vec![
+        ("slab.nc", "ddx", "ddx(u)", AxisMap::default()),
+        ("slab.nc", "ddz", "ddz(u)", AxisMap::default()),
+        ("slab.nc", "gradmag", "gradmag(u)", AxisMap::default()),
+        ("slab.nc", "lap", "laplacian(u)", AxisMap::default()),
+        ("slab.nc", "div", "div(u, w)", AxisMap::default()),
+        ("slab.nc", "vort", "vort(u, w)", AxisMap::default()),
+        ("slab.nc", "xz_ddy", "ddy(u)", xz.clone()),
+        ("slab.nc", "xz_gradmag", "gradmag(u)", xz.clone()),
+        ("slab.nc", "xz_lap", "laplacian(u)", xz.clone()),
+        ("slab.nc", "xz_div", "div(u, w)", xz.clone()),
+        ("slab.nc", "xz_vort", "vort(u, w)", xz),
+        ("zonal.nc", "zonal_div", "div(u, v)", AxisMap::default()),
+        ("zonal.nc", "zonal_vort", "vort(u, v)", AxisMap::default()),
+        (
+            "zonal.nc",
+            "zonal_gradmag",
+            "gradmag(u)",
+            AxisMap::default(),
+        ),
+    ];
+    for (file, name, s, axes) in cases {
+        let a = dir.join(file);
+        let src = DerivedSource::new(
+            firstlook_core::open::open_path(&a).unwrap(),
+            new_block_cache(64 << 20),
+            None,
+        );
+        let mut spec = expr(s, 2, vec![]);
+        if let Op::Expr { axes: m, .. } = &mut spec.op {
+            *m = axes;
+        }
+        let var = src.define(&spec).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let code = src.python_code(&var.path, "ds", "").unwrap();
+        let want = read(&src, &var.path, &Hyperslab::full(&var.shape()));
+        assert!(
+            want.iter().any(|x| x.is_finite() && *x != 0.0),
+            "{name}: {want:?}"
+        );
+        let got = run(&script(&code, &a, "..."), &dir, name);
+        same(name, &got, &want, 1e-12);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

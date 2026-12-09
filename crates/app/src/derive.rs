@@ -10,7 +10,7 @@ use egui::RichText;
 use firstlook_core::DatasetMeta;
 use firstlook_core::analysis::expr::{self, Mismatch};
 use firstlook_core::analysis::{
-    AlignDim, AlignHow, Component, DerivedSpec, Field, Method, Op, Reduction,
+    AlignDim, AlignHow, AxisMap, Component, DerivedSpec, Field, Method, Op, Pick, Reduction, Role,
 };
 use firstlook_core::{Location, Variable};
 use std::sync::Arc;
@@ -20,6 +20,9 @@ pub struct DeriveForm {
     pub var: String,
     /// Order of accuracy of the finite differences in the formula.
     pub accuracy: u8,
+    /// The dimensions x, y, z and t stand for in ddx, ddy, ddz, ddt and the
+    /// vector operators.
+    pub axes: AxisMap,
     pub name: String,
     /// On a curvilinear or unstructured grid: its name and the dimensions
     /// indexing its cells (horizontal derivatives are taken over the cells).
@@ -54,6 +57,7 @@ pub struct Original {
     formula: String,
     units: String,
     accuracy: u8,
+    axes: AxisMap,
     /// What changes if the formula is edited.
     note: Option<String>,
 }
@@ -73,6 +77,7 @@ impl DeriveForm {
             dataset,
             var: var.to_string(),
             accuracy: 2,
+            axes: file_axes(&ds.source.derived_specs()),
             name: String::new(),
             mesh,
             expr: expr_name(&ds.meta, v),
@@ -98,12 +103,14 @@ impl DeriveForm {
                 units,
                 align,
                 accuracy,
+                axes,
             } => {
                 self.expr = src.clone();
                 self.expr_units = units.clone().unwrap_or_default();
                 self.align = align.clone();
                 self.align_ok = !align.is_empty();
                 self.accuracy = *accuracy;
+                self.axes = axes.clone();
             }
             op => {
                 let Some(meta) = app.dataset(self.dataset).map(|d| d.meta.clone()) else {
@@ -120,6 +127,7 @@ impl DeriveForm {
                     formula,
                     units,
                     accuracy,
+                    axes: self.axes.clone(),
                     note,
                 });
             }
@@ -140,6 +148,7 @@ impl DeriveForm {
         self.original.as_ref().filter(|o| {
             self.expr.trim() == o.formula.trim()
                 && self.accuracy == o.accuracy
+                && self.axes == o.axes
                 && self.expr_units.trim() == o.units.trim()
         })
     }
@@ -166,9 +175,124 @@ impl DeriveForm {
                     vec![]
                 },
                 accuracy: self.accuracy,
+                axes: self.axes.clone(),
             },
         })
     }
+}
+
+/// Drop-downs choosing the dimension x, y, z and t stand for (x and y not
+/// on a mesh, whose cells are the horizontal). True if two directions share
+/// one dimension.
+fn axis_choices(
+    ui: &mut egui::Ui,
+    f: &mut DeriveForm,
+    meta: &DatasetMeta,
+    var: &Variable,
+    mesh: bool,
+) -> bool {
+    use firstlook_core::cf::{AxisKind, VarCf};
+    let cf = VarCf::analyze(meta, var);
+    let vdims: Vec<(&str, AxisKind, usize)> = cf
+        .dims
+        .iter()
+        .map(|d| (d.dim.as_str(), d.kind, d.len))
+        .collect();
+    let guess = f.axes.resolve(&vdims);
+    // This variable's dimensions first, then the file's others.
+    let mut all: Vec<(String, usize)> = var.dims.iter().map(|d| (d.name.clone(), d.len)).collect();
+    for v in meta.all_variables() {
+        if v.name.starts_with("__firstlook") {
+            continue;
+        }
+        for d in &v.dims {
+            if !all.iter().any(|(n, _)| *n == d.name) {
+                all.push((d.name.clone(), d.len));
+            }
+        }
+    }
+    let roles: &[Role] = if mesh {
+        &[Role::Z, Role::T]
+    } else {
+        &Role::ALL
+    };
+    let mut one_point = vec![];
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Dimensions").on_hover_text(
+            "The dimension each direction is: ddx, ddy, ddz, ddt, d(f, x) and the vector operators \
+             (gradmag, laplacian, div, vort, curl) differentiate along it. Auto guesses from the \
+             axis kind, then the name, then the position, and skips dimensions with one point. \
+             A direction set to none, or with one point, is left out of gradmag, laplacian, div \
+             and vort (for an x–z plane, choose z for y).",
+        );
+        for &r in roles {
+            let i = Role::ALL.iter().position(|x| *x == r).unwrap_or(0);
+            let auto = match guess[i] {
+                Some(j) if matches!(f.axes.get(r), Pick::Auto) => format!("auto: {}", vdims[j].0),
+                _ if matches!(f.axes.get(r), Pick::Auto) => "auto: none".to_string(),
+                _ => "auto".to_string(),
+            };
+            let pick = f.axes.get_mut(r);
+            let shown = match &*pick {
+                Pick::Auto => auto.clone(),
+                Pick::Off => "none".to_string(),
+                Pick::Dim(d) => d.clone(),
+            };
+            if let Pick::Dim(d) = &*pick
+                && all.iter().any(|(n, len)| n == d && *len < 2)
+            {
+                one_point.push((r.letter(), d.clone()));
+            }
+            ui.label(format!("{} =", r.letter()));
+            egui::ComboBox::from_id_salt(("derive_axis", i))
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(pick, Pick::Auto, auto);
+                    ui.selectable_value(pick, Pick::Off, "none");
+                    for (d, n) in &all {
+                        let label = if *n == 1 {
+                            format!("{d}  (1 point)")
+                        } else {
+                            format!("{d}  ({n})")
+                        };
+                        ui.selectable_value(pick, Pick::Dim(d.clone()), label);
+                    }
+                });
+        }
+    });
+    for (r, d) in one_point {
+        ui.label(
+            RichText::new(format!(
+                "{d} has one point: dd{r} is not defined, and gradmag, laplacian, div and vort leave {r} out"
+            ))
+            .weak()
+            .small(),
+        );
+    }
+    let chosen: Vec<&String> = Role::ALL
+        .iter()
+        .filter_map(|r| match f.axes.get(*r) {
+            Pick::Dim(d) => Some(d),
+            _ => None,
+        })
+        .collect();
+    chosen
+        .iter()
+        .enumerate()
+        .any(|(i, d)| chosen[..i].contains(d))
+}
+
+/// The file's choice of dimensions for x, y, z and t: that of its latest
+/// formula choosing any (else guessed).
+fn file_axes(specs: &[DerivedSpec]) -> AxisMap {
+    specs
+        .iter()
+        .rev()
+        .find_map(|s| match &s.op {
+            Op::Expr { axes, .. } if !axes.is_auto() => Some(axes.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// A dimension as written in a formula.
@@ -1041,7 +1165,7 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                 .find(|(f, _)| f == p || *f == full)
                 .map(|(_, m)| m.clone())
         };
-        let plain = expr::check_meta(&f.expr, &meta, &other, &[]);
+        let plain = expr::check_meta(&f.expr, &meta, &other, &[], &f.axes);
         if f.late_mismatch.as_ref().is_some_and(|(src, _)| *src != f.expr) {
             f.late_mismatch = None;
         }
@@ -1071,7 +1195,7 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
         let summary = if mism.is_empty() {
             plain
         } else {
-            expr::check_meta(&f.expr, &meta, &other, &f.align)
+            expr::check_meta(&f.expr, &meta, &other, &f.align, &f.axes)
         };
         let mut worked_units = None;
         match &summary {
@@ -1169,6 +1293,9 @@ pub fn dialog(app: &mut FirstLookApp, ctx: &egui::Context) {
                 Some((label, _)) => format!("Order of the finite-difference stencils along grid dimensions (true spacing), for every derivative in the formula. Horizontal derivatives over the cells of the {label} use a least-squares fit to each cell's neighbours instead."),
                 None => "Order of the finite-difference stencils on the true grid spacing, for every derivative in the formula. Stencils become one-sided at edges and next to missing values.".to_string(),
             });
+            if axis_choices(ui, f, &meta, &var, mesh.is_some()) {
+                blocked = Some("Two directions use the same dimension: choose another for one of them");
+            }
         }
         ui.horizontal(|ui| {
             ui.label("Units");

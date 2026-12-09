@@ -168,6 +168,7 @@ fn serve_checks_token_origin_and_paths() {
                     units: None,
                     align: vec![],
                     accuracy: 2,
+                    axes: Default::default(),
                 },
             };
             match call(&mut w, 5, Request::Define { handle, spec }) {

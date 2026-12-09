@@ -405,6 +405,7 @@ fn derived_variables_are_computed_on_the_agent() {
             units: None,
             align: vec![],
             accuracy: 2,
+            axes: Default::default(),
         },
     };
     let rv = remote.define(&expr).unwrap();
@@ -438,6 +439,7 @@ fn derived_variables_are_computed_on_the_agent() {
             units: None,
             align: vec![],
             accuracy: 2,
+            axes: Default::default(),
         },
     };
     let rf = remote.define(&follow).unwrap();
@@ -449,6 +451,7 @@ fn derived_variables_are_computed_on_the_agent() {
             units: Some("twice".into()),
             align: vec![],
             accuracy: 2,
+            axes: Default::default(),
         },
     };
     let (rv2, changed) = remote.redefine(&rv.path, &edit).unwrap();
@@ -509,6 +512,7 @@ fn derived_variables_are_computed_on_the_agent() {
             units: None,
             align: vec![],
             accuracy: 2,
+            axes: Default::default(),
         },
     };
     let b = remote.define(&beside).unwrap();
@@ -547,6 +551,7 @@ fn derived_variables_are_computed_on_the_agent() {
             units: None,
             align: vec![],
             accuracy: 2,
+            axes: Default::default(),
         },
     };
     let rdx = remote.define(&dx).unwrap();

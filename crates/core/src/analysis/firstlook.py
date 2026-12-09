@@ -178,18 +178,21 @@ class FirstLook:
         return self.d(f, self._dim(f, "t"), 1, acc)
 
     def gradmag(self, f, x=None, y=None, acc=None):
-        """|grad f|."""
-        x, y = x or self._dim(f, *self.X), y or self._dim(f, *self.Y)
+        """|grad f|. x and y: the dimensions (by default of those kinds in grid;
+        False: leave that direction out)."""
+        x, y = self._xy(f, x, y)
+        if not (x and y):
+            return np.abs(self.d(f, x or y, 1, acc))
         return np.hypot(self.d(f, x, 1, acc), self.d(f, y, 1, acc))
 
     def div(self, u, v, x=None, y=None, acc=None):
-        """du/dx + dv/dy."""
-        x, y = x or self._dim(u, *self.X), y or self._dim(u, *self.Y)
+        """du/dx + dv/dy (x or y False: leave that term out)."""
+        x, y = self._xy(u, x, y)
         return self._dv(u, v, x, y, self.acc if acc is None else self._acc(acc), 1.0)
 
     def vort(self, u, v, x=None, y=None, acc=None):
-        """dv/dx - du/dy."""
-        x, y = x or self._dim(u, *self.X), y or self._dim(u, *self.Y)
+        """dv/dx - du/dy (x or y False: leave that term out)."""
+        x, y = self._xy(u, x, y)
         return self._dv(v, u, x, y, self.acc if acc is None else self._acc(acc), -1.0)
 
     def laplacian(self, f, acc=None):
@@ -507,6 +510,13 @@ class FirstLook:
             raise ValueError(f"{dim} is not a dimension of {f.dims}")
         return np.asarray(f), f.dims.index(dim)
 
+    def _xy(self, f, x, y):
+        x = self._dim(f, *self.X) if x is None else x
+        y = self._dim(f, *self.Y) if y is None else y
+        if not (x or y):
+            raise ValueError("give x or y")
+        return x, y
+
     def _dim(self, f, *kinds):
         for d in f.dims:
             if self.grid.get(d, ("",))[0] in kinds:
@@ -544,27 +554,40 @@ class FirstLook:
     def _dv(self, fx, fy, x, y, acc, sign):
         """dfx/dx + sign dfy/dy; on longitude/latitude
         (dfx/dlon + sign d(fy cos lat)/dlat) / (R cos lat)."""
-        if (self.grid[x][0], self.grid[y][0]) != ("lon", "lat"):
+        if not y:
+            return self.d(fx, x, 1, acc)
+        if self.grid[y][0] != "lat" or (x and self.grid[x][0] != "lon"):
+            if not x:
+                return sign * self.d(fy, y, 1, acc)
             return self.d(fx, x, 1, acc) + sign * self.d(fy, y, 1, acc)
 
         def run(fx, fy):
-            self._along(fx, x), self._along(fy, y)
-            if fx.idx[x] is None or fy.idx[y] is None:  # reduced away: no metric terms
-                return self._d(fx, x, 1, acc) + sign * self._d(fy, y, 1, acc)
+            if x:
+                self._along(fx, x)
+            self._along(fy, y)
+            if (x and fx.idx[x] is None) or fy.idx[y] is None:  # reduced away: no metric terms
+                return (self._d(fx, x, 1, acc) if x else 0.0) + sign * self._d(fy, y, 1, acc)
             dims, idx, (a, b) = Field.common(fx, fy)
             j = dims.index(y)
             shape = [1] * len(dims)
             shape[j] = -1
             c = np.cos(self.pos(y, idx[y])).reshape(shape)
-            da = self._deriv(a, dims.index(x), self.pos(x, idx[x]), 1, acc, self._period(x, idx[x]))
             db = self._deriv(b * c, j, self.pos(y, idx[y]), 1, acc, self._period(y, idx[y]))
-            return Field((da + sign * db) * self._inv(self.R * c), dims, idx)
-        return self._lazy(Lazy.dims_of(fx, fy), run, fx, fy, need=lambda w: self._pad(w, {x: acc, y: acc}))
+            if x:
+                db = self._deriv(a, dims.index(x), self.pos(x, idx[x]), 1, acc,
+                                 self._period(x, idx[x])) + sign * db
+            else:
+                db = sign * db
+            return Field(db * self._inv(self.R * c), dims, idx)
+        pad = {x: acc, y: acc} if x else {y: acc}
+        return self._lazy(Lazy.dims_of(fx, fy), run, fx, fy, need=lambda w: self._pad(w, pad))
 #> flat
     def _metric(self, f, dim, ndim, integral=False):
         return 1.0
 
     def _dv(self, fx, fy, x, y, acc, sign):
+        if not (x and y):
+            return self.d(fx, x, 1, acc) if x else sign * self.d(fy, y, 1, acc)
         return self.d(fx, x, 1, acc) + sign * self.d(fy, y, 1, acc)
 #> end
 

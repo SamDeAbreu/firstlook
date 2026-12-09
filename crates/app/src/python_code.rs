@@ -501,6 +501,7 @@ impl FirstLookApp {
                     units: None,
                     align: vec![],
                     accuracy: 2,
+                    axes: Default::default(),
                 },
             })
             .map_err(|e| e.to_string())?;

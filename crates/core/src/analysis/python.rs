@@ -145,6 +145,8 @@ struct Gen<'a> {
     /// Dimension -> `(kind, positions, period)` text.
     grid: Vec<(String, String)>,
     sphere: bool,
+    /// The dimensions x, y, z and t stand for (of the exported variable).
+    map: super::AxisMap,
     lines: Vec<String>,
     locals: HashSet<String>,
     memo: HashMap<String, String>,
@@ -217,24 +219,22 @@ impl Gen<'_> {
         let var = self.s.variable_of(path)?;
         let meta = self.s.meta_hidden();
         let cf = VarCf::analyze(&meta, &var);
-        let xy = self.s.axes_of(path).ok();
+        let dims: Vec<(&str, AxisKind, usize)> = cf
+            .dims
+            .iter()
+            .map(|d| (d.dim.as_str(), d.kind, d.len))
+            .collect();
+        let roles = self.map.resolve(&dims);
         for (i, ax) in g.iter().enumerate() {
             if self.grid.iter().any(|(d, _)| *d == ax.dim) {
                 continue;
             }
-            let kind = match ax.phys {
-                AxisPhys::Longitude => "lon",
-                AxisPhys::Latitude => "lat",
-                _ => {
-                    let ck = cf.dims.get(i).map(|d| d.kind);
-                    match &xy {
-                        Some(a) if a.x == ax.dim => "x",
-                        Some(a) if a.y == ax.dim => "y",
-                        _ if matches!(ck, Some(AxisKind::Vertical { .. })) => "z",
-                        _ if matches!(ck, Some(AxisKind::Time)) => "t",
-                        _ => "",
-                    }
-                }
+            let role = roles.iter().position(|r| *r == Some(i));
+            let kind = match (ax.phys, role) {
+                (AxisPhys::Longitude, _) => "lon",
+                (AxisPhys::Latitude, _) => "lat",
+                (_, Some(r)) => super::Role::ALL[r].letter(),
+                _ => "",
             };
             if matches!(kind, "lon" | "lat") {
                 self.sphere = true;
@@ -391,8 +391,8 @@ impl Gen<'_> {
                 let f = self.value(None, input)?;
                 format!(
                     "fl.gradmag({f}, {}, {}{})",
-                    py_str(&axes.x),
-                    py_str(&axes.y),
+                    axis_arg(&axes.x),
+                    axis_arg(&axes.y),
                     d_args(1, *accuracy)
                 )
             }
@@ -417,8 +417,8 @@ impl Gen<'_> {
                     } else {
                         "div"
                     },
-                    py_str(&axes.x),
-                    py_str(&axes.y),
+                    axis_arg(&axes.x),
+                    axis_arg(&axes.y),
                     d_args(1, *accuracy)
                 )
             }
@@ -438,8 +438,8 @@ impl Gen<'_> {
                         let (fu, fv) = (self.value(None, u)?, self.value(None, v)?);
                         format!(
                             "fl.vort({fu}, {fv}, {}, {}{})",
-                            py_str(&axes.x),
-                            py_str(&axes.y),
+                            axis_arg(&axes.x),
+                            axis_arg(&axes.y),
                             d_args(1, acc)
                         )
                     }
@@ -716,6 +716,10 @@ impl DerivedSource {
             pre: vec![],
             grid: vec![],
             sphere: false,
+            map: match &spec.op {
+                Op::Expr { axes, .. } => axes.clone(),
+                _ => Default::default(),
+            },
             lines: vec![],
             locals: HashSet::new(),
             memo: HashMap::new(),
@@ -899,6 +903,16 @@ fn linear_factor(raw: &[f64], pos: &[f64]) -> Option<f64> {
         .zip(pos)
         .all(|(r, p)| ((p - pos[0]) - f * (r - raw[0])).abs() <= 1e-9 * scale);
     ok.then_some(f)
+}
+
+/// A dimension argument of the class's vector operators: `False` leaves
+/// that direction out.
+fn axis_arg(d: &str) -> String {
+    if d.is_empty() {
+        "False".into()
+    } else {
+        py_str(d)
+    }
 }
 
 fn describe(op: &Op) -> String {

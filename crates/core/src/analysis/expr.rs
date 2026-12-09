@@ -807,6 +807,10 @@ pub trait Env {
     fn materialize(&mut self, src: &str, like: &VarInfo) -> Result<VarInfo, String>;
     /// A variable computed by a derived-variable operator.
     fn helper(&mut self, h: &Helper) -> Result<VarInfo, String>;
+    /// The dimensions x, y, z and t stand for.
+    fn axis_map(&self) -> super::AxisMap {
+        super::AxisMap::default()
+    }
 }
 
 /// Find a variable by short name or path.
@@ -1445,17 +1449,25 @@ impl<E: Env> Ck<'_, E> {
                 ));
             }
         };
-        if let Some(d) = ty.dims.iter().find(|d| d.name == name) {
+        // x, y, z and t: the dimensions chosen for them (a choice wins over a
+        // dimension of that name), else a dimension of that name, else guessed.
+        let map = self.env.axis_map();
+        let role = super::Role::ALL
+            .iter()
+            .position(|r| r.letter().eq_ignore_ascii_case(&name));
+        let chosen =
+            role.is_some_and(|r| !matches!(map.get(super::Role::ALL[r]), super::Pick::Auto));
+        if !chosen && let Some(d) = ty.dims.iter().find(|d| d.name == name) {
             return Ok(d.name.clone());
         }
-        let by_kind = |f: &dyn Fn(AxisKind) -> bool| ty.dims.iter().find(|d| f(d.kind));
-        let found = match name.as_str() {
-            "x" | "X" => by_kind(&|k| matches!(k, AxisKind::Longitude | AxisKind::ProjX)),
-            "y" | "Y" => by_kind(&|k| matches!(k, AxisKind::Latitude | AxisKind::ProjY)),
-            "z" | "Z" => by_kind(&|k| matches!(k, AxisKind::Vertical { .. })),
-            "t" | "T" => by_kind(&|k| k == AxisKind::Time),
-            _ => None,
-        };
+        let found = role.and_then(|r| {
+            let dims: Vec<(&str, AxisKind, usize)> = ty
+                .dims
+                .iter()
+                .map(|d| (d.name.as_str(), d.kind, d.len))
+                .collect();
+            map.resolve(&dims)[r].map(|i| &ty.dims[i])
+        });
         found.map(|d| d.name.clone()).ok_or_else(|| {
             ExprError::at(
                 format!(
@@ -1717,17 +1729,18 @@ impl<E: Env> Ck<'_, E> {
                     ),
                     "gradmag" => self.helper(Helper::GradMag { var }, span, false),
                     _ => {
-                        let u = self
-                            .env
-                            .helper(&Helper::Grad {
-                                var: var.clone(),
-                                y: false,
-                            })
-                            .map_err(|e| ExprError::at(e, span))?;
-                        let v = self
-                            .env
-                            .helper(&Helper::Grad { var, y: true })
-                            .map_err(|e| ExprError::at(e, span))?;
+                        let u = self.env.helper(&Helper::Grad {
+                            var: var.clone(),
+                            y: false,
+                        });
+                        let v = self.env.helper(&Helper::Grad { var, y: true });
+                        // Without an x or a y dimension: the other term alone.
+                        let (u, v) = match (u, v) {
+                            (Ok(u), Ok(v)) => (u, v),
+                            (Ok(u), Err(_)) => (u.clone(), u),
+                            (Err(_), Ok(v)) => (v.clone(), v),
+                            (Err(e), Err(_)) => return Err(ExprError::at(e, span)),
+                        };
                         self.helper(Helper::Div { u, v }, span, true)
                     }
                 }
@@ -1782,6 +1795,14 @@ impl<E: Env> Ck<'_, E> {
                     };
                     (dim, order)
                 };
+                if let Some(d) = ty.dims.iter().find(|d| d.name == dim)
+                    && d.len < 2
+                {
+                    return Err(ExprError::at(
+                        format!("{dim} has one point: there is no derivative along it"),
+                        span,
+                    ));
+                }
                 self.helper(Helper::Deriv { var, dim, order }, span, true)
             }
             "div" | "vort" => {
@@ -2041,6 +2062,8 @@ pub struct MetaEnv<'a> {
     pub meta: &'a DatasetMeta,
     /// Metadata of another open file, by path.
     pub other: &'a dyn Fn(&str) -> Option<Arc<DatasetMeta>>,
+    /// The dimensions x, y, z and t stand for.
+    pub axes: super::AxisMap,
     fake: usize,
 }
 
@@ -2052,6 +2075,7 @@ impl<'a> MetaEnv<'a> {
         MetaEnv {
             meta,
             other,
+            axes: Default::default(),
             fake: 0,
         }
     }
@@ -2072,6 +2096,10 @@ impl<'a> MetaEnv<'a> {
 }
 
 impl Env for MetaEnv<'_> {
+    fn axis_map(&self) -> super::AxisMap {
+        self.axes.clone()
+    }
+
     fn var(&mut self, file: Option<&str>, name: &str) -> Result<VarInfo, String> {
         match file {
             None => Ok(VarInfo::of(self.meta, find_var(self.meta, name)?, None)),
@@ -2177,8 +2205,10 @@ pub fn check_meta(
     meta: &DatasetMeta,
     other: &dyn Fn(&str) -> Option<Arc<DatasetMeta>>,
     align: &[AlignDim],
+    axes: &super::AxisMap,
 ) -> Result<Summary, ExprError> {
     let mut env = MetaEnv::new(meta, other);
+    env.axes = axes.clone();
     let c = compile(src, &mut env, align)?;
     Ok(Summary {
         dims: c.dims.iter().map(|d| (d.name.clone(), d.len)).collect(),
@@ -2367,7 +2397,7 @@ mod tests {
 
     fn check(src: &str) -> Result<Summary, ExprError> {
         let m = sample();
-        check_meta(src, &m, &|_| None, &[])
+        check_meta(src, &m, &|_| None, &[], &Default::default())
     }
 
     #[test]
@@ -2455,9 +2485,23 @@ mod tests {
             })
             .collect();
         // On the grid of the first operand.
-        let s = check_meta("mean(tas, time) - fine", &m, &|_| None, &align).unwrap();
+        let s = check_meta(
+            "mean(tas, time) - fine",
+            &m,
+            &|_| None,
+            &align,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(s.dims, vec![("lat".into(), 4), ("lon".into(), 5)]);
-        let s = check_meta("fine - mean(tas, time)", &m, &|_| None, &align).unwrap();
+        let s = check_meta(
+            "fine - mean(tas, time)",
+            &m,
+            &|_| None,
+            &align,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(s.dims, vec![("lat".into(), 8), ("lon".into(), 10)]);
     }
 

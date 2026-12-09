@@ -120,6 +120,13 @@ fn a_derived_formula_offers_accuracy_for_derivatives_and_is_created() {
     h.step();
     h.get_by(|n| n.id() == id).type_text("ddx(sst)");
     wait(&mut h, "the accuracy choice", |h| has(h, "4th order"));
+    // The dimensions x, y, z and t stand for, guessed from the axes.
+    for guess in ["auto: lon", "auto: lat", "auto: none", "auto: time"] {
+        assert!(
+            h.query_all_by_value(guess).next().is_some(),
+            "no {guess} among the dimensions"
+        );
+    }
     h.get_by_label("4th order").click();
     h.step();
     h.get_by_label("Create and plot").click();

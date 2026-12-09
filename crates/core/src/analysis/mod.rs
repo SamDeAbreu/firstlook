@@ -204,7 +204,206 @@ pub enum Op {
         /// Order of accuracy of the finite differences in its derivatives.
         #[serde(default = "two")]
         accuracy: u8,
+        /// The dimensions ddx, ddy, ddz, ddt (and the vector operators) are
+        /// taken along.
+        #[serde(default)]
+        axes: AxisMap,
     },
+}
+
+/// What one of the directions x, y, z and t means for the derivative
+/// functions of a formula.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Pick {
+    /// Guessed from each variable's dimensions (see [`AxisMap::resolve`]).
+    #[default]
+    Auto,
+    /// No dimension: operators using it leave that direction out.
+    Off,
+    /// This dimension (where a variable has it; else guessed).
+    Dim(String),
+}
+
+/// The direction a dimension is taken as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    X,
+    Y,
+    Z,
+    T,
+}
+
+impl Role {
+    pub const ALL: [Role; 4] = [Role::X, Role::Y, Role::Z, Role::T];
+
+    pub fn letter(self) -> &'static str {
+        match self {
+            Role::X => "x",
+            Role::Y => "y",
+            Role::Z => "z",
+            Role::T => "t",
+        }
+    }
+
+    fn kind(self, k: crate::cf::AxisKind) -> bool {
+        use crate::cf::AxisKind as K;
+        match self {
+            Role::X => matches!(k, K::Longitude | K::ProjX),
+            Role::Y => matches!(k, K::Latitude | K::ProjY),
+            Role::Z => matches!(k, K::Vertical { .. }),
+            Role::T => k == K::Time,
+        }
+    }
+
+    /// Dimension names that usually mean this direction.
+    fn named(self, name: &str) -> bool {
+        let n = name.to_ascii_lowercase();
+        let list: &[&str] = match self {
+            Role::X => &[
+                "x",
+                "lon",
+                "long",
+                "longitude",
+                "nlon",
+                "nx",
+                "xc",
+                "xh",
+                "xq",
+                "xt",
+                "xu",
+                "xi_rho",
+                "west_east",
+                "i",
+            ],
+            Role::Y => &[
+                "y",
+                "lat",
+                "latitude",
+                "nlat",
+                "ny",
+                "yc",
+                "yh",
+                "yq",
+                "yt",
+                "yu",
+                "eta_rho",
+                "south_north",
+                "j",
+            ],
+            Role::Z => &[
+                "z",
+                "lev",
+                "level",
+                "levels",
+                "plev",
+                "depth",
+                "height",
+                "altitude",
+                "alt",
+                "nz",
+                "zc",
+                "zh",
+                "zl",
+                "zt",
+                "zq",
+                "zi",
+                "sigma",
+                "bottom_top",
+                "k",
+            ],
+            Role::T => &["t", "time", "nt", "times"],
+        };
+        list.contains(&n.as_str())
+    }
+}
+
+/// Which dimension each direction (x, y, z, t) is, for ddx, ddy, ddz, ddt,
+/// d(f, x), gradmag, laplacian, div, vort and curl.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AxisMap {
+    pub x: Pick,
+    pub y: Pick,
+    pub z: Pick,
+    pub t: Pick,
+}
+
+impl AxisMap {
+    pub fn get(&self, r: Role) -> &Pick {
+        match r {
+            Role::X => &self.x,
+            Role::Y => &self.y,
+            Role::Z => &self.z,
+            Role::T => &self.t,
+        }
+    }
+
+    pub fn get_mut(&mut self, r: Role) -> &mut Pick {
+        match r {
+            Role::X => &mut self.x,
+            Role::Y => &mut self.y,
+            Role::Z => &mut self.z,
+            Role::T => &mut self.t,
+        }
+    }
+
+    pub fn is_auto(&self) -> bool {
+        *self == AxisMap::default()
+    }
+
+    /// The index among `dims` (name, kind, length) of each direction's
+    /// dimension, or none. A chosen dimension is used as it is; a guess
+    /// skips dimensions with one point and takes, in turn, the axis kind
+    /// (longitude, projection x, …), the dimension's name (x, lon, nx, …)
+    /// and, for x and y, the last and second-last dimensions.
+    pub fn resolve(&self, dims: &[(&str, crate::cf::AxisKind, usize)]) -> [Option<usize>; 4] {
+        let mut out = [None; 4];
+        let mut taken = vec![false; dims.len()];
+        let mut auto = [false; 4];
+        for (i, r) in Role::ALL.into_iter().enumerate() {
+            match self.get(r) {
+                Pick::Off => {}
+                Pick::Dim(d) => match dims.iter().position(|x| x.0 == d) {
+                    Some(j) => {
+                        out[i] = Some(j);
+                        taken[j] = true;
+                    }
+                    None => auto[i] = true,
+                },
+                Pick::Auto => auto[i] = true,
+            }
+        }
+        let free = |j: usize, taken: &[bool]| !taken[j] && dims[j].2 > 1;
+        for by_name in [false, true] {
+            for (i, r) in Role::ALL.into_iter().enumerate() {
+                if !auto[i] || out[i].is_some() {
+                    continue;
+                }
+                let hit = (0..dims.len()).find(|&j| {
+                    free(j, &taken)
+                        && if by_name {
+                            dims[j].1 == crate::cf::AxisKind::Other && r.named(dims[j].0)
+                        } else {
+                            r.kind(dims[j].1)
+                        }
+                });
+                if let Some(j) = hit {
+                    out[i] = Some(j);
+                    taken[j] = true;
+                }
+            }
+        }
+        let n = dims.len();
+        for (i, back) in [(0usize, 1usize), (1, 2)] {
+            if auto[i] && out[i].is_none() && n >= back {
+                let j = n - back;
+                if free(j, &taken) && dims[j].1 == crate::cf::AxisKind::Other {
+                    out[i] = Some(j);
+                    taken[j] = true;
+                }
+            }
+        }
+        out
+    }
 }
 
 fn two() -> u8 {

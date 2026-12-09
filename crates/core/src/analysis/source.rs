@@ -18,8 +18,8 @@ use super::mesh_ops::MeshOps;
 use super::spectral;
 use super::units::{self, Units};
 use super::{
-    AlignDim, AlignHow, Axes, Component, DERIVED_ATTR, DerivedSpec, Field, Method, Op, Reduction,
-    Step,
+    AlignDim, AlignHow, Axes, AxisMap, Component, DERIVED_ATTR, DerivedSpec, Field, Method, Op,
+    Reduction, Step,
 };
 use crate::cf::{AxisKind, VarCf};
 use crate::error::{Error, Result};
@@ -443,6 +443,17 @@ impl DerivedSource {
                 .position(|d| d.name == name)
                 .ok_or_else(|| Error::Other(format!("{} has no dimension {name}", primary.name)))
         };
+        // x, or y where there is no x (an empty name: no such direction).
+        let first_xy = |axes: &Axes| -> Result<usize> {
+            let x = (!axes.x.is_empty())
+                .then(|| dim_index(&axes.x))
+                .transpose()?;
+            let y = (!axes.y.is_empty())
+                .then(|| dim_index(&axes.y))
+                .transpose()?;
+            x.or(y)
+                .ok_or_else(|| Error::Other(format!("{} has no x or y dimension", primary.name)))
+        };
         // Inputs of vector operators and differences must line up.
         for v in &inputs[1..] {
             if v.shape() != primary.shape() {
@@ -576,8 +587,21 @@ impl DerivedSource {
                     mesh_axes(axes)?;
                     (metre_inv.clone(), "x".to_string(), "y".to_string())
                 } else {
-                    let (x, y) = (dim_index(&axes.x)?, dim_index(&axes.y)?);
-                    (g[x].unit.clone().inverse(), g[x].letter(), g[y].letter())
+                    let a = first_xy(axes)?;
+                    let letter = |n: &str| match dim_index(n) {
+                        Ok(i) => g[i].letter(),
+                        Err(_) => String::new(),
+                    };
+                    let along = match &spec.op {
+                        Op::Gradient { y: true, .. } => dim_index(&axes.y)?,
+                        Op::Gradient { .. } => dim_index(&axes.x)?,
+                        _ => a,
+                    };
+                    (
+                        g[along].unit.clone().inverse(),
+                        letter(&axes.x),
+                        letter(&axes.y),
+                    )
                 };
                 let n = short(var);
                 let (name, lname) = match &spec.op {
@@ -598,9 +622,7 @@ impl DerivedSource {
                     mesh_axes(axes)?;
                     metre_inv.clone()
                 } else {
-                    let x = dim_index(&axes.x)?;
-                    dim_index(&axes.y)?;
-                    g[x].unit.clone().inverse()
+                    g[first_xy(axes)?].unit.clone().inverse()
                 };
                 (
                     format!("div_{}_{}", short(u), short(v)),
@@ -619,9 +641,7 @@ impl DerivedSource {
                     mesh_axes(axes)?;
                     metre_inv.clone()
                 } else {
-                    let x = dim_index(&axes.x)?;
-                    dim_index(&axes.y)?;
-                    g[x].unit.clone().inverse()
+                    g[first_xy(axes)?].unit.clone().inverse()
                 };
                 (
                     format!("vort_{}_{}", short(u), short(v)),
@@ -648,8 +668,7 @@ impl DerivedSource {
                     }
                     (metre_inv.clone(), Units::one())
                 } else {
-                    let x = dim_index(&axes.x)?;
-                    dim_index(&axes.y)?;
+                    let x = first_xy(axes)?;
                     let z = dim_index(axes.z.as_deref().ok_or_else(|| {
                         Error::Other("the 3-D curl needs a vertical dimension".into())
                     })?)?;
@@ -1121,6 +1140,14 @@ impl DerivedSource {
         {
             return self.eval_mesh(&spec, op, &inputs, region, cancel);
         }
+        // A direction without a dimension (x or y empty) is left out.
+        let opt = |name: &str| -> Result<Option<usize>> {
+            if name.is_empty() {
+                Ok(None)
+            } else {
+                dim(name).map(Some)
+            }
+        };
         match &d.spec.op {
             Op::Derivative {
                 var,
@@ -1134,7 +1161,14 @@ impl DerivedSource {
                 y,
                 accuracy,
             } => {
-                let a = if *y { dim(&axes.y)? } else { dim(&axes.x)? };
+                let name = if *y { &axes.y } else { &axes.x };
+                if name.is_empty() {
+                    return Err(Error::Other(format!(
+                        "no {} dimension with more than one point",
+                        if *y { "y" } else { "x" }
+                    )));
+                }
+                let a = dim(name)?;
                 let f = |r: &Region| self.input(var, r, cancel);
                 self.deriv_phys(
                     &f,
@@ -1151,12 +1185,18 @@ impl DerivedSource {
                 axes,
                 accuracy,
             } => {
-                let (x, y) = (dim(&axes.x)?, dim(&axes.y)?);
                 let f = |r: &Region| self.input(var, r, cancel);
                 let acc = *accuracy as usize;
-                let gx = self.deriv_phys(&f, region, &g, x, 1, Method::FiniteDifference, acc)?;
-                let gy = self.deriv_phys(&f, region, &g, y, 1, Method::FiniteDifference, acc)?;
-                Ok(gx.iter().zip(&gy).map(|(a, b)| a.hypot(*b)).collect())
+                let mut out: Option<Vec<f64>> = None;
+                for a in [opt(&axes.x)?, opt(&axes.y)?].into_iter().flatten() {
+                    let ga =
+                        self.deriv_phys(&f, region, &g, a, 1, Method::FiniteDifference, acc)?;
+                    out = Some(match out {
+                        None => ga.iter().map(|v| v.abs()).collect(),
+                        Some(o) => o.iter().zip(&ga).map(|(a, b)| a.hypot(*b)).collect(),
+                    });
+                }
+                out.ok_or_else(|| Error::Other("no x or y dimension".into()))
             }
             Op::Divergence {
                 u,
@@ -1164,7 +1204,7 @@ impl DerivedSource {
                 axes,
                 accuracy,
             } => {
-                let (x, y) = (dim(&axes.x)?, dim(&axes.y)?);
+                let (x, y) = (opt(&axes.x)?, opt(&axes.y)?);
                 self.div_or_vort(u, v, x, y, false, &g, region, *accuracy as usize, cancel)
             }
             Op::Vorticity {
@@ -1173,7 +1213,7 @@ impl DerivedSource {
                 axes,
                 accuracy,
             } => {
-                let (x, y) = (dim(&axes.x)?, dim(&axes.y)?);
+                let (x, y) = (opt(&axes.x)?, opt(&axes.y)?);
                 self.div_or_vort(u, v, x, y, true, &g, region, *accuracy as usize, cancel)
             }
             Op::Curl {
@@ -1184,25 +1224,37 @@ impl DerivedSource {
                 component,
                 accuracy,
             } => {
-                let (x, y) = (dim(&axes.x)?, dim(&axes.y)?);
-                let z = dim(axes.z.as_deref().unwrap_or_default())?;
+                let (xo, yo) = (opt(&axes.x)?, opt(&axes.y)?);
                 let acc = *accuracy as usize;
+                let need = |a: Option<usize>, what: &str| {
+                    a.ok_or_else(|| {
+                        Error::Other(format!("this curl component needs a {what} dimension"))
+                    })
+                };
                 let fd = Method::FiniteDifference;
                 let fu = |r: &Region| self.input(u, r, cancel);
                 let fv = |r: &Region| self.input(v, r, cancel);
                 let fw = |r: &Region| self.input(w, r, cancel);
                 match component {
                     Component::X => {
+                        let (y, z) = (
+                            need(yo, "y")?,
+                            need(opt(axes.z.as_deref().unwrap_or(""))?, "z")?,
+                        );
                         let a = self.deriv_phys(&fw, region, &g, y, 1, fd, acc)?;
                         let b = self.deriv_phys(&fv, region, &g, z, 1, fd, acc)?;
                         Ok(a.iter().zip(&b).map(|(a, b)| a - b).collect())
                     }
                     Component::Y => {
+                        let (x, z) = (
+                            need(xo, "x")?,
+                            need(opt(axes.z.as_deref().unwrap_or(""))?, "z")?,
+                        );
                         let a = self.deriv_phys(&fu, region, &g, z, 1, fd, acc)?;
                         let b = self.deriv_phys(&fw, region, &g, x, 1, fd, acc)?;
                         Ok(a.iter().zip(&b).map(|(a, b)| a - b).collect())
                     }
-                    Component::Z => self.div_or_vort(u, v, x, y, true, &g, region, acc, cancel),
+                    Component::Z => self.div_or_vort(u, v, xo, yo, true, &g, region, acc, cancel),
                 }
             }
             Op::Mean {
@@ -1611,8 +1663,8 @@ impl DerivedSource {
         &self,
         u: &str,
         v: &str,
-        x: usize,
-        y: usize,
+        x: Option<usize>,
+        y: Option<usize>,
         vort: bool,
         g: &[AxisGeom],
         region: &Region,
@@ -1623,22 +1675,40 @@ impl DerivedSource {
         let (along_x, along_y) = if vort { (v, u) } else { (u, v) };
         let sign = if vort { -1.0 } else { 1.0 };
         let fx = |r: &Region| self.input(along_x, r, cancel);
-        let spherical = g[x].phys == AxisPhys::Longitude && g[y].phys == AxisPhys::Latitude;
+        let fy = |r: &Region| self.input(along_y, r, cancel);
+        let (x, y) = match (x, y) {
+            // One direction: its term alone (the other has no dimension).
+            (Some(x), None) => return self.deriv_phys(&fx, region, g, x, 1, fd, acc),
+            (None, Some(y)) if g[y].phys != AxisPhys::Latitude => {
+                let b = self.deriv_phys(&fy, region, g, y, 1, fd, acc)?;
+                return Ok(b.iter().map(|b| sign * b).collect());
+            }
+            (x, Some(y)) => (x, y),
+            (None, None) => return Err(Error::Other("no x or y dimension".into())),
+        };
+        let spherical =
+            g[y].phys == AxisPhys::Latitude && x.is_none_or(|x| g[x].phys == AxisPhys::Longitude);
         if !spherical {
-            let fy = |r: &Region| self.input(along_y, r, cancel);
+            let x = x.expect("x without latitude");
             let a = self.deriv_phys(&fx, region, g, x, 1, fd, acc)?;
             let b = self.deriv_phys(&fy, region, g, y, 1, fd, acc)?;
             return Ok(a.iter().zip(&b).map(|(a, b)| a + sign * b).collect());
         }
+        // On the sphere: (∂a/∂λ ± ∂(b cos φ)/∂φ) / (R cos φ).
         let fy_cos = |r: &Region| -> Result<Vec<f64>> {
             let mut vals = self.input(along_y, r, cancel)?;
             let cos: Vec<f64> = r[y].iter().map(|&k| g[y].position(k).cos()).collect();
             scale_along(&mut vals, &shape_of(r), y, &cos);
             Ok(vals)
         };
-        let a = deriv_raw(&fx, region, g, x, 1, fd, acc)?;
         let b = deriv_raw(&fy_cos, region, g, y, 1, fd, acc)?;
-        let mut out: Vec<f64> = a.iter().zip(&b).map(|(a, b)| a + sign * b).collect();
+        let mut out: Vec<f64> = match x {
+            Some(x) => {
+                let a = deriv_raw(&fx, region, g, x, 1, fd, acc)?;
+                a.iter().zip(&b).map(|(a, b)| a + sign * b).collect()
+            }
+            None => b.iter().map(|b| sign * b).collect(),
+        };
         let factors: Vec<f64> = region[y]
             .iter()
             .map(|&k| inv_or_nan(self.radius() * g[y].position(k).cos()))
@@ -1655,6 +1725,7 @@ impl DerivedSource {
             units,
             align,
             accuracy,
+            axes,
         } = &spec.op
         else {
             unreachable!()
@@ -1666,6 +1737,7 @@ impl DerivedSource {
             s: self,
             align: align.clone(),
             accuracy: *accuracy,
+            axes: axes.clone(),
             used: vec![],
             created: vec![],
         };
@@ -1944,16 +2016,21 @@ impl DerivedSource {
     }
 
     /// Horizontal (and vertical) dimensions of a variable for vector
-    /// operators: by axis kind, else its last two dimensions; on meshes the
-    /// cells.
-    pub(super) fn axes_of(&self, path: &str) -> Result<Axes> {
+    /// operators, as `map` says (see [`AxisMap::resolve`]); on meshes the
+    /// cells. x or y is empty where there is no such dimension (or it has
+    /// one point): operators leave that direction out.
+    pub(super) fn axes_of(&self, path: &str, map: &AxisMap) -> Result<Axes> {
         let var = self.variable(path)?;
         let meta = self.meta_with_hidden();
         let cf = VarCf::analyze(&meta, &var);
-        let find = |f: &dyn Fn(AxisKind) -> bool| {
-            cf.dims.iter().find(|d| f(d.kind)).map(|d| d.dim.clone())
-        };
-        let z = find(&|k| matches!(k, AxisKind::Vertical { .. }));
+        let dims: Vec<(&str, AxisKind, usize)> = cf
+            .dims
+            .iter()
+            .map(|d| (d.dim.as_str(), d.kind, d.len))
+            .collect();
+        let [x, y, z, _] = map.resolve(&dims);
+        let name = |i: Option<usize>| i.filter(|&i| dims[i].2 > 1).map(|i| dims[i].0.to_string());
+        let z = name(z);
         if self.mesh_spec(&var).is_some() {
             return Ok(Axes {
                 x: String::new(),
@@ -1961,17 +2038,17 @@ impl DerivedSource {
                 z,
             });
         }
-        let n = var.dims.len();
-        let x = find(&|k| matches!(k, AxisKind::Longitude | AxisKind::ProjX))
-            .or_else(|| (n >= 1).then(|| var.dims[n - 1].name.clone()));
-        let y = find(&|k| matches!(k, AxisKind::Latitude | AxisKind::ProjY))
-            .or_else(|| (n >= 2).then(|| var.dims[n - 2].name.clone()));
-        match (x, y) {
-            (Some(x), Some(y)) if x != y => Ok(Axes { x, y, z }),
-            _ => Err(Error::Other(format!(
-                "{} has no two horizontal dimensions",
+        match (name(x), name(y)) {
+            (None, None) => Err(Error::Other(format!(
+                "{} has no x or y dimension with more than one point \
+                 (choose them under Dimensions)",
                 var.name
             ))),
+            (x, y) => Ok(Axes {
+                x: x.unwrap_or_default(),
+                y: y.unwrap_or_default(),
+                z,
+            }),
         }
     }
 
@@ -2796,6 +2873,7 @@ struct DefEnv<'a> {
     s: &'a DerivedSource,
     align: Vec<AlignDim>,
     accuracy: u8,
+    axes: AxisMap,
     /// Hidden helpers the expression reads directly.
     used: Vec<String>,
     /// Hidden helpers defined for it (removed again if it fails).
@@ -2867,7 +2945,11 @@ impl Env for DefEnv<'_> {
     }
 
     fn materialize(&mut self, src: &str, _like: &VarInfo) -> std::result::Result<VarInfo, String> {
-        let key = format!("{src}{:?}{}", self.align, self.accuracy);
+        let key = if self.axes.is_auto() {
+            format!("{src}{:?}{}", self.align, self.accuracy)
+        } else {
+            format!("{src}{:?}{}{:?}", self.align, self.accuracy, self.axes)
+        };
         self.hidden(DerivedSpec {
             name: format!("__firstlook_e_{:016x}", fnv(&key)),
             op: Op::Expr {
@@ -2875,8 +2957,13 @@ impl Env for DefEnv<'_> {
                 units: None,
                 align: self.align.clone(),
                 accuracy: self.accuracy,
+                axes: self.axes.clone(),
             },
         })
+    }
+
+    fn axis_map(&self) -> AxisMap {
+        self.axes.clone()
     }
 
     fn helper(&mut self, h: &Helper) -> std::result::Result<VarInfo, String> {
@@ -2893,34 +2980,47 @@ impl Env for DefEnv<'_> {
                 method: Method::FiniteDifference,
                 accuracy: acc,
             },
-            Helper::Grad { var, y } => Op::Gradient {
-                var: var.path.clone(),
-                axes: s.axes_of(&var.path).map_err(err)?,
-                y: *y,
-                accuracy: acc,
-            },
+            Helper::Grad { var, y } => {
+                let axes = s.axes_of(&var.path, &self.axes).map_err(err)?;
+                if (if *y { &axes.y } else { &axes.x }).is_empty()
+                    && !s.on_mesh(&var.path).map_err(err)?
+                {
+                    let r = if *y { "y" } else { "x" };
+                    return Err(format!(
+                        "{} has no {r} dimension with more than one point \
+                         (choose one for {r} under Dimensions)",
+                        var.path.rsplit('/').next().unwrap_or(&var.path)
+                    ));
+                }
+                Op::Gradient {
+                    var: var.path.clone(),
+                    axes,
+                    y: *y,
+                    accuracy: acc,
+                }
+            }
             Helper::GradMag { var } => Op::GradientMagnitude {
                 var: var.path.clone(),
-                axes: s.axes_of(&var.path).map_err(err)?,
+                axes: s.axes_of(&var.path, &self.axes).map_err(err)?,
                 accuracy: acc,
             },
             Helper::Div { u, v } => Op::Divergence {
                 u: u.path.clone(),
                 v: v.path.clone(),
-                axes: s.axes_of(&u.path).map_err(err)?,
+                axes: s.axes_of(&u.path, &self.axes).map_err(err)?,
                 accuracy: acc,
             },
             Helper::Vort { u, v } => Op::Vorticity {
                 u: u.path.clone(),
                 v: v.path.clone(),
-                axes: s.axes_of(&u.path).map_err(err)?,
+                axes: s.axes_of(&u.path, &self.axes).map_err(err)?,
                 accuracy: acc,
             },
             Helper::Curl { u, v, w, component } => Op::Curl {
                 u: u.path.clone(),
                 v: v.path.clone(),
                 w: w.path.clone(),
-                axes: s.axes_of(&u.path).map_err(err)?,
+                axes: s.axes_of(&u.path, &self.axes).map_err(err)?,
                 component: *component,
                 accuracy: acc,
             },
