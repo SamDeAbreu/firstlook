@@ -96,6 +96,7 @@ impl RemoteHost {
             uid: next_uid(),
             handle: Mutex::new((self.generation(), handle)),
             defined: Mutex::new(Vec::new()),
+            radius: Mutex::new(None),
         }))
     }
 }
@@ -128,6 +129,9 @@ pub struct RemoteSource {
     /// Derived variables defined on the agent, in order, with their final
     /// names, so a reconnect can define them again.
     defined: Mutex<Vec<DerivedSpec>>,
+    /// The planet radius set here (m), if not the default, so a reconnect
+    /// can set it again.
+    radius: Mutex<Option<f64>>,
 }
 
 impl RemoteSource {
@@ -140,7 +144,13 @@ impl RemoteSource {
         if h.0 != generation {
             let (handle, _) = open_on(&s, &self.path)?;
             *h = (generation, handle);
-            // A new agent knows nothing of our derived variables.
+            // A new agent knows nothing of our radius or derived variables.
+            if let Some(radius) = *self.radius.lock() {
+                let r = s.call(Request::SetRadius { handle, radius }, &CancelToken::new());
+                if let Err(e) = r {
+                    log::warn!("could not set the planet radius after reconnecting: {e}");
+                }
+            }
             for spec in self.defined.lock().iter() {
                 let r = s.call(
                     Request::Define {
@@ -249,6 +259,27 @@ impl DataSource for RemoteSource {
 
     fn derived_specs(&self) -> Vec<firstlook_core::analysis::DerivedSpec> {
         self.defined.lock().clone()
+    }
+
+    fn radius(&self) -> Option<f64> {
+        Some(
+            self.radius
+                .lock()
+                .unwrap_or(firstlook_core::analysis::EARTH_RADIUS_M),
+        )
+    }
+
+    fn set_radius(&self, radius: f64) -> Result<()> {
+        match self.call(
+            |handle| Request::SetRadius { handle, radius },
+            &CancelToken::new(),
+        )? {
+            Response::Ok => {
+                *self.radius.lock() = Some(radius);
+                Ok(())
+            }
+            _ => Err(Error::Other("unexpected reply".into())),
+        }
     }
 
     fn python_code(

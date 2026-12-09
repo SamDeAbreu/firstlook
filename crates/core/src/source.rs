@@ -162,6 +162,21 @@ pub trait DataSource: Send + Sync {
         vec![]
     }
 
+    /// Radius of the planet (m) that derived variables use on longitude/
+    /// latitude grids; `None` for sources without derived variables.
+    fn radius(&self) -> Option<f64> {
+        None
+    }
+
+    /// Change the planet radius (m) used by derived variables; their values
+    /// are computed again.
+    fn set_radius(&self, radius: f64) -> Result<()> {
+        let _ = radius;
+        Err(Error::Other(
+            "this source cannot compute derived variables".into(),
+        ))
+    }
+
     /// Python (netCDF4 + numpy) computing derived variable `path` the way
     /// it is computed here, from the dataset open as `ds`; the names it
     /// defines start with `prefix`.

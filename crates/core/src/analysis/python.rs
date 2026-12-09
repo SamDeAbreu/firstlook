@@ -187,16 +187,17 @@ def _deriv(f, axis, pos, order, acc, period=None):
     return np.moveaxis(out, -1, axis)
 
 
-def _inv(x):
-    with np.errstate(divide="ignore"):
-        return np.where(np.abs(x) < 1e-6, np.nan, 1.0 / x)
-
-
 def _along(x, axis, ndim):
     """A 1-D array shaped to multiply along `axis`."""
     shape = [1] * ndim
     shape[axis] = len(x)
     return np.reshape(x, shape)
+"#;
+
+/// Derivatives in metres on longitude/latitude (needs `R` and [`FD`]).
+const SPHERE: &str = r#"def _inv(x):
+    with np.errstate(divide="ignore"):
+        return np.where(np.abs(x) < 1e-6, np.nan, 1.0 / x)
 
 
 def _dphys(f, axis, pos, order, acc, period, kind, lat_axis, lat):
@@ -339,7 +340,7 @@ const DISTANCE: &str = r#"def _section_distance(xpos, xkind, ypos, ykind, a, b, 
         u, v = at(xpos, px), at(ypos, py)
         lon, lat = (u, v) if xkind == "lon" else (v, u)
         h = np.sin(np.diff(lat) / 2) ** 2 + np.cos(lat[:-1]) * np.cos(lat[1:]) * np.sin(np.diff(lon) / 2) ** 2
-        step = 2 * 6371229.0 / 1000 * np.arcsin(np.minimum(np.sqrt(h), 1))
+        step = 2 * R / 1000 * np.arcsin(np.minimum(np.sqrt(h), 1))
     elif xkind == ykind == "length":
         step = np.hypot(np.diff(at(xpos, px)), np.diff(at(ypos, py))) / 1000
     else:
@@ -369,6 +370,7 @@ fn helper_text(name: &str) -> &'static str {
     match name {
         "read" => READ,
         "fd" => FD,
+        "sphere" => SPHERE,
         "divvort" => DIVVORT,
         "reduce" => REDUCE,
         "put" => PUT,
@@ -495,9 +497,18 @@ struct Gen<'a> {
     /// (variable, dimension index) -> the Python name of its positions.
     positions: HashMap<(String, usize), String>,
     others: HashMap<String, String>,
+    /// The code uses `R`, the planet radius (only on longitude/latitude).
+    uses_r: bool,
 }
 
 impl Gen<'_> {
+    /// Helpers for derivatives in metres on longitude/latitude.
+    fn sphere(&mut self) {
+        self.need("fd");
+        self.need("sphere");
+        self.uses_r = true;
+    }
+
     fn need(&mut self, name: &str) {
         self.helpers
             .entry(name.to_string())
@@ -627,13 +638,18 @@ impl Gen<'_> {
     fn dphys(&mut self, f: &str, path: &str, d: usize, order: u8, acc: u8) -> Result<String> {
         self.need("fd");
         let (p, ax) = self.pos(path, d)?;
+        let period = ax.period.map(num).unwrap_or("None".into());
+        if !matches!(ax.phys, AxisPhys::Longitude | AxisPhys::Latitude) {
+            // Not on the sphere: the coordinate's own units.
+            return Ok(format!("_deriv({f}, {d}, {p}, {order}, {acc}, {period})"));
+        }
+        self.sphere();
         let (lat_axis, lat) = match self.lat(path)? {
             Some((y, l)) => (y.to_string(), l),
             None => ("None".into(), "None".into()),
         };
         Ok(format!(
-            "_dphys({f}, {d}, {p}, {order}, {acc}, {}, {}, {lat_axis}, {lat})",
-            ax.period.map(num).unwrap_or("None".into()),
+            "_dphys({f}, {d}, {p}, {order}, {acc}, {period}, {}, {lat_axis}, {lat})",
             py_str(kind_of(ax.phys)),
         ))
     }
@@ -826,6 +842,9 @@ impl Gen<'_> {
                         "r = _reduce(f, {d}, \"integral\", _wrapped({p}, {a}, {b}, {}))",
                         ax.period.map(num).unwrap_or("None".into())
                     ));
+                    if matches!(ax.phys, AxisPhys::Longitude | AxisPhys::Latitude) {
+                        self.uses_r = true;
+                    }
                     match ax.phys {
                         AxisPhys::Latitude => lines.push("r = r * R".into()),
                         AxisPhys::Longitude => match self.lat(input)? {
@@ -895,6 +914,11 @@ impl Gen<'_> {
                 let (x, y) = (self.dim_index(input, x_dim)?, self.dim_index(input, y_dim)?);
                 let (px, gx) = self.pos(input, x)?;
                 let (py, gy) = self.pos(input, y)?;
+                if [gx.phys, gy.phys].contains(&AxisPhys::Longitude)
+                    && [gx.phys, gy.phys].contains(&AxisPhys::Latitude)
+                {
+                    self.uses_r = true;
+                }
                 lines.push(format!(
                     "return _section_distance({px}, {}, {py}, {}, ({}, {}), ({}, {}), {n})",
                     py_str(kind_of(gx.phys)),
@@ -947,7 +971,7 @@ impl Gen<'_> {
         let fx = self.value(None, along_x)?;
         let fy = self.value(None, along_y)?;
         if g[x].phys == AxisPhys::Longitude && g[y].phys == AxisPhys::Latitude {
-            self.need("fd");
+            self.sphere();
             self.need("divvort");
             let (px, ax) = self.pos(path, x)?;
             let (py, ay) = self.pos(path, y)?;
@@ -1231,13 +1255,14 @@ impl DerivedSource {
             s: self,
             ds: ds.to_string(),
             prefix: prefix.to_string(),
-            pre: vec![format!("R = {}  # Earth's radius (m)", num(self.radius()))],
+            pre: vec![],
             body: vec![],
             helpers: BTreeMap::new(),
             funcs: HashMap::new(),
             names: HashSet::new(),
             positions: HashMap::new(),
             others: HashMap::new(),
+            uses_r: false,
         };
         g.need("read");
         let f = g.func(path)?;
@@ -1263,6 +1288,15 @@ impl DerivedSource {
                     .join(", ")
             )
         };
+        if g.uses_r {
+            g.pre.insert(
+                0,
+                format!(
+                    "R = {}  # planet radius (m), as set in FirstLook",
+                    num(self.radius())
+                ),
+            );
+        }
         let mut body = g.pre.join("\n");
         body.push_str("\n\n\n");
         body.push_str(&g.body.join("\n\n"));

@@ -539,6 +539,46 @@ fn derived_variables_are_computed_on_the_agent() {
             .contains("periodic")
     );
 
+    // Another planet: the agent computes with the radius set here.
+    let dx = DerivedSpec {
+        name: "dx_planet".into(),
+        op: Op::Expr {
+            src: "ddx(sst)".into(),
+            units: None,
+            align: vec![],
+            accuracy: 2,
+        },
+    };
+    let rdx = remote.define(&dx).unwrap();
+    local.define(&dx).unwrap();
+    let earth = remote
+        .read_f32(&rdx.path, &slab, &CancelToken::new())
+        .unwrap();
+    remote.set_radius(3_389_500.0).unwrap();
+    local.set_radius(3_389_500.0).unwrap();
+    assert_eq!(remote.radius(), Some(3_389_500.0));
+    let mars = remote
+        .read_f32(&rdx.path, &slab, &CancelToken::new())
+        .unwrap();
+    let want = local
+        .read_f32(&rdx.path, &slab, &CancelToken::new())
+        .unwrap();
+    assert!(
+        mars.data
+            .iter()
+            .zip(want.data.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+    let k = earth
+        .data
+        .iter()
+        .zip(mars.data.iter())
+        .find(|(e, _)| e.is_finite() && e.abs() > 1e-12)
+        .map(|(e, m)| m / e)
+        .unwrap();
+    assert!((k - 6_371_229.0 / 3_389_500.0).abs() < 1e-4, "{k}");
+    assert!(remote.set_radius(-1.0).is_err());
+
     // After a reconnect the variable is defined again on the new agent.
     t.child.kill().unwrap();
     let _ = t.child.wait();
@@ -555,6 +595,19 @@ fn derived_variables_are_computed_on_the_agent() {
         .unwrap();
     let b = local
         .read_f32(&lv.path, &slab, &CancelToken::new())
+        .unwrap();
+    assert!(
+        a.data
+            .iter()
+            .zip(b.data.iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits())
+    );
+    // ... with the radius set again before it.
+    let a = remote
+        .read_f32(&rdx.path, &slab, &CancelToken::new())
+        .unwrap();
+    let b = local
+        .read_f32(&rdx.path, &slab, &CancelToken::new())
         .unwrap();
     assert!(
         a.data

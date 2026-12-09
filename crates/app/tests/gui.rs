@@ -433,3 +433,55 @@ fn python_computes_derived_variables_as_firstlook_does() {
     drop(h);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn the_planet_radius_is_set_on_the_globe_and_derived_values_follow() {
+    use firstlook_app::{Action, PlotAs};
+    let mut h = app(vec![data("cf_basic.nc")]);
+    wait(&mut h, "the map pane", |h| has(h, "Close this pane"));
+    let first = h.state().focused_id().unwrap();
+    // A flat map: no radius to set.
+    assert!(!has(&h, "Planet radius"));
+    h.state_mut().define_formula("ddx(sst)").unwrap();
+    wait(&mut h, "the derived map", |h| {
+        h.state().focused_id().is_some_and(|p| p != first)
+    });
+    let map = h.state().focused_id().unwrap();
+    h.state_mut().act(Action::Pick {
+        pane: map,
+        ix: 20,
+        iy: 11,
+    });
+    let line = |h: &Harness<'_, FirstLookApp>| {
+        h.state()
+            .pane_ids()
+            .into_iter()
+            .find(|&p| h.state().series_values(p).len() == 1)
+    };
+    let values = |h: &Harness<'_, FirstLookApp>| {
+        line(h).and_then(|p| h.state().series_values(p).into_iter().next().flatten())
+    };
+    wait(&mut h, "the series", |h| values(h).is_some());
+    let earth = values(&h).unwrap();
+    h.state_mut().act(Action::Focus(map));
+    h.state_mut().act(Action::PlotAs(map, PlotAs::Globe));
+    wait(&mut h, "the radius field", |h| has(h, "Planet radius"));
+    let dataset = h.state().first_dataset().unwrap();
+    h.state_mut().act(Action::SetRadius {
+        dataset,
+        radius: 3_389_500.0,
+    });
+    wait(&mut h, "the series at the new radius", |h| {
+        values(h).is_some_and(|v| v != earth)
+    });
+    let mars = values(&h).unwrap();
+    let (e, m) = earth
+        .iter()
+        .zip(&mars)
+        .find(|(e, _)| e.is_finite() && e.abs() > 1e-12)
+        .unwrap();
+    let k = (m / e) as f64;
+    assert!((k - 6_371_229.0 / 3_389_500.0).abs() < 1e-3, "{k}");
+    // The Earth button goes back.
+    assert!(has(&h, "Earth"));
+}

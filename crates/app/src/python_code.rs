@@ -454,6 +454,12 @@ impl FirstLookApp {
         self.actions.push(a);
     }
 
+    /// The first open file (for tests).
+    #[doc(hidden)]
+    pub fn first_dataset(&self) -> Option<crate::DatasetId> {
+        self.datasets.first().map(|d| d.id)
+    }
+
     /// The focused pane (for tests).
     #[doc(hidden)]
     pub fn focused_id(&self) -> Option<PaneId> {
@@ -785,9 +791,15 @@ impl FirstLookApp {
                             for r in vals.chunks(nx.max(1)) {
                                 let _ = writeln!(rows, "    [{}],", r.join(", "));
                             }
+                            // Weights other than 0 and 1: cos(latitude).
+                            let inside = if w.iter().all(|v| *v == 0.0 || *v == 1.0) {
+                                "1"
+                            } else {
+                                "cos(latitude)"
+                            };
                             let _ = writeln!(
                                 out,
-                                "# The polygon: weight of each cell (rows {}, columns {}), 0 outside, cos(latitude) inside.\nw{n} = np.array([\n{rows}])",
+                                "# The polygon: weight of each cell (rows {}, columns {}), 0 outside, {inside} inside.\nw{n} = np.array([\n{rows}])",
                                 s.var.dims[*y_dim].name, s.var.dims[*x_dim].name
                             );
                             if px < py {

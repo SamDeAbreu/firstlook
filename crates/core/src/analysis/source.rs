@@ -63,7 +63,8 @@ pub struct DerivedSource {
     base: SharedSource,
     cache: Arc<BlockCache>,
     resolver: Option<Resolver>,
-    radius: f64,
+    /// Planet radius (m), as `f64` bits: sphere metric terms use it.
+    radius: std::sync::atomic::AtomicU64,
     state: RwLock<State>,
     others: Mutex<HashMap<String, SharedSource>>,
     geoms: Mutex<HashMap<String, Arc<Vec<AxisGeom>>>>,
@@ -119,7 +120,7 @@ impl DerivedSource {
             base,
             cache,
             resolver,
-            radius: EARTH_RADIUS_M,
+            radius: std::sync::atomic::AtomicU64::new(EARTH_RADIUS_M.to_bits()),
             state: RwLock::new(State {
                 derived: HashMap::new(),
                 meta,
@@ -149,7 +150,7 @@ impl DerivedSource {
         slot.get_or_init(|| {
             let meta = self.base.metadata();
             crate::mesh::load(self.base.as_ref(), &meta, spec, usize::MAX, cancel)
-                .map(|g| Arc::new(MeshOps::new(&g, self.radius)))
+                .map(|g| Arc::new(MeshOps::new(&g, self.radius())))
                 .map_err(|e| e.to_string())
         })
         .clone()
@@ -339,8 +340,34 @@ impl DerivedSource {
         self.exprs.lock().get(path).cloned()
     }
 
-    pub(super) fn radius(&self) -> f64 {
-        self.radius
+    /// Radius of the planet (m) used for distances on longitude/latitude
+    /// grids and meshes.
+    pub fn radius(&self) -> f64 {
+        f64::from_bits(self.radius.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Change the planet radius (m). Values of derived variables computed
+    /// with the old one are forgotten, so they are computed again.
+    pub fn set_radius(&self, radius: f64) -> Result<()> {
+        if !(radius.is_finite() && radius > 0.0) {
+            return Err(Error::Other(format!(
+                "the radius must be a positive number of metres, not {radius}"
+            )));
+        }
+        let old = self
+            .radius
+            .swap(radius.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        if old == radius.to_bits() {
+            return Ok(());
+        }
+        let uid = self.uid();
+        let derived: Vec<String> = self.state.read().derived.keys().cloned().collect();
+        self.cache
+            .retain(|k| !(k.source == uid && derived.iter().any(|g| **g == *k.var)));
+        self.mesh_ops.lock().clear();
+        // A section's distance coordinate depends on it too.
+        self.geoms.lock().clear();
+        Ok(())
     }
 
     fn geom(&self, path: &str) -> Result<Arc<Vec<AxisGeom>>> {
@@ -1061,7 +1088,7 @@ impl DerivedSource {
                     .position(|d| d.name == *name)
                     .ok_or_else(|| Error::Other(format!("no dimension {name}")))
             };
-            let all = section_distances(&ig, pos(x_dim)?, pos(y_dim)?, *a, *b, *n);
+            let all = section_distances(&ig, pos(x_dim)?, pos(y_dim)?, *a, *b, *n, self.radius());
             return Ok(region[0]
                 .iter()
                 .map(|&k| all.get(k.max(0) as usize).copied().unwrap_or(f64::NAN))
@@ -1244,7 +1271,7 @@ impl DerivedSource {
                 let rshape = shape_of(&r);
                 let mut out = reduce_along(&vals, &rshape, d, *kind, &ig[d], &r[d]);
                 if *kind == Reduction::Integral {
-                    let a = self.radius;
+                    let a = self.radius();
                     match ig[d].phys {
                         AxisPhys::Latitude => out.iter_mut().for_each(|x| *x *= a),
                         AxisPhys::Longitude => match lat_dim(&ig) {
@@ -1557,7 +1584,7 @@ impl DerivedSource {
     ) -> Result<Vec<f64>> {
         let mut out = deriv_raw(f, region, g, dim, order, method, acc)?;
         let shape = shape_of(region);
-        let a = self.radius;
+        let a = self.radius();
         match g[dim].phys {
             AxisPhys::Longitude => match lat_dim(g) {
                 Some(y) => {
@@ -1614,7 +1641,7 @@ impl DerivedSource {
         let mut out: Vec<f64> = a.iter().zip(&b).map(|(a, b)| a + sign * b).collect();
         let factors: Vec<f64> = region[y]
             .iter()
-            .map(|&k| inv_or_nan(self.radius * g[y].position(k).cos()))
+            .map(|&k| inv_or_nan(self.radius() * g[y].position(k).cos()))
             .collect();
         scale_along(&mut out, &shape_of(region), y, &factors);
         Ok(out)
@@ -2281,6 +2308,14 @@ impl DataSource for DerivedSource {
         self.specs()
     }
 
+    fn radius(&self) -> Option<f64> {
+        Some(DerivedSource::radius(self))
+    }
+
+    fn set_radius(&self, radius: f64) -> Result<()> {
+        DerivedSource::set_radius(self, radius)
+    }
+
     fn python_code(&self, path: &str, ds: &str, prefix: &str) -> Result<super::PythonCode> {
         self.derived_python(path, ds, prefix)
     }
@@ -2382,6 +2417,7 @@ fn section_distances(
     a: [f64; 2],
     b: [f64; 2],
     n: usize,
+    radius: f64,
 ) -> Vec<f64> {
     let at = |k: usize| {
         let t = if n > 1 {
@@ -2407,7 +2443,7 @@ fn section_distances(
                 let ((l1, f1), (l2, f2)) = (ll(p), ll(q));
                 let h = ((f2 - f1) / 2.0).sin().powi(2)
                     + f1.cos() * f2.cos() * ((l2 - l1) / 2.0).sin().powi(2);
-                2.0 * EARTH_RADIUS_M / 1000.0 * h.sqrt().min(1.0).asin()
+                2.0 * radius / 1000.0 * h.sqrt().min(1.0).asin()
             }
             (AxisPhys::Length, AxisPhys::Length) => {
                 let dx = axis_at(gx, q[0]) - axis_at(gx, p[0]);

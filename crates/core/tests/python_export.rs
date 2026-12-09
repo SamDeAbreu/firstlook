@@ -270,8 +270,10 @@ fn python_computes_what_firstlook_does() {
         "convert",
         "difference",
     ];
+    let mut defined = vec![];
     for (name, spec) in cases {
         let var = src.define(&spec).unwrap_or_else(|e| panic!("{name}: {e}"));
+        defined.push((name, var.clone()));
         let code = src
             .python_code(&var.path, "ds", "")
             .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -294,6 +296,90 @@ fn python_computes_what_firstlook_does() {
             let got = run(&script(&code, &a, &idx.join(", ")), &dir, name);
             same(&format!("{name} (window)"), &got, &want, atol);
         }
+    }
+    // Another planet: the values follow the radius, and the Python uses it.
+    src.set_radius(3_389_500.0).unwrap();
+    for (name, var) in &defined {
+        if !["ddx", "ddy4", "div", "vort", "lap", "inty", "distance"].contains(name) {
+            continue;
+        }
+        let code = src.python_code(&var.path, "ds", "").unwrap();
+        assert!(code.body.contains("R = 3389500"), "{name}: {}", code.body);
+        let want = read(&src, &var.path, &full(var));
+        let got = run(&script(&code, &a, "..."), &dir, name);
+        same(&format!("{name} (R = 3389.5 km)"), &got, &want, 0.0);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// On x/y (metres) the Python has nothing about longitude, latitude or the
+/// planet radius, and still computes what FirstLook does.
+#[test]
+fn python_on_xy_has_no_sphere() {
+    if !python_ok() {
+        eprintln!("skipped: python3 with numpy and netCDF4 is not available");
+        return;
+    }
+    let dir: PathBuf = std::env::temp_dir().join(format!("fl-pyxy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let make = r#"
+import sys, numpy as np, netCDF4
+ds = netCDF4.Dataset(sys.argv[1] + "/xy.nc", "w")
+nt, ny, nx = 3, 20, 30
+for d, k in (("time", nt), ("y", ny), ("x", nx)):
+    ds.createDimension(d, k)
+x = ds.createVariable("x", "f8", ("x",)); x.units = "m"; x[:] = np.arange(nx) * 250.0
+y = ds.createVariable("y", "f8", ("y",)); y.units = "m"; y[:] = np.arange(ny) * 300.0
+T, Y, X = np.meshgrid(np.arange(nt), y[:], x[:], indexing="ij")
+for name, k in (("u", 1.0), ("v", 2.0)):
+    v = ds.createVariable(name, "f4", ("time", "y", "x"), fill_value=np.float32(-999))
+    v.units = "m s-1"
+    f = np.sin(X / 2000 * k + T) * np.cos(Y / 1500)
+    f[0, 4, 5] = -999
+    v[:] = f
+ds.close()
+"#;
+    let mk = dir.join("make.py");
+    std::fs::write(&mk, make).unwrap();
+    assert!(
+        Command::new("python3")
+            .arg(&mk)
+            .arg(&dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let a = dir.join("xy.nc");
+    let src = DerivedSource::new(
+        firstlook_core::open::open_path(&a).unwrap(),
+        new_block_cache(64 << 20),
+        None,
+    );
+    for (name, s) in [
+        ("ddx", "ddx(u)"),
+        ("ddy4", "ddy(u)"),
+        ("vort", "vort(u, v)"),
+        ("div", "div(u, v)"),
+        ("gradmag", "gradmag(u)"),
+        ("lap", "laplacian(u)"),
+        ("intx", "integrate(u, x)"),
+    ] {
+        let acc = if name.ends_with('4') { 4 } else { 2 };
+        let var = src.define(&expr(s, acc, vec![])).unwrap();
+        let code = src.python_code(&var.path, "ds", "").unwrap();
+        let mut text = code.body.clone();
+        for (_, h) in &code.helpers {
+            text.push_str(h);
+        }
+        let words: std::collections::HashSet<&str> = text
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .collect();
+        for word in ["R", "lat", "lon", "cos", "_dphys", "_inv", "radius"] {
+            assert!(!words.contains(word), "{name}: {word} in\n{text}");
+        }
+        let want = read(&src, &var.path, &Hyperslab::full(&var.shape()));
+        let got = run(&script(&code, &a, "..."), &dir, name);
+        same(name, &got, &want, 0.0);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

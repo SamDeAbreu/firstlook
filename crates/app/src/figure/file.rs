@@ -7,7 +7,7 @@
 use super::Figure;
 use crate::FirstLookApp;
 use crate::panes::Pane;
-use crate::view::{DatasetRef, PaneState, ViewState, location_key};
+use crate::view::{DatasetRef, PaneState, ViewState};
 use serde::{Deserialize, Serialize};
 
 pub const FIGURE_EXTENSION: &str = "firstlook-figure";
@@ -57,10 +57,7 @@ impl FirstLookApp {
         let mut index = std::collections::HashMap::new();
         for d in &self.datasets {
             index.insert(d.id, datasets.len());
-            datasets.push(DatasetRef {
-                location: location_key(d.source.location()),
-                derived: d.source.derived_specs(),
-            });
+            datasets.push(DatasetRef::of(d.source.as_ref()));
         }
         let ds = |d: crate::state::DatasetId| index.get(&d).copied();
         let panes = self

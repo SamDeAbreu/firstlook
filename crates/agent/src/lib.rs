@@ -392,6 +392,10 @@ impl State {
                     .python_code(&path, &ds, &prefix)
                     .map_err(from_core)?,
             ),
+            Request::SetRadius { handle, radius } => {
+                self.source(handle)?.set_radius(radius).map_err(from_core)?;
+                Response::Ok
+            }
             Request::Redefine { handle, path, spec } => {
                 let src = self.source(handle)?;
                 let before = src.metadata();

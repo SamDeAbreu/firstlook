@@ -604,6 +604,49 @@ impl FirstLookApp {
         );
     }
 
+    /// Set the planet radius (m) of a file's derived variables.
+    pub(crate) fn set_radius(&mut self, dataset: DatasetId, radius: f64) {
+        let Some(ds) = self.dataset(dataset) else {
+            return;
+        };
+        let src = ds.source.clone();
+        self.jobs.spawn(move || {
+            Some(Msg::RadiusSet {
+                dataset,
+                result: src.set_radius(radius).map_err(|e| e.to_string()),
+            })
+        });
+    }
+
+    /// The radius changed: every derived variable of the file is read
+    /// again, in the panes showing it.
+    pub(crate) fn on_radius_set(&mut self, dataset: DatasetId, result: Result<(), String>) {
+        if let Err(e) = result {
+            self.notify(
+                crate::NoticeKind::Error,
+                format!("Could not set the planet radius: {e}"),
+            );
+            return;
+        }
+        let Some(ds) = self.dataset(dataset) else {
+            return;
+        };
+        let uid = ds.source.uid();
+        let stale: Vec<String> = ds
+            .source
+            .metadata()
+            .all_variables()
+            .filter(|v| v.attr_str(firstlook_core::analysis::DERIVED_ATTR).is_some())
+            .map(|v| v.path.clone())
+            .collect();
+        self.python_cache.clear();
+        if stale.is_empty() {
+            return;
+        }
+        self.store.drop_vars(uid, &stale);
+        self.rebuild_panes_of(dataset, &stale, &|p: &str| p.to_string());
+    }
+
     pub(crate) fn on_defined(&mut self, dataset: DatasetId, result: Result<Variable, String>) {
         match result {
             Ok(var) => {

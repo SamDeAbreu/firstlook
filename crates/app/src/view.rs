@@ -87,6 +87,21 @@ pub struct DatasetRef {
     /// Derived variables to define again, in order.
     #[serde(default)]
     pub derived: Vec<DerivedSpec>,
+    /// Planet radius (m) for derived variables, when not the Earth's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f64>,
+}
+
+impl DatasetRef {
+    pub fn of(source: &dyn firstlook_core::DataSource) -> DatasetRef {
+        DatasetRef {
+            location: location_key(source.location()),
+            derived: source.derived_specs(),
+            radius: source
+                .radius()
+                .filter(|r| *r != firstlook_core::analysis::EARTH_RADIUS_M),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -304,10 +319,7 @@ impl FirstLookApp {
         let mut datasets = Vec::new();
         for d in &self.datasets {
             ds_index.insert(d.id, datasets.len());
-            datasets.push(DatasetRef {
-                location: location_key(d.source.location()),
-                derived: d.source.derived_specs(),
-            });
+            datasets.push(DatasetRef::of(d.source.as_ref()));
         }
         let mut order: Vec<PaneId> = Vec::new();
         let layout = self
@@ -538,15 +550,21 @@ impl FirstLookApp {
         // Define the derived variables (in a job: remote ones go over the
         // network), skipping those that exist already.
         let ids: Vec<DatasetId> = ids.into_iter().flatten().collect();
-        let work: Vec<(DatasetId, firstlook_core::SharedSource, Vec<DerivedSpec>)> = p
+        type Work = (
+            DatasetId,
+            firstlook_core::SharedSource,
+            Vec<DerivedSpec>,
+            Option<f64>,
+        );
+        let work: Vec<Work> = p
             .state
             .datasets
             .iter()
             .zip(&ids)
-            .filter(|(d, _)| !d.derived.is_empty())
+            .filter(|(d, _)| !d.derived.is_empty() || d.radius.is_some())
             .filter_map(|(d, id)| {
                 self.dataset(*id)
-                    .map(|ds| (*id, ds.source.clone(), d.derived.clone()))
+                    .map(|ds| (*id, ds.source.clone(), d.derived.clone(), d.radius))
             })
             .collect();
         if let Some(p) = &mut self.pending_view {
@@ -554,7 +572,12 @@ impl FirstLookApp {
         }
         self.jobs.spawn(move || {
             let mut errors = Vec::new();
-            for (_, src, specs) in &work {
+            for (_, src, specs, radius) in &work {
+                if let Some(r) = radius
+                    && let Err(e) = src.set_radius(*r)
+                {
+                    errors.push(format!("planet radius: {e}"));
+                }
                 let have = src.derived_specs();
                 for spec in specs {
                     if have.iter().any(|h| h.op == spec.op) {
@@ -1012,6 +1035,7 @@ mod tests {
             datasets: vec![DatasetRef {
                 location: "ssh://bouchet/home/x/run1/ocean.nc".into(),
                 derived: vec![],
+                radius: None,
             }],
             panes: vec![
                 PaneState::Map {

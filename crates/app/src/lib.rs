@@ -245,6 +245,11 @@ pub enum Msg {
         path: String,
         result: Result<(), String>,
     },
+    /// The planet radius of a file's derived variables was set.
+    RadiusSet {
+        dataset: DatasetId,
+        result: Result<(), String>,
+    },
     /// A derived variable was given a new definition: the variable and the
     /// paths whose values may have changed.
     Redefined {
@@ -274,6 +279,11 @@ pub enum PlotAs {
 /// Things panes and panels ask the app to do (applied after drawing).
 pub enum Action {
     Focus(PaneId),
+    /// Set the planet radius (m) a file's derived variables use.
+    SetRadius {
+        dataset: DatasetId,
+        radius: f64,
+    },
     /// Copy Python (netCDF4) that reads what the pane shows.
     CopyPython(PaneId),
     Pick {
@@ -2359,6 +2369,7 @@ impl FirstLookApp {
                     path,
                     result,
                 } => self.on_redefined(dataset, &path, result),
+                Msg::RadiusSet { dataset, result } => self.on_radius_set(dataset, result),
                 Msg::PythonCode { pane, codes } => self.on_python_code(pane, codes),
                 Msg::Coords { pane, var, coords } => {
                     match self.panes.get_mut(&pane).map(|e| &mut e.pane) {
@@ -2463,6 +2474,7 @@ impl FirstLookApp {
                     }
                 }
                 Action::Pick { pane, ix, iy } => self.pick(pane, ix, iy),
+                Action::SetRadius { dataset, radius } => self.set_radius(dataset, radius),
                 Action::CopyPython(p) => {
                     // Fetched afresh: a derived variable may have changed.
                     self.python_cache.clear();

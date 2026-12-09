@@ -120,6 +120,12 @@ pub enum Request {
         ds: String,
         prefix: String,
     },
+    /// Set the planet radius (m) derived variables use on longitude/
+    /// latitude grids; their values are computed again. Answered by `Ok`.
+    SetRadius {
+        handle: Handle,
+        radius: f64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

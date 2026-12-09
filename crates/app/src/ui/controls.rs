@@ -2,6 +2,7 @@
 
 use super::colorbar::{colormap_picker, paint_gradient};
 use super::widgets::{kv, section};
+use crate::DatasetId;
 use crate::icons::{self, Icon};
 use crate::panes::{LinePane, MapPane, Pane, PaneId, SeriesState};
 use crate::scene::{OpacityCurve, SceneData, SceneKind, ScenePane};
@@ -32,6 +33,17 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
         Some(Pane::Scene(s)) => app.dataset(s.dataset).map(|d| d.meta.clone()),
         _ => None,
     };
+    // The planet radius of the file's derived variables (globe panes).
+    let radius = match app.panes.get(&id).map(|e| &e.pane) {
+        Some(Pane::Map(m)) => Some(m.dataset),
+        Some(Pane::Scene(s)) => Some(s.dataset),
+        Some(Pane::Mesh(m)) => Some(m.dataset),
+        _ => None,
+    }
+    .and_then(|d| {
+        app.dataset(d)
+            .and_then(|ds| ds.source.radius().map(|r| (d, r)))
+    });
     // A figure panel's legend is set on the page ("Legend" under the panel).
     let in_figure = app.figure.panel_of(id).is_some();
     let annotations = &mut app.annotations;
@@ -56,6 +68,9 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
             ui.add_space(4.0);
             let points_ok = meta.as_ref().is_some_and(|meta| crate::scene::has_points(meta, &m.var));
             to_line = plot_type_map(ui, m, points_ok, id, &mut actions);
+            if m.projection.is_some_and(|p| p.proj == Projection::Orthographic) {
+                planet_radius(ui, radius, &mut actions);
+            }
             axes(m, ui);
             map_projection(m, ui);
             dims(ui, id, &m.cf.dims.iter().map(|d| d.dim.clone()).collect::<Vec<_>>(), &m.coords, &m.free_dims(), &m.indices, &mut actions);
@@ -66,8 +81,8 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
             map_info(m, ui);
         }
         Pane::Line(l) => line_controls(ui, id, l, in_figure, &mut actions),
-        Pane::Scene(s) => scene_controls(ui, id, s, &registry, meta.as_deref(), &mut actions),
-        Pane::Mesh(m) => mesh_controls(ui, id, m, &registry, &mut actions),
+        Pane::Scene(s) => scene_controls(ui, id, s, &registry, meta.as_deref(), radius, &mut actions),
+        Pane::Mesh(m) => mesh_controls(ui, id, m, &registry, radius, &mut actions),
         Pane::Empty => {
             ui.label(RichText::new("Empty pane").strong());
             ui.label(RichText::new("Click a variable in the Data panel to show it here. Right-click a variable to open it in a new pane.").weak());
@@ -230,6 +245,7 @@ fn mesh_controls(
     id: PaneId,
     m: &mut crate::mesh_pane::MeshPane,
     registry: &ColormapRegistry,
+    radius: Option<(DatasetId, f64)>,
     actions: &mut Vec<Action>,
 ) {
     ui.label(RichText::new(m.var.display_name()).strong().size(14.5));
@@ -271,6 +287,9 @@ fn mesh_controls(
             },
             actions,
         );
+        if globe {
+            planet_radius(ui, radius, actions);
+        }
     }
     // A stretched grid with a third dimension can be a shell too.
     if m.spec.kind == firstlook_core::mesh::MeshKind::Wrapped
@@ -366,6 +385,54 @@ fn mesh_controls(
 }
 
 /// A third dimension longer than one is needed for a volume.
+/// The planet radius the file's derived variables use (derivatives,
+/// integrals and distances along longitude and latitude), in km.
+fn planet_radius(ui: &mut Ui, radius: Option<(DatasetId, f64)>, actions: &mut Vec<Action>) {
+    let Some((dataset, metres)) = radius else {
+        return;
+    };
+    const EARTH: f64 = firstlook_core::analysis::EARTH_RADIUS_M;
+    let key = egui::Id::unique(("planet_radius", dataset));
+    let now = metres / 1000.0;
+    let mut km = ui.data(|d| d.get_temp::<f64>(key)).unwrap_or(now);
+    ui.horizontal(|ui| {
+        ui.label("Planet radius");
+        let r = ui
+            .add(
+                egui::DragValue::new(&mut km)
+                    .range(1.0..=1.0e6)
+                    .speed(10.0)
+                    .max_decimals(3)
+                    .suffix(" km"),
+            )
+            .on_hover_text("Used by this file's derived variables: derivatives, divergence, vorticity, integrals and section distances along longitude and latitude. Applies to every pane of the file. The Earth's is 6371.229 km.");
+        let editing = r.dragged() || r.has_focus();
+        if editing {
+            ui.data_mut(|d| d.insert_temp(key, km));
+        } else {
+            ui.data_mut(|d| d.remove::<f64>(key));
+            if (km - now).abs() > 1e-9 {
+                actions.push(Action::SetRadius {
+                    dataset,
+                    radius: km * 1000.0,
+                });
+            }
+        }
+        if metres != EARTH
+            && ui
+                .small_button("Earth")
+                .on_hover_text("Back to the Earth's radius, 6371.229 km")
+                .clicked()
+        {
+            ui.data_mut(|d| d.remove::<f64>(key));
+            actions.push(Action::SetRadius {
+                dataset,
+                radius: EARTH,
+            });
+        }
+    });
+}
+
 fn volume_ok(v: &firstlook_core::Variable, x: usize, y: usize) -> bool {
     (0..v.ndim()).any(|d| d != x && d != y && v.dims[d].len > 1)
 }
@@ -392,10 +459,11 @@ fn scene_controls(
     s: &mut ScenePane,
     registry: &ColormapRegistry,
     meta: Option<&firstlook_core::DatasetMeta>,
+    radius: Option<(DatasetId, f64)>,
     actions: &mut Vec<Action>,
 ) {
     let camera_before = s.camera;
-    scene_controls_inner(ui, id, s, registry, meta, actions);
+    scene_controls_inner(ui, id, s, registry, meta, radius, actions);
     // Reset, Centre or typed turn-around values move linked views too.
     if s.link_view && s.camera != camera_before {
         actions.push(Action::SyncCamera(id));
@@ -408,6 +476,7 @@ fn scene_controls_inner(
     s: &mut ScenePane,
     registry: &ColormapRegistry,
     meta: Option<&firstlook_core::DatasetMeta>,
+    radius: Option<(DatasetId, f64)>,
     actions: &mut Vec<Action>,
 ) {
     ui.label(RichText::new(s.var.display_name()).strong().size(14.5));
@@ -432,6 +501,9 @@ fn scene_controls_inner(
         },
         actions,
     );
+    if s.globe {
+        planet_radius(ui, radius, actions);
+    }
     if shell {
         z_levels(ui, id, true, actions, |ui| {
             ui.horizontal(|ui| {
