@@ -1760,7 +1760,10 @@ fn map_info(m: &MapPane, ui: &mut Ui) {
                     if f == 1 {
                         "full resolution".to_string()
                     } else {
-                        format!("level {} (1 pixel ≈ {f}×{f} cells)", m.level)
+                        format!(
+                            "level {} (each value is the mean of {f}×{f} cells)",
+                            m.level
+                        )
                     },
                 );
                 kv(ui, "Overview", format!("level {}", m.overview_level));

@@ -12,6 +12,17 @@ use firstlook_core::stats::quantile_range;
 use firstlook_core::tiles::{PlaneKey, TILE, TileKey, TileStats, level_for, tile_counts};
 use firstlook_render::{Grid2D, HeatmapPaint, HeatmapStyle, TileDraw};
 
+/// The tile level for a view showing `scale` cells per point along x and y.
+/// Levels average the same number of cells along both axes, so the axis with
+/// fewer cells per pixel decides (a stretched axis would otherwise show
+/// blocks several pixels long), but at most 3 levels finer than the other
+/// axis needs (8 times the cells), which bounds what a very stretched view
+/// reads.
+pub(crate) fn view_level(scale: [f64; 2], ppp: f64) -> u32 {
+    let (lo, hi) = (scale[0].min(scale[1]) / ppp, scale[0].max(scale[1]) / ppp);
+    level_for(lo).max(level_for(hi).saturating_sub(3))
+}
+
 /// Tiles of `level` covering source range `[x0, x1) × [y0, y1)`.
 pub(crate) fn tiles_in(
     nx: usize,
@@ -134,7 +145,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
     let (nx, ny) = m.extent();
     let fit = m.fit_view(rect);
     let overview = level_for(fit.scale[0].max(fit.scale[1]) / ppp);
-    let level = level_for(view.scale[0].max(view.scale[1]) / ppp).min(overview);
+    let level = view_level(view.scale, ppp).min(overview);
     m.level = level;
     m.overview_level = overview;
     let tl = mp.to_index(rect.left_top());
@@ -1161,6 +1172,19 @@ pub(crate) fn progress_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stretched_views_keep_the_finer_axis_sharp() {
+        // Same scale on both axes: as before.
+        assert_eq!(view_level([3.0, 3.0], 1.0), 1);
+        assert_eq!(view_level([0.5, 0.5], 1.0), 0);
+        // A wide section (2.5 cells per pixel along x, 0.2 along z): full
+        // resolution, not 2-cell blocks 10 pixels tall along z.
+        assert_eq!(view_level([2.5, 0.2], 1.0), 0);
+        assert_eq!(view_level([0.2, 5.0], 2.0), 0);
+        // Very stretched: at most 3 levels finer than the coarse axis needs.
+        assert_eq!(view_level([64.0, 0.5], 1.0), 3);
+    }
 
     #[test]
     fn tiles_cover_range() {
