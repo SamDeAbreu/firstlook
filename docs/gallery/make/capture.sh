@@ -136,7 +136,8 @@ hurricane() {
 }
 
 # Convection in a spherical shell: the app's orbit export of the cutaway
-# globe (the focused pane), 72 frames of 5°, cut to a swing.
+# globe (the focused pane), 288 frames of 1.25°, cut to a swing. About an
+# hour without a GPU.
 convection() {
   rm -f "$OUT"/*.mp4
   start "$WORK/convection.firstlook" 1600 900
@@ -146,6 +147,11 @@ convection() {
   click 400 201 870      # UI position: File → View → Export view…
   click 694 112 870      # UI position: Export → Animation
   click 740 234 870      # UI position: Orbit the camera
+  xdotool mousemove 630 261; sleep 2    # UI position: the frame count
+  xdotool click --repeat 2 --delay 80 1; sleep 5
+  # One key at a time: slow frames make a held key repeat.
+  xdotool key ctrl+a; sleep 4; xdotool key BackSpace; sleep 4
+  for k in 2 8 8; do xdotool key "$k"; sleep 4; done
   click 625 312 870      # UI position: Save…
   xdotool mousemove 150 600
   echo "rendering the orbit (each frame waits until drawn; slow without a GPU)…"
@@ -156,12 +162,12 @@ convection() {
   sleep 3
   local all d; all=$(fresh conv-all); d=$(fresh conv)
   ffmpeg -loglevel error -y -i "$(ls "$OUT"/*.mp4 | head -1)" "$all/f%03d.png"
-  # Only the swing where the cut faces you (frames 64-72 and 1-12, about
-  # ±55°), forward then back, so it loops without a jump.
-  local frames=($(seq -f %03g 64 72) $(seq -f %03g 1 12)) i=0 k
+  # Only the swing where the cut faces you (frames 253-288 and 1-45, -45°
+  # to +55°), forward then back, so it loops without a jump.
+  local frames=($(seq -f %03g 253 288) $(seq -f %03g 1 45)) i=0 k
   for ((k = ${#frames[@]} - 2; k >= 1; k--)); do frames+=("${frames[$k]}"); done
   for k in "${frames[@]}"; do cp "$all/f$k.png" "$(printf "$d/f%03d.png" $i)"; i=$((i + 1)); done
-  webp "$d" 10 "scale=720:-1:flags=lanczos" 80 mantle-convection.webp
+  webp "$d" 24 "scale=720:-1:flags=lanczos" 75 mantle-convection.webp
 }
 
 # Turbulence: vorticity and the vorticity gradient FirstLook derives, two
