@@ -38,7 +38,7 @@ jobs:
       - name: Python for the "Copy as Python" tests (Linux)
         if: runner.os == 'Linux'
         # The tests run the scripts FirstLook writes and compare the values.
-        run: python3 -m pip install --user numpy netCDF4 matplotlib
+        run: python3 -m pip install --user numpy netCDF4 matplotlib cmocean
       - name: Test
         run: cargo test --workspace --no-fail-fast
       - name: Remote mode over real SSH (local cluster-like sshd)

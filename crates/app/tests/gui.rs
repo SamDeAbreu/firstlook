@@ -195,7 +195,7 @@ fn a_grid_without_geography_can_be_sliced_as_a_shell() {
 /// Run Python `code` (with netCDF4) when this machine has it; `None` if not.
 fn run_python(code: &str, dir: &Path) -> Option<std::process::Output> {
     let ok = std::process::Command::new("python3")
-        .args(["-c", "import netCDF4, numpy, matplotlib"])
+        .args(["-c", "import netCDF4, numpy, matplotlib, cmocean"])
         .output()
         .is_ok_and(|o| o.status.success());
     if !ok {
