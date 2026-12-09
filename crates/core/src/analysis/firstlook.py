@@ -58,8 +58,8 @@ class Lazy(np.lib.mixins.NDArrayOperatorsMixin):
         self.fl, self.dims, self.fn = fl, tuple(dims), fn
 
     def ev(self, want):
-        """The Field holding at least indices want = {dim: (a, b)} (other dims whole)."""
-        key = (id(self), tuple(sorted(want.items())))
+        """The Field holding at least indices want = {dim: sorted indices} (others whole)."""
+        key = (id(self), tuple(sorted((d, k.tobytes()) for d, k in want.items())))
         if key not in self.fl._memo:
             self.fl._memo[key] = (self, self.fn(want))
         return self.fl._memo[key][1]
@@ -86,8 +86,9 @@ class Lazy(np.lib.mixins.NDArrayOperatorsMixin):
 class FirstLook:
     """Read a netCDF file's variables and compute with them as FirstLook does.
 
-    fl = FirstLook(ds, grid, time=5) works at time step 5 (an index); y=(10, 20)
-    would be indices 10 to 19. Dimensions not named are whole. acc: the accuracy
+    fl = FirstLook(ds, grid, time=5) works at time step 5 (an index); time=(2, 3, 4)
+    or range(2, 10) at those steps (gaps allowed). Dimensions not named are whole.
+    acc: the accuracy
     of derivatives (2: second order). fl.read and the operations only note what
     to compute; fl.at(v, dims) or np.asarray(v) computes it, reading just what
     each operation needs (a derivative's neighbours, all steps for a mean).
@@ -188,7 +189,7 @@ class FirstLook:
                 r = r * self._metric(f, dim, r.ndim, True)
             return Field(r, f.dims, {**f.idx, dim: None})
         return self._lazy(f.dims, run, f, need=lambda w: {
-            **self._drop(w, dim), **({dim: tuple(rng)} if rng is not None else {})})
+            **self._drop(w, dim), **({dim: np.arange(*rng)} if rng is not None else {})})
 
     def mean(self, f, dim, rng=None):
         return self.reduce(f, dim, "mean", rng)
@@ -326,33 +327,31 @@ class FirstLook:
         return np.copysign(np.floor(np.abs(x) + 0.5), x)
 
     def at(self, f, dims=None):
-        """f computed at the steps set here (a dimension at one step is dropped),
-        with its dimensions in the order of dims."""
+        """f computed at the steps set here, with its dimensions in the order of
+        dims. A dimension at one step is dropped, so it need not be listed."""
         if isinstance(f, Lazy):
             self._memo = {}
             try:
-                f = f.ev({d: s if isinstance(s, tuple) else (s, s + 1) for d, s in self.steps.items()})
+                f = f.ev({d: np.atleast_1d(s) for d, s in self.steps.items()})
             finally:
                 self._memo = {}
-        dims = f.dims if dims is None else dims
-        a, key, keep = np.asarray(f), [], []
+        dims = [d for d in (f.dims if dims is None else dims) if not self._one(d)]
+        a, keep, idx = np.asarray(f), [], {}
         for d in f.dims:
             s, k = self.steps.get(d), f.idx[d]
-            if not isinstance(s, (tuple, type(None))) or (k is None and d not in dims):
-                key.append(0 if k is None else int(np.searchsorted(k, s)))
-            elif isinstance(s, tuple) and k is not None:
-                key.append(slice(*(int(i) for i in np.searchsorted(k, s))))
-                keep.append(d)
-            else:
-                key.append(slice(None))
-                keep.append(d)
-        a = a[tuple(key)]
-        order = [d for d in dims if d in keep]
-        a = np.transpose(a, [keep.index(d) for d in order])
+            if self._one(d) or (k is None and d not in dims):
+                a = np.take(a, 0 if k is None else int(np.searchsorted(k, s)), axis=len(keep))
+                continue
+            if d not in dims:
+                raise ValueError(f"{d} has {len(k)} steps here: list it in dims")
+            if s is not None and k is not None:
+                a, k = np.take(a, np.searchsorted(k, s), axis=len(keep)), s
+            keep.append(d)
+            idx[d] = k
+        a = np.transpose(a, [keep.index(d) for d in dims if d in keep])
         n = iter(a.shape)
-        out = [d for d in dims if d in keep or isinstance(self.steps.get(d), (tuple, type(None)))]
-        a = a.reshape([next(n) if d in keep else 1 for d in out])
-        return Field(a, out, {d: f.idx.get(d) for d in out})
+        a = a.reshape([next(n) if d in keep else 1 for d in dims])
+        return Field(a, dims, {d: idx.get(d) for d in dims})
 
     def var(self, fn, dims):
         """fn(fl) indexed like a netCDF4 variable with dimensions dims: v[5, :, 10:20]
@@ -367,10 +366,8 @@ class FirstLook:
                     key = key[:k] + (slice(None),) * (len(dims) - len(key) + 1) + key[k + 1:]
                 at = {}
                 for d, i in zip(dims, key):
-                    if not isinstance(i, slice):
-                        at[d] = int(i)
-                    elif i.start is not None or i.stop is not None:
-                        at[d] = (i.start or 0, i.stop)
+                    if not isinstance(i, slice) or i != slice(None):
+                        at[d] = i
                 g = FirstLook(fl.ds, fl.grid, fl.acc, **at)
                 with np.errstate(all="ignore"), warnings.catch_warnings():
                     warnings.simplefilter("ignore", RuntimeWarning)
@@ -386,39 +383,48 @@ class FirstLook:
 
     @staticmethod
     def _pad(w, pads):
-        return {d: (a - pads[d], None if b is None else b + pads[d]) if d in pads else (a, b)
-                for d, (a, b) in w.items()}
+        """want with h more indices either side of each along the dimensions in pads."""
+        return {d: np.unique(k[:, None] + np.arange(-pads[d], pads[d] + 1)) if d in pads else k
+                for d, k in w.items()}
 
     @staticmethod
     def _drop(w, *dims):
         return {d: r for d, r in w.items() if d not in dims}
 
+    def _one(self, d):
+        return isinstance(self.steps.get(d), (int, np.integer))
+
     def _step(self, d, s):
-        """Step s along d with negative and open ends resolved."""
+        """Step(s) s along d as an index or sorted indices, negatives from the end."""
         n = len(self.grid[d][1]) if d in self.grid else (
             self.ds.dimensions[d].size if d in self.ds.dimensions else None)
-        fix = (lambda i: i + n if n and i < 0 else i)
-        if isinstance(s, tuple):
-            return (fix(s[0] or 0), n if s[1] is None else fix(s[1]))
-        return fix(int(s))
+        if isinstance(s, slice):
+            s = range(*s.indices(n)) if n else range(s.start or 0, s.stop, s.step or 1)
+        if isinstance(s, (int, np.integer)):
+            return int(s) + n if n and s < 0 else int(s)
+        k = np.asarray(list(s), dtype=np.int64)
+        return np.unique(np.where(k < 0, k + (n or 0), k))
 
     def _read(self, v, w):
         key, dims, idx, take = [], [], {}, []
         for d, n in zip(v.dimensions, v.shape):
             k = None
             if n > 1:
-                a, b = w.get(d, (0, n))
-                k = np.arange(a, n if b is None else b)
+                k = w.get(d, np.arange(n))
                 if self.grid.get(d, (0, 0, None))[2] is None:
                     k = k[(k >= 0) & (k < n)]
-                elif len(k) >= n:
+                elif np.unique(k % n).size == n:
                     k = np.arange(n)
+                if k.size == 0:
+                    raise IndexError(f"no step of {d} in 0..{n - 1}")
             dims.append(d)
             idx[d] = k
             if k is None:
                 key.append(slice(None))
-            elif k[0] >= 0 and k[-1] < n:
+            elif k[0] >= 0 and k[-1] < n and k[-1] - k[0] + 1 == k.size:
                 key.append(slice(int(k[0]), int(k[-1]) + 1))
+            elif k[0] >= 0 and k[-1] < n:
+                key.append(k.tolist())
             else:  # around the end of a periodic dimension
                 key.append(slice(None))
                 take.append((len(dims) - 1, k % n))

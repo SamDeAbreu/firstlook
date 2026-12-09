@@ -647,7 +647,7 @@ impl FirstLookApp {
                 .filter_map(|(d, i)| {
                     let v = match i {
                         Idx::At(k) => k.to_string(),
-                        Idx::Range(a, b) => format!("({a}, {b})"),
+                        Idx::Range(a, b) => format!("range({a}, {b})"),
                         Idx::All => return None,
                     };
                     Some(if is_ident(&d.name) {
@@ -684,16 +684,9 @@ impl FirstLookApp {
                 .collect();
             let _ = writeln!(
                 out,
-                "{name} = fl.at({}(fl), {}){region}  # ({}) {}{}, NaN where missing",
+                "{name} = fl.at({}(fl), {}){region}  # {}{}, NaN where missing",
                 code.object,
-                py_tuple(
-                    &m.var
-                        .dims
-                        .iter()
-                        .map(|d| d.name.as_str())
-                        .collect::<Vec<_>>()
-                ),
-                shown.join(", "),
+                py_tuple(&shown),
                 m.var.display_name(),
                 units_of(&m.var)
             );

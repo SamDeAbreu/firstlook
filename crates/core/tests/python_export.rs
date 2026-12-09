@@ -327,6 +327,29 @@ fn python_computes_what_firstlook_does() {
         let want = read(&src, &var.path, &Hyperslab(slab));
         same(name, &got, &want, 0.0);
     }
+    // Several time steps with a gap and a range of longitudes: each step's
+    // derivatives read just its neighbours, and the values still match.
+    let mut py = script(&code, &a, "...");
+    py.truncate(py.rfind("\nout = ").unwrap());
+    py.push_str(
+        "\nfl = FirstLook(ds, grid, time=(3, 1), lon=range(2, 9))\n\
+         out = np.asarray(fl.at(fl.vort(fl.read(\"u\"), fl.read(\"v\")), (\"time\", \"lat\", \"lon\")))\n\
+         print(json.dumps([None if np.isnan(x) else float(x) for x in np.ravel(out)]))\n",
+    );
+    let got = run(&py, &dir, "by_hand_steps");
+    let mut want = Vec::new();
+    for t in [1, 3] {
+        let mut slab: Vec<DimSlice> = vort
+            .shape()
+            .iter()
+            .map(|&k| DimSlice::range(0, k))
+            .collect();
+        slab[0] = DimSlice::index(t);
+        let last = slab.len() - 1;
+        slab[last] = DimSlice::range(2, 9);
+        want.extend(read(&src, &vort.path, &Hyperslab(slab)));
+    }
+    same("by hand: vort at steps", &got, &want, 0.0);
 
     // Another planet: the values follow the radius, and the Python uses it.
     src.set_radius(3_389_500.0).unwrap();
