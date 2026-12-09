@@ -315,6 +315,44 @@ for acc in (2, 4):
 
 ![The four examples on a synthetic box](screenshots/python-examples-box.png)
 
+More on the same box: slices with a derivative along the fixed dimension, column profiles, a vertical integral, a domain mean over time and a Hovmöller diagram.
+
+```python
+t = ds["time"][:]
+
+# 5. Plan view: w at one height, with buoyancy contours.
+fl = FirstLook(ds, grid, time=3, z=25)
+plt.pcolormesh(x, y, fl.at(fl.read("w"), ("y", "x")), cmap="RdBu_r")
+plt.contour(x, y, fl.at(fl.read("b"), ("y", "x")), colors="k")
+
+# 6. An x-z section of dw/dy - dv/dz; y is fixed, and ddy still gets its neighbours.
+fl = FirstLook(ds, grid, time=3, y=16)
+plt.pcolormesh(x, z, fl.at(fl.ddy(fl.read("w")) - fl.ddz(fl.read("v")), ("z", "x")), cmap="PuOr_r")
+
+# 7. N² profiles at one column, at three times.
+fl = FirstLook(ds, grid, time=(0, 4, 8), y=40, x=10)
+N2 = fl.at(fl.ddz(fl.read("b")), ("time", "z"))
+for k, s in enumerate(fl.steps["time"]):
+    plt.plot(N2[k], z, label=f"t = {t[s] / 60:.0f} min")
+
+# 8. A column integral (trapezoids on the stretched z), as a map.
+fl = FirstLook(ds, grid, time=3)
+plt.pcolormesh(x, y, fl.at(fl.reduce(fl.read("w") * fl.read("b"), "z", "integral"), ("y", "x")))
+
+# 9. Domain-mean kinetic energy at every step.
+fl = FirstLook(ds, grid)
+ke = 0.5 * (fl.read("u") ** 2 + fl.read("v") ** 2 + fl.read("w") ** 2)
+for d in ("x", "y", "z"):
+    ke = fl.mean(ke, d)
+plt.plot(t / 60, fl.at(ke, ("time",)))
+
+# 10. A Hovmöller diagram: w along x over time, at one y and height.
+fl = FirstLook(ds, grid, y=16, z=20)
+plt.pcolormesh(x, t / 60, fl.at(fl.read("w"), ("time", "x")), cmap="RdBu_r")
+```
+
+![Six more examples on the box](screenshots/python-examples-box-more.png)
+
 ### Good to know
 
 - Steps are indices, not coordinate values: `lat=60` is the 61st latitude.
