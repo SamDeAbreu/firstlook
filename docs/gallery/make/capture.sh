@@ -167,7 +167,8 @@ convection() {
   local frames=($(seq -f %03g 253 288) $(seq -f %03g 1 45)) i=0 k
   for ((k = ${#frames[@]} - 2; k >= 1; k--)); do frames+=("${frames[$k]}"); done
   for k in "${frames[@]}"; do cp "$all/f$k.png" "$(printf "$d/f%03d.png" $i)"; i=$((i + 1)); done
-  webp "$d" 24 "scale=720:-1:flags=lanczos" 75 mantle-convection.webp
+  # The globe 720 wide on a 960 × 608 canvas, as wide as the others.
+  webp "$d" 24 "scale=720:-1:flags=lanczos,pad=960:608:120:(608-ih)/2:color=0x0c1013" 75 mantle-convection.webp
 }
 
 # Turbulence: vorticity and the vorticity gradient FirstLook derives, two
