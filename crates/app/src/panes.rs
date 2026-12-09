@@ -133,6 +133,10 @@ pub struct MapPane {
     pub level: u32,
     pub overview_level: u32,
     pub tiles_missing: usize,
+    /// Tiles the view needs at its detail level, and the overview's tiles
+    /// in and wanted (for the loading bar).
+    pub tiles_total: usize,
+    pub overview_ready: (usize, usize),
     pub error: Option<String>,
     /// Map projection (geographic longitude/latitude planes only); `None`
     /// shows the grid in index space.
@@ -349,6 +353,8 @@ impl MapPane {
             level: 0,
             overview_level: 0,
             tiles_missing: 0,
+            tiles_total: 0,
+            overview_ready: (0, 0),
             error: None,
             projection: None,
             geo_view: None,

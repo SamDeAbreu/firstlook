@@ -230,6 +230,7 @@ pub fn show(
     }
     planes.push(plane.clone());
     let mut missing = 0;
+    let mut total = 0;
     for p in &planes {
         for l in (level..=overview).rev() {
             let tiles: Vec<(usize, usize)> = if l == overview {
@@ -239,6 +240,9 @@ pub fn show(
             };
             for t in tiles {
                 let k = key(p, l, t);
+                if l == level && p == &plane {
+                    total += 1;
+                }
                 match ctx.store.get(&k) {
                     Some(tile) => {
                         let f = tile.factor as f64;
@@ -266,6 +270,14 @@ pub fn show(
         }
     }
     m.tiles_missing = missing;
+    m.tiles_total = total;
+    m.overview_ready = (
+        overview_tiles
+            .iter()
+            .filter(|t| ctx.store.has(&key(&plane, overview, **t)))
+            .count(),
+        overview_tiles.len(),
+    );
     let painter = ui.painter_at(rect);
     let (wmin, wmax) = view.window(rect);
     // The globe's disc (or the map's outline) under the data, so missing

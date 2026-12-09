@@ -200,10 +200,14 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
     }
     planes.push(plane.clone());
     let mut missing = 0;
+    let mut total = 0;
     for p in &planes {
         for l in (level..=overview).rev() {
             for t in tiles_in(nx, ny, l, vx, vy) {
                 let k = key(p, l, t);
+                if l == level && p == &plane {
+                    total += 1;
+                }
                 match ctx.store.get(&k) {
                     Some(tile) => {
                         let f = tile.factor as f64;
@@ -232,6 +236,14 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
         }
     }
     m.tiles_missing = missing;
+    m.tiles_total = total;
+    m.overview_ready = (
+        overview_tiles
+            .iter()
+            .filter(|t| ctx.store.has(&key(&plane, overview, **t)))
+            .count(),
+        overview_tiles.len(),
+    );
     let painter = ui.painter_at(rect);
     if !draws.is_empty() {
         let style = HeatmapStyle {
@@ -868,8 +880,26 @@ pub(crate) fn status_badge(ui: &Ui, rect: Rect, m: &MapPane, loading_overview: b
         } else {
             format!("Refining · {} tiles", m.tiles_missing)
         };
-        let r = Rect::from_min_size(rect.right_top() + vec2(-170.0, 10.0), vec2(160.0, 24.0));
+        let r = Rect::from_min_size(rect.right_top() + vec2(-170.0, 10.0), vec2(160.0, 30.0));
         painter.rect_filled(r, 6.0, crate::theme::card_fill(dark));
+        // How much is in: the overview's tiles, then the detail's.
+        let (done, all) = if loading_overview {
+            m.overview_ready
+        } else {
+            (m.tiles_total.saturating_sub(m.tiles_missing), m.tiles_total)
+        };
+        let bar = Rect::from_min_size(
+            pos2(r.left() + 10.0, r.bottom() - 7.0),
+            vec2(r.width() - 20.0, 3.0),
+        );
+        progress_bar(
+            &painter,
+            bar,
+            (all > 0).then(|| done as f32 / all as f32),
+            dark,
+            t_now(ui),
+        );
+        let r = Rect::from_min_size(r.min, vec2(r.width(), 24.0));
         let t = ui.input(|i| i.time) as f32;
         let c = pos2(r.left() + 14.0, r.center().y);
         for k in 0..8 {
@@ -1068,6 +1098,50 @@ pub(crate) fn cell_menu(
             m.y_dim,
         );
     });
+}
+
+fn t_now(ui: &Ui) -> f32 {
+    ui.input(|i| i.time) as f32
+}
+
+/// A thin loading bar: filled to `frac`, or a sliding segment when how much
+/// is left is not known.
+pub(crate) fn progress_bar(
+    painter: &egui::Painter,
+    r: Rect,
+    frac: Option<f32>,
+    dark: bool,
+    time: f32,
+) {
+    let track = if dark {
+        Color32::from_white_alpha(28)
+    } else {
+        Color32::from_black_alpha(24)
+    };
+    let fill = if dark {
+        crate::theme::ACCENT_LIGHT
+    } else {
+        crate::theme::ACCENT
+    };
+    let round = r.height() / 2.0;
+    painter.rect_filled(r, round, track);
+    let part = match frac {
+        Some(f) => {
+            let w = r.width() * f.clamp(0.0, 1.0);
+            Rect::from_min_size(r.min, vec2(w.max(r.height()), r.height()))
+        }
+        None => {
+            let w = r.width() * 0.3;
+            let x = (time * 0.8).fract() * (r.width() + w) - w;
+            Rect::from_min_max(
+                pos2((r.left() + x).max(r.left()), r.top()),
+                pos2((r.left() + x + w).min(r.right()), r.bottom()),
+            )
+        }
+    };
+    if part.width() > 0.0 {
+        painter.rect_filled(part, round, fill);
+    }
 }
 
 #[cfg(test)]

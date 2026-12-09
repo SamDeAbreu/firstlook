@@ -1523,6 +1523,7 @@ impl FirstLookApp {
             pane: id,
             keys: vec![key.clone()],
             cancel: cancel.clone(),
+            progress: scene::Progress::new(),
         });
         self.jobs.spawn(move || {
             let t0 = Instant::now();
@@ -1771,13 +1772,15 @@ impl FirstLookApp {
                     s.robust = step.robust;
                     s.data_key = Some(key.clone());
                     s.loading = None;
+                    s.progress = None;
                     s.error = None;
-                } else if self
+                } else if let Some(j) = self
                     .scene_jobs
                     .iter()
-                    .any(|j| j.pane == id && j.keys.contains(&key))
+                    .find(|j| j.pane == id && j.keys.contains(&key))
                 {
                     s.loading = Some(key.clone());
+                    s.progress = Some(j.progress.clone());
                 } else {
                     // Nothing in flight helps: stop this pane's reads.
                     for j in self.scene_jobs.iter().filter(|j| j.pane == id) {
@@ -1888,14 +1891,16 @@ impl FirstLookApp {
             None => vec![s.key_at(&indices)],
         };
         let cancel = CancelToken::new();
+        let progress = scene::Progress::new();
         self.scene_jobs.push(scene::SceneJob {
             pane: id,
             keys: keys.clone(),
             cancel: cancel.clone(),
+            progress: progress.clone(),
         });
         self.jobs.spawn(move || {
             let t0 = Instant::now();
-            let result = scene::load(src.as_ref(), &req, &cancel);
+            let result = scene::load(src.as_ref(), &req, &cancel, &progress);
             if let Ok(steps) = &result {
                 log::info!(
                     "3-D read of {} at {:?}: {} step(s) in {:.2} s",

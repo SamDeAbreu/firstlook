@@ -111,6 +111,31 @@ pub enum SceneData {
     },
 }
 
+/// How far a read has got, in pieces.
+#[derive(Debug)]
+pub struct Progress {
+    pub done: std::sync::atomic::AtomicUsize,
+    pub total: std::sync::atomic::AtomicUsize,
+    pub start: web_time::Instant,
+}
+
+impl Progress {
+    pub fn new() -> Arc<Progress> {
+        Arc::new(Progress {
+            done: 0.into(),
+            total: 0.into(),
+            start: web_time::Instant::now(),
+        })
+    }
+
+    /// The part read, when known.
+    pub fn fraction(&self) -> Option<f32> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let total = self.total.load(Relaxed);
+        (total > 0).then(|| self.done.load(Relaxed) as f32 / total as f32)
+    }
+}
+
 pub struct ScenePane {
     pub dataset: DatasetId,
     pub source_uid: u64,
@@ -146,6 +171,8 @@ pub struct ScenePane {
     /// What `data` shows, and what is being read.
     pub data_key: Option<String>,
     pub loading: Option<String>,
+    /// The read of the step shown next, as it goes.
+    pub progress: Option<Arc<Progress>>,
     pub error: Option<String>,
     pub show_box: bool,
     /// Share the camera with the other 3-D panes that have this on.
@@ -328,6 +355,7 @@ impl ScenePane {
             data: None,
             data_key: None,
             loading: None,
+            progress: None,
             error: None,
             show_box: true,
             link_view: false,
@@ -1116,6 +1144,7 @@ pub struct SceneJob {
     /// The keys it will fill.
     pub keys: Vec<String>,
     pub cancel: CancelToken,
+    pub progress: Arc<Progress>,
 }
 
 /// One step of a scene, read and summarized on a background job.
@@ -1206,10 +1235,71 @@ impl ScenePane {
 
 /// Read and arrange the data for a scene: the requested step, or every
 /// step of `req.around`.
+/// Read `slab` in pieces of whole chunks along its outermost dimension
+/// that has more than one element (so pieces join end to end), counting
+/// them in `progress`; small reads in one piece.
+fn read_in_pieces(
+    src: &dyn DataSource,
+    var: &Variable,
+    slab: &Hyperslab,
+    cancel: &CancelToken,
+    progress: &Progress,
+    split_above: usize,
+) -> Result<Arc<[f32]>, String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    const MAX_PIECES: usize = 16;
+    let total: usize = slab.0.iter().map(|s| s.count).product();
+    let split = slab.0.iter().position(|s| s.count > 1);
+    let pieces = match split {
+        Some(d) if total * 4 > split_above => {
+            let s = &slab.0[d];
+            // Elements along `d` per piece: whole chunks where known.
+            let chunk = var
+                .storage
+                .chunks
+                .as_ref()
+                .and_then(|c| c.get(d).copied())
+                .unwrap_or(1)
+                .max(1);
+            let per_chunk = chunk.div_ceil(s.stride.max(1)).max(1);
+            let want = s.count.div_ceil(MAX_PIECES).max(1);
+            let per = want.div_ceil(per_chunk) * per_chunk;
+            (0..s.count)
+                .step_by(per)
+                .map(|k| {
+                    let mut p = slab.clone();
+                    p.0[d] = DimSlice {
+                        start: s.start + k * s.stride,
+                        count: per.min(s.count - k),
+                        stride: s.stride,
+                    };
+                    p
+                })
+                .collect()
+        }
+        _ => vec![slab.clone()],
+    };
+    progress.total.store(pieces.len(), Relaxed);
+    if pieces.len() == 1 {
+        let arr = read_display_f32(src, var, slab, cancel).map_err(|e| e.to_string())?;
+        progress.done.store(1, Relaxed);
+        return Ok(arr.data);
+    }
+    let mut out = Vec::with_capacity(total);
+    for p in &pieces {
+        cancel.check().map_err(|e| e.to_string())?;
+        let arr = read_display_f32(src, var, p, cancel).map_err(|e| e.to_string())?;
+        out.extend_from_slice(&arr.data);
+        progress.done.fetch_add(1, Relaxed);
+    }
+    Ok(out.into())
+}
+
 pub fn load(
     src: &dyn DataSource,
     req: &SceneRequest,
     cancel: &CancelToken,
+    progress: &Progress,
 ) -> Result<Vec<SceneStep>, String> {
     match req.kind {
         SceneKind::Points => {
@@ -1259,7 +1349,7 @@ pub fn load(
                     })
                     .collect(),
             );
-            let arr = read_display_f32(src, &req.var, &slab, cancel).map_err(|e| e.to_string())?;
+            let data = read_in_pieces(src, &req.var, &slab, cancel, progress, 8 << 20)?;
             let counts: Vec<usize> = slab.0.iter().map(|s| s.count).collect();
             // Output order: outermost first — (y, x) for surfaces, (z, y, x)
             // for volumes — after the steps of `around`, if any.
@@ -1276,7 +1366,7 @@ pub fn load(
                 }
                 None => (1, 0),
             };
-            let all = arrange(arr.data, &counts, &order, &flips);
+            let all = arrange(data, &counts, &order, &flips);
             let per = all.len() / steps.max(1);
             let n = |d: usize| counts[d] as u32;
             let mut out = Vec::with_capacity(steps);
@@ -1668,7 +1758,13 @@ mod tests {
     #[test]
     fn reads_one_step_or_a_chunk_of_steps() {
         let src = volume_source();
-        let one = load(&src, &volume_request(&src, None), &CancelToken::new()).unwrap();
+        let one = load(
+            &src,
+            &volume_request(&src, None),
+            &CancelToken::new(),
+            &Progress::new(),
+        )
+        .unwrap();
         assert_eq!(one.len(), 1);
         let v = voxels(&one[0]);
         assert_eq!((v[0], v[v.len() - 1]), (1000.0, 1123.0));
@@ -1679,6 +1775,7 @@ mod tests {
             &src,
             &volume_request(&src, Some((0, 1, 2))),
             &CancelToken::new(),
+            &Progress::new(),
         )
         .unwrap();
         assert_eq!(two.iter().map(|s| s.step).collect::<Vec<_>>(), vec![1, 2]);
@@ -1688,6 +1785,47 @@ mod tests {
             (w[0], w[1], w[4], w[12], w[w.len() - 1]),
             (2000.0, 2001.0, 2010.0, 2100.0, 2123.0)
         );
+    }
+
+    #[test]
+    fn reads_in_pieces_of_whole_chunks() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let src = volume_source();
+        let mut var = src.metadata().variable("/v").unwrap().clone();
+        let slab = Hyperslab(vec![
+            DimSlice::index(1),
+            DimSlice {
+                start: 0,
+                count: 2,
+                stride: 1,
+            },
+            DimSlice {
+                start: 0,
+                count: 3,
+                stride: 1,
+            },
+            DimSlice {
+                start: 0,
+                count: 4,
+                stride: 1,
+            },
+        ]);
+        let cancel = CancelToken::new();
+        let whole = read_display_f32(&src, &var, &slab, &cancel).unwrap().data;
+        // Small: one piece.
+        let p = Progress::new();
+        let one = read_in_pieces(&src, &var, &slab, &cancel, &p, 1 << 20).unwrap();
+        assert_eq!((&one[..], p.fraction()), (&whole[..], Some(1.0)));
+        // Split along z, one level a piece.
+        let p = Progress::new();
+        let two = read_in_pieces(&src, &var, &slab, &cancel, &p, 0).unwrap();
+        assert_eq!(&two[..], &whole[..]);
+        assert_eq!(p.total.load(Relaxed), 2);
+        // z in chunks of 2: whole chunks, so one piece.
+        var.storage.chunks = Some(vec![1, 2, 3, 4]);
+        let p = Progress::new();
+        let all = read_in_pieces(&src, &var, &slab, &cancel, &p, 0).unwrap();
+        assert_eq!((&all[..], p.total.load(Relaxed)), (&whole[..], 1));
     }
 
     #[test]
@@ -1747,6 +1885,7 @@ mod tests {
             &src,
             &volume_request(&src, Some((0, 0, 3))),
             &CancelToken::new(),
+            &Progress::new(),
         )
         .unwrap();
         let bytes = steps[0].bytes();

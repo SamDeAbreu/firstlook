@@ -304,13 +304,33 @@ pub fn show(ctx: &mut PaneCtx, s: &mut ScenePane, ui: &mut Ui) {
         None
     };
     if let Some((m, c)) = msg {
-        painter.text(
+        let text = painter.text(
             rect.left_top() + vec2(12.0, 12.0),
             Align2::LEFT_TOP,
             m,
             FontId::proportional(13.0),
             c,
         );
+        // A bar under the text once the read takes a while.
+        if s.error.is_none()
+            && s.loading.is_some()
+            && let Some(p) = &s.progress
+            && p.start.elapsed().as_secs_f32() > 0.4
+        {
+            let frac = p.fraction();
+            let w = text.width().max(140.0);
+            let bar = Rect::from_min_size(text.left_bottom() + vec2(0.0, 6.0), vec2(w, 3.0));
+            super::map_view::progress_bar(&painter, bar, frac, dark, ui.input(|i| i.time) as f32);
+            if let Some(f) = frac {
+                painter.text(
+                    pos2(bar.right() + 6.0, bar.center().y),
+                    Align2::LEFT_CENTER,
+                    format!("{:.0}%", f * 100.0),
+                    FontId::proportional(11.0),
+                    ui.visuals().weak_text_color(),
+                );
+            }
+        }
     }
     if s.link_view && s.camera != camera_before {
         ctx.actions.push(Action::SyncCamera(ctx.id));
