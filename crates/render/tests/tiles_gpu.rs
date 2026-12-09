@@ -195,6 +195,14 @@ fn paint(
     }
 }
 
+/// Whether pixel `i`'s centre is within rounding of a cell's edge.
+fn on_edge(view: ([f32; 2], [f32; 2]), i: usize) -> bool {
+    let (px, py) = ((i % W as usize) as f64 + 0.5, (i / W as usize) as f64 + 0.5);
+    let at = |a: f32, b: f32, p: f64, n: u32| a as f64 + (b as f64 - a as f64) * p / n as f64;
+    let near = |x: f64| (x - x.round()).abs() < 1e-3;
+    near(at(view.0[0], view.1[0], px, W)) || near(at(view.0[1], view.1[1], py, H))
+}
+
 #[test]
 fn tiles_draw_like_one_tile() {
     let Some(mut g) = gpu() else {
@@ -235,10 +243,22 @@ fn tiles_draw_like_one_tile() {
                     "view {vi} (smooth {smooth}) in {t}-cell tiles: pixels left out"
                 );
                 // Each cell as in one tile (smoothing differs within half
-                // a cell of a tile's edge, which cannot see its neighbour).
+                // a cell of a tile's edge, which cannot see its neighbour),
+                // but for pixels whose centre is on a cell's edge, where
+                // GPUs round to either side.
                 if !smooth {
-                    let diff = one.iter().zip(&many).filter(|(a, b)| a != b).count();
-                    assert_eq!(diff, 0, "view {vi} in {t}-cell tiles: {diff} pixels differ");
+                    let diff: Vec<usize> = (0..one.len()).filter(|&i| one[i] != many[i]).collect();
+                    let far: Vec<_> = diff.iter().filter(|&&i| !on_edge(*v, i)).collect();
+                    assert!(
+                        far.is_empty(),
+                        "view {vi} in {t}-cell tiles: {} pixels differ away from cell edges",
+                        far.len()
+                    );
+                    assert!(
+                        diff.len() < 100,
+                        "view {vi} in {t}-cell tiles: {} pixels differ",
+                        diff.len()
+                    );
                 }
             }
         }

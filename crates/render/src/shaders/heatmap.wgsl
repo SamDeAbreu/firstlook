@@ -186,10 +186,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
         idx = (src - u.tile_origin) / u.tile_factor;
     }
-    if (idx.x < 0.0 || idx.y < 0.0 || idx.x >= u.data_size.x || idx.y >= u.data_size.y
-        || idx.x >= u.clip_max.x || idx.y >= u.clip_max.y) {
+    // Tiles reach a hair past their edges (the rounding of the index, which
+    // differs from tile to tile), so a pixel on the seam between two tiles is
+    // drawn by one of them and never left out.
+    let ext = min(u.data_size, u.clip_max);
+    let span = abs(u.view_max - u.view_min);
+    let eps = 4.0e-7 * max(ext.x, ext.y) + 1.0e-5 * max(span.x, span.y);
+    if (u.proj > 0u) {
+        if (idx.x < 0.0 || idx.y < 0.0 || idx.x >= ext.x || idx.y >= ext.y) {
+            discard;
+        }
+    } else if (idx.x < -eps || idx.y < -eps || idx.x >= ext.x + eps || idx.y >= ext.y + eps) {
         discard;
     }
+    idx = clamp(idx, vec2<f32>(0.0), ext - 1.0e-3);
     var v: f32;
     if ((u.flags & 4u) != 0u) {
         v = sample_smooth(idx);
