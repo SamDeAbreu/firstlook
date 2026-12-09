@@ -496,3 +496,53 @@ fn the_planet_radius_is_set_on_the_globe_and_derived_values_follow() {
     // The Earth button goes back.
     assert!(has(&h, "Earth"));
 }
+
+#[test]
+fn removing_then_defining_a_name_again_shows_the_new_values() {
+    let mut h = app(vec![data("cf_basic.nc")]);
+    wait(&mut h, "the map", |h| h.state().focused_id().is_some());
+    let first = h.state().focused_id().unwrap();
+    let p1 = h.state_mut().define_formula("x = sst * 2").unwrap();
+    wait(&mut h, "the derived map", |h| {
+        h.state().focused_id().is_some_and(|p| p != first)
+    });
+    let pane = h.state().focused_id().unwrap();
+    let tile = |h: &mut Harness<'_, FirstLookApp>, p| h.state_mut().overview_tile(p);
+    let start = Instant::now();
+    while tile(&mut h, pane).is_none() {
+        assert!(start.elapsed() < Duration::from_secs(30), "no tile");
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let a = tile(&mut h, pane).unwrap();
+    h.state_mut().remove_derived_now(&p1).unwrap();
+    for _ in 0..5 {
+        h.step();
+    }
+    let p2 = h.state_mut().define_formula("x = sst * 3").unwrap();
+    assert_eq!(p1, p2);
+    wait(&mut h, "the new map", |h| {
+        h.state()
+            .focused_id()
+            .is_some_and(|p| p != pane && p != first)
+    });
+    let pane2 = h.state().focused_id().unwrap();
+    let start = Instant::now();
+    while tile(&mut h, pane2).is_none() {
+        assert!(start.elapsed() < Duration::from_secs(30), "no new tile");
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let b = tile(&mut h, pane2).unwrap();
+    let (i, va) = a
+        .iter()
+        .enumerate()
+        .find(|(_, v)| v.is_finite() && **v != 0.0)
+        .unwrap();
+    assert!(
+        (b[i] / va - 1.5).abs() < 1e-4,
+        "old values shown: {} then {}",
+        va,
+        b[i]
+    );
+}

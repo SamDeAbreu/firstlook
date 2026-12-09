@@ -7,9 +7,10 @@
 //! values in files whose units differ (`days since 2000-01-01` in one,
 //! `days since 2001-01-01` in the next) are converted to the first file's.
 
+use crate::cf::Decoder;
 use crate::cf::time::CfTime;
 use crate::error::{Error, Result};
-use crate::model::{DatasetMeta, Group, Variable};
+use crate::model::{DType, DatasetMeta, Group, Variable};
 use crate::selection::{DimSlice, Hyperslab};
 use crate::source::{CancelToken, DataSource, Location, NdArray, SharedSource, next_uid};
 use std::collections::HashMap;
@@ -131,6 +132,28 @@ pub struct MultiSource {
     /// Time variables whose units differ between files: per file, how to
     /// convert (`None` where they match the first file's).
     time_fix: HashMap<String, Vec<Option<TimeFix>>>,
+    /// Variables packed differently between files (scale, offset, fill or
+    /// valid range): decoded per file, served unpacked.
+    decoders: HashMap<String, Vec<Decoder>>,
+}
+
+/// Attributes that say how stored values are packed or masked.
+const PACKING: [&str; 8] = [
+    "scale_factor",
+    "add_offset",
+    "_FillValue",
+    "missing_value",
+    "valid_range",
+    "valid_min",
+    "valid_max",
+    "_Unsigned",
+];
+
+fn var_mut<'g>(g: &'g mut Group, path: &str) -> Option<&'g mut Variable> {
+    if let Some(i) = g.variables.iter().position(|v| v.path == path) {
+        return g.variables.get_mut(i);
+    }
+    g.groups.iter_mut().find_map(|c| var_mut(c, path))
 }
 
 /// The dimension to join along: the record (unlimited) dimension, else one
@@ -204,6 +227,8 @@ impl MultiSource {
             }
         }
         let mut time_fix: HashMap<String, Vec<Option<TimeFix>>> = HashMap::new();
+        let mut decoders: HashMap<String, Vec<Decoder>> = HashMap::new();
+        let mut part_decoders: HashMap<String, Vec<Decoder>> = HashMap::new();
         for (i, p) in parts.iter().enumerate() {
             let m = p.metadata();
             let name = p.location().file_name();
@@ -227,6 +252,10 @@ impl MultiSource {
                         "{path} in {name} is on a different grid than in the first file"
                     )));
                 }
+                part_decoders
+                    .entry(path.clone())
+                    .or_default()
+                    .push(Decoder::for_variable(got));
                 if let (Some(from), Some(to)) = (time_of(got), time_of(want))
                     && from != to
                 {
@@ -240,6 +269,24 @@ impl MultiSource {
         let total = *starts.last().unwrap_or(&0);
         let mut meta = (*first).clone();
         set_len(&mut meta.root, &dim, total);
+        // Files packed differently are each decoded with their own
+        // attributes (else all would be decoded with the first file's).
+        for (path, ds) in part_decoders {
+            if ds.iter().all(|d| *d == ds[0]) {
+                continue;
+            }
+            if let Some(v) = var_mut(&mut meta.root, &path) {
+                v.attrs.retain(|a| !PACKING.contains(&a.name.as_str()));
+                v.attrs.push(crate::model::Attribute {
+                    name: "_FillValue".into(),
+                    value: crate::model::AttrValue::Floats(vec![f64::NAN]),
+                });
+                if v.dtype != DType::F64 {
+                    v.dtype = DType::F32;
+                }
+            }
+            decoders.insert(path, ds);
+        }
         meta.title = format!("{} ({} files)", location.file_name(), parts.len());
         Ok(MultiSource {
             location,
@@ -249,6 +296,7 @@ impl MultiSource {
             starts,
             joined,
             time_fix,
+            decoders,
         })
     }
 
@@ -266,6 +314,7 @@ impl MultiSource {
         cancel: &CancelToken,
         read: impl Fn(&SharedSource, &Hyperslab) -> Result<NdArray<T>>,
         fix: impl Fn(T, &TimeFix) -> T,
+        decode: impl Fn(&Decoder, &mut [T]),
     ) -> Result<NdArray<T>> {
         let Some(&axis) = self.joined.get(var) else {
             return read(&self.parts[0], slab);
@@ -298,11 +347,17 @@ impl MultiSource {
             i += n;
         }
         let fixes = self.time_fix.get(var);
+        let decs = self.decoders.get(var);
         let mut arrays = Vec::with_capacity(pieces.len());
         for (f, d) in &pieces {
             let mut s = slab.clone();
             s.0[axis] = *d;
             let mut a = read(&self.parts[*f], &s)?;
+            if let Some(d) = decs.map(|x| &x[*f]) {
+                let mut data = a.data.to_vec();
+                decode(d, &mut data);
+                a = NdArray::new(a.shape, data);
+            }
             if let Some(tf) = fixes.and_then(|x| x[*f].as_ref()) {
                 let data: Vec<T> = a.data.iter().map(|&v| fix(v, tf)).collect();
                 a = NdArray::new(a.shape, data);
@@ -343,6 +398,7 @@ impl DataSource for MultiSource {
             cancel,
             |p, s| p.read_f32(var, s, cancel),
             |v, f| f.apply(v as f64) as f32,
+            |d, x| d.apply_f32(x),
         )
     }
     fn read_f64(&self, var: &str, slab: &Hyperslab, cancel: &CancelToken) -> Result<NdArray<f64>> {
@@ -352,6 +408,7 @@ impl DataSource for MultiSource {
             cancel,
             |p, s| p.read_f64(var, s, cancel),
             |v, f| f.apply(v),
+            |d, x| d.apply_f64(x),
         )
     }
     fn read_strings(&self, var: &str) -> Result<Vec<String>> {
@@ -414,6 +471,93 @@ mod tests {
                 ),
             ],
         ))
+    }
+
+    /// A file of 2 times × 2 points packed with its own scale and offset
+    /// (raw −999 is its fill), all values 290.1 but the last (missing).
+    fn packed(name: &str, scale: f64, offset: f64, fill: bool) -> SharedSource {
+        let raw = ((290.1 - offset) / scale).round();
+        let mut v = vec![raw; 4];
+        if fill {
+            v[3] = -999.0;
+        }
+        Arc::new(MemSource::new(
+            name,
+            vec![
+                (
+                    "time",
+                    vec![("time", 2)],
+                    vec![("units", s("days since 2000-01-01"))],
+                    vec![0.0, 1.0],
+                ),
+                (
+                    "t2m",
+                    vec![("time", 2), ("x", 2)],
+                    vec![
+                        ("scale_factor", AttrValue::Floats(vec![scale])),
+                        ("add_offset", AttrValue::Floats(vec![offset])),
+                        ("_FillValue", AttrValue::Floats(vec![-999.0])),
+                    ],
+                    v,
+                ),
+            ],
+        ))
+    }
+
+    #[test]
+    fn files_packed_differently_are_each_decoded_with_their_own_packing() {
+        let src = MultiSource::new(
+            Location::Local("era_*.nc".into()),
+            vec![
+                packed("a", 0.01, 250.0, false),
+                packed("b", 0.002, 280.0, true),
+            ],
+        )
+        .unwrap();
+        let var = src.metadata().variable("/t2m").unwrap().clone();
+        assert!(var.attr("scale_factor").is_none());
+        let c = CancelToken::new();
+        for slab in [
+            Hyperslab::full(&var.shape()),
+            Hyperslab(vec![
+                DimSlice {
+                    start: 2,
+                    count: 2,
+                    stride: 1,
+                },
+                DimSlice {
+                    start: 0,
+                    count: 2,
+                    stride: 1,
+                },
+            ]),
+        ] {
+            let got = crate::coords::read_decoded_f32(&src, &var, &slab, &c).unwrap();
+            let n = got.data.len();
+            for (i, x) in got.data.iter().enumerate() {
+                if i == n - 1 {
+                    assert!(x.is_nan(), "fill decoded as {x}");
+                } else {
+                    assert!((x - 290.1).abs() < 1e-3, "{i}: {x}");
+                }
+            }
+        }
+        // Files packed alike keep their packing (decoded as before).
+        let same = MultiSource::new(
+            Location::Local("era_*.nc".into()),
+            vec![
+                packed("a", 0.01, 250.0, false),
+                packed("b", 0.01, 250.0, false),
+            ],
+        )
+        .unwrap();
+        assert!(
+            same.metadata()
+                .variable("/t2m")
+                .unwrap()
+                .attr("scale_factor")
+                .is_some()
+        );
     }
 
     #[test]

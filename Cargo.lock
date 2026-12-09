@@ -1856,6 +1856,7 @@ dependencies = [
  "glam",
  "log",
  "naga",
+ "pollster 0.4.0",
  "serde",
  "wgpu",
 ]

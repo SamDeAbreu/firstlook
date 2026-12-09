@@ -200,6 +200,8 @@ pub enum Msg {
     },
     Tile {
         key: TileKey,
+        /// The request (see [`tilestore::TileStore::start`]).
+        id: u64,
         result: Result<(Tile, f64), String>,
     },
     /// A grid's geometry (shared by panes of the same grid).
@@ -2278,7 +2280,7 @@ impl FirstLookApp {
             let Some(var) = meta.variable(&r.key.plane.var).cloned() else {
                 continue;
             };
-            let cancel = self.store.start(r.key.clone());
+            let (cancel, id) = self.store.start(r.key.clone());
             let blocks = self.store.blocks.clone();
             let key = r.key;
             slots -= 1;
@@ -2288,6 +2290,7 @@ impl FirstLookApp {
                     Err(e) if e.is_cancelled() => None,
                     result => Some(Msg::Tile {
                         key: key.clone(),
+                        id,
                         result: result
                             .map(|t| (t, t0.elapsed().as_secs_f64() * 1000.0))
                             .map_err(|e| e.to_string()),
@@ -2389,7 +2392,10 @@ impl FirstLookApp {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 Msg::Dir { conn, result } => self.on_dir(conn, result),
-                Msg::Tile { key, result } => match result {
+                Msg::Tile { key, id, result } => match result {
+                    // A request dropped meanwhile (its variable redefined):
+                    // its values may be out of date.
+                    _ if self.store.take_stale(id) => {}
                     Ok((tile, ms)) => {
                         // The slice reads again (e.g. after a reconnect):
                         // drop the old failure message.
@@ -2400,10 +2406,10 @@ impl FirstLookApp {
                                 m.error = None;
                             }
                         }
-                        self.store.insert(tile, ms)
+                        self.store.insert(tile, ms, id);
                     }
                     Err(e) => {
-                        self.store.failed(&key);
+                        self.store.failed(&key, id);
                         for en in self.panes.values_mut() {
                             if let Pane::Map(m) = &mut en.pane
                                 && m.plane() == key.plane

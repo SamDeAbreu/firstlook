@@ -15,6 +15,9 @@ use web_time::Instant;
 pub const TILE_CACHE_BYTES: usize = 384 << 20;
 
 pub struct PendingTile {
+    /// Which request this is: a result is kept only for the request still
+    /// pending (not one dropped, say because its variable was redefined).
+    pub id: u64,
     pub cancel: CancelToken,
     pub wanted: u64,
     pub started: Instant,
@@ -37,6 +40,10 @@ pub struct TileStore {
     pub max_in_flight: usize,
     pub tiles_loaded: u64,
     pub tile_ms_total: f64,
+    next_id: u64,
+    /// Requests dropped because their variable changed: their results are
+    /// out of date.
+    stale: std::collections::HashSet<u64>,
 }
 
 impl TileStore {
@@ -49,6 +56,8 @@ impl TileStore {
             max_in_flight: 4,
             tiles_loaded: 0,
             tile_ms_total: 0.0,
+            next_id: 0,
+            stale: Default::default(),
         }
     }
 
@@ -64,16 +73,28 @@ impl TileStore {
         self.tiles.contains(k)
     }
 
-    pub fn insert(&mut self, tile: Tile, ms: f64) {
-        self.pending.remove(&tile.key);
+    /// Whether request `id` was dropped because its variable changed (and
+    /// forget it: each result arrives once).
+    pub fn take_stale(&mut self, id: u64) -> bool {
+        self.stale.remove(&id)
+    }
+
+    /// Keep the tile request `id` read.
+    pub fn insert(&mut self, tile: Tile, ms: f64, id: u64) {
+        if self.pending.get(&tile.key).is_some_and(|p| p.id == id) {
+            self.pending.remove(&tile.key);
+        }
         self.tiles_loaded += 1;
         self.tile_ms_total += ms;
         let bytes = tile.bytes();
         self.tiles.insert(tile.key.clone(), Arc::new(tile), bytes);
     }
 
-    pub fn failed(&mut self, k: &TileKey) {
-        self.pending.remove(k);
+    /// Request `id` failed.
+    pub fn failed(&mut self, k: &TileKey, id: u64) {
+        if self.pending.get(k).is_some_and(|p| p.id == id) {
+            self.pending.remove(k);
+        }
     }
 
     /// Mark a pending tile as still wanted. Returns true when the tile is
@@ -89,17 +110,21 @@ impl TileStore {
         true
     }
 
-    pub fn start(&mut self, k: TileKey) -> CancelToken {
+    /// Start a request: its cancel token and id.
+    pub fn start(&mut self, k: TileKey) -> (CancelToken, u64) {
         let cancel = CancelToken::new();
+        self.next_id += 1;
+        let id = self.next_id;
         self.pending.insert(
             k,
             PendingTile {
+                id,
                 cancel: cancel.clone(),
                 wanted: self.frame,
                 started: Instant::now(),
             },
         );
-        cancel
+        (cancel, id)
     }
 
     pub fn free_slots(&self) -> usize {
@@ -138,6 +163,7 @@ impl TileStore {
             let stale = k.plane.source == uid && paths.iter().any(|x| *x == *k.plane.var);
             if stale {
                 p.cancel.cancel();
+                self.stale.insert(p.id);
             }
             !stale
         });
@@ -165,6 +191,11 @@ impl TileStore {
 /// Bumped when variables get new values under the same path (a derived
 /// variable redefined), so textures of their old tiles are not reused.
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Changes whenever variables get new values under the same path.
+pub fn generation() -> u64 {
+    GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub fn gpu_id(k: &TileKey) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();

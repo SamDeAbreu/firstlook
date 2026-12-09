@@ -752,6 +752,8 @@ impl FirstLookApp {
             );
             return;
         }
+        // Cached 3-D and mesh steps hold values for the old radius.
+        self.refresh_meta(dataset);
         let Some(ds) = self.dataset(dataset) else {
             return;
         };
@@ -829,6 +831,11 @@ impl FirstLookApp {
     ) {
         match result {
             Ok(()) => {
+                // Its tiles go too: a variable defined again under this
+                // name must not show them.
+                if let Some(uid) = self.dataset(dataset).map(|d| d.source.uid()) {
+                    self.store.drop_vars(uid, &[path.to_string()]);
+                }
                 self.refresh_meta(dataset);
                 // Panes showing it close; overlays and line series of it go.
                 use crate::panes::Pane;

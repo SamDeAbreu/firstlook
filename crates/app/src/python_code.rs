@@ -510,6 +510,33 @@ impl FirstLookApp {
         Ok(path)
     }
 
+    /// Remove a derived variable of the first open file at once, as the
+    /// Data panel does (for tests).
+    #[doc(hidden)]
+    pub fn remove_derived_now(&mut self, path: &str) -> Result<(), String> {
+        let ds = self.datasets.first().ok_or("no file is open")?;
+        let (id, source) = (ds.id, ds.source.clone());
+        let r = source.remove_derived(path).map_err(|e| e.to_string());
+        self.on_removed(id, path, r.clone());
+        r
+    }
+
+    /// The values of the first overview tile of a map pane, once loaded
+    /// (for tests).
+    #[doc(hidden)]
+    pub fn overview_tile(&mut self, id: PaneId) -> Option<Vec<f32>> {
+        let Some(Pane::Map(m)) = self.panes.get(&id).map(|e| &e.pane) else {
+            return None;
+        };
+        let k = firstlook_core::tiles::TileKey {
+            plane: m.plane(),
+            level: m.overview_level,
+            tx: 0,
+            ty: 0,
+        };
+        self.store.get(&k).map(|t| t.data.to_vec())
+    }
+
     /// The notices on screen (for tests).
     #[doc(hidden)]
     pub fn notice_texts(&self) -> Vec<String> {

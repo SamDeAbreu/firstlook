@@ -1011,7 +1011,21 @@ pub(crate) fn update_stats(
     overview_tiles: &[(usize, usize)],
     overview_done: bool,
 ) {
-    if overview_done || m.shown_plane.is_none() {
+    // Only when the overview tiles change: copying them and finding the
+    // robust range of millions of values every frame is slow.
+    let loaded = overview_tiles
+        .iter()
+        .filter(|t| ctx.store.has(&key(plane, overview, **t)))
+        .count();
+    let from = Some((
+        plane.clone(),
+        overview,
+        loaded,
+        crate::tilestore::generation(),
+    ));
+    let same = m.stats_from == from && m.shown_plane.is_some();
+    if !same && (overview_done || m.shown_plane.is_none()) {
+        m.stats_from = from;
         let mut st = TileStats::default();
         let mut sample: Vec<f32> = Vec::new();
         for t in overview_tiles {

@@ -164,7 +164,7 @@ impl HeatmapRenderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
@@ -670,7 +670,7 @@ impl egui_wgpu::CallbackTrait for HeatmapPaint {
             };
             pass.set_bind_group(0, &r.shared_bind, &[slot * SLOT as u32]);
             pass.set_bind_group(1, &tex.bind_group, &[]);
-            pass.draw(0..3, 0..1);
+            pass.draw(0..6, 0..1);
         }
     }
 }

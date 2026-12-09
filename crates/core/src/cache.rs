@@ -116,10 +116,15 @@ pub struct CacheStats {
     pub bytes_read: u64,
 }
 
+/// Values, keys being loaded, keys being loaded whose result is stale.
+type Slots<K, V> = (ByteLru<K, V>, HashSet<K>, HashSet<K>);
+
 /// A thread-safe LRU that loads missing values once even when several
 /// threads ask for the same key at the same time.
 pub struct LoadingCache<K, V> {
-    inner: Mutex<(ByteLru<K, V>, HashSet<K>)>,
+    /// Values, keys being loaded, and keys being loaded whose result is
+    /// out of date (dropped while loading): not kept when they arrive.
+    inner: Mutex<Slots<K, V>>,
     ready: Condvar,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -129,7 +134,7 @@ pub struct LoadingCache<K, V> {
 impl<K: Hash + Eq + Clone, V: Clone> LoadingCache<K, V> {
     pub fn new(budget: usize) -> Self {
         LoadingCache {
-            inner: Mutex::new((ByteLru::new(budget), HashSet::new())),
+            inner: Mutex::new((ByteLru::new(budget), HashSet::new(), HashSet::new())),
             ready: Condvar::new(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -170,10 +175,13 @@ impl<K: Hash + Eq + Clone, V: Clone> LoadingCache<K, V> {
         let result = load();
         let mut g = self.inner.lock();
         g.1.remove(k);
+        let stale = g.2.remove(k);
         let out = match result {
             Ok((v, bytes)) => {
                 self.bytes_read.fetch_add(bytes as u64, Ordering::Relaxed);
-                g.0.insert(k.clone(), v.clone(), bytes);
+                if !stale {
+                    g.0.insert(k.clone(), v.clone(), bytes);
+                }
                 Ok(v)
             }
             Err(e) => Err(e),
@@ -187,12 +195,21 @@ impl<K: Hash + Eq + Clone, V: Clone> LoadingCache<K, V> {
         self.inner.lock().0.set_budget(bytes);
     }
 
+    /// Drop every value; ones being loaded are not kept when they arrive.
     pub fn clear(&self) {
-        self.inner.lock().0.clear();
+        let mut g = self.inner.lock();
+        g.0.clear();
+        let loading: Vec<K> = g.1.iter().cloned().collect();
+        g.2.extend(loading);
     }
 
-    pub fn retain(&self, keep: impl FnMut(&K) -> bool) {
-        self.inner.lock().0.retain(keep);
+    /// Keep only the values `keep` says; ones being loaded that it drops
+    /// are not kept when they arrive (they may be out of date).
+    pub fn retain(&self, mut keep: impl FnMut(&K) -> bool) {
+        let mut g = self.inner.lock();
+        g.0.retain(&mut keep);
+        let doomed: Vec<K> = g.1.iter().filter(|k| !keep(k)).cloned().collect();
+        g.2.extend(doomed);
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -214,6 +231,31 @@ pub type Shared<K, V> = Arc<LoadingCache<K, V>>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_dropped_while_loading_is_not_kept() {
+        let c = std::sync::Arc::new(LoadingCache::<u32, u32>::new(1 << 20));
+        let (started, go) = (
+            std::sync::Arc::new(std::sync::Barrier::new(2)),
+            std::sync::Arc::new(std::sync::Barrier::new(2)),
+        );
+        let (c2, s2, g2) = (c.clone(), started.clone(), go.clone());
+        let old = std::thread::spawn(move || {
+            c2.get_or_load(&1, || {
+                s2.wait();
+                g2.wait();
+                Ok::<_, ()>((2, 4))
+            })
+        });
+        started.wait();
+        // Redefined while the old value loads.
+        c.retain(|k| *k != 1);
+        go.wait();
+        assert_eq!(old.join().unwrap(), Ok(2));
+        assert_eq!(c.get(&1), None, "the old value was kept");
+        assert_eq!(c.get_or_load(&1, || Ok::<_, ()>((3, 4))), Ok(3));
+        assert_eq!(c.get(&1), Some(3));
+    }
 
     #[test]
     fn evicts_least_recently_used() {

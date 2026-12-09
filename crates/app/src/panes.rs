@@ -132,6 +132,10 @@ pub struct MapPane {
     /// Detail level drawn last frame and the overview level.
     pub level: u32,
     pub overview_level: u32,
+    /// What the colour statistics were last computed from: plane, overview
+    /// level, overview tiles loaded and tile generation (they are computed
+    /// again only when it changes).
+    pub stats_from: Option<(PlaneKey, u32, usize, u64)>,
     pub tiles_missing: usize,
     /// Tiles the view needs at its detail level, and the overview's tiles
     /// in and wanted (for the loading bar).
@@ -352,6 +356,7 @@ impl MapPane {
             menu_at: None,
             level: 0,
             overview_level: 0,
+            stats_from: None,
             tiles_missing: 0,
             tiles_total: 0,
             overview_ready: (0, 0),

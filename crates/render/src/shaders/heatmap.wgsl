@@ -82,12 +82,31 @@ struct VsOut {
 
 @vertex
 fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
-    // One triangle covering the viewport.
-    let x = f32((i << 1u) & 2u);
-    let y = f32(i & 2u);
     var out: VsOut;
-    out.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
-    out.uv = vec2<f32>(x, y);
+    let span = u.view_max - u.view_min;
+    if (u.proj > 0u || span.x == 0.0 || span.y == 0.0) {
+        // Projected (any tile may reach any pixel): one triangle covering
+        // the viewport; vertices 3 to 5 repeat the last (nothing drawn).
+        let j = min(i, 2u);
+        let x = f32((j << 1u) & 2u);
+        let y = f32(j & 2u);
+        out.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+        out.uv = vec2<f32>(x, y);
+        return out;
+    }
+    // Only the tile's own rectangle (a cell wider on each side, so pixels
+    // on the seam between two tiles are never left out; the fragment shader
+    // discards what is outside the tile), so each tile shades its pixels
+    // and not the whole view.
+    let corner = array<vec2<f32>, 6>(vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
+                                      vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0));
+    let ext = min(u.data_size, u.clip_max);
+    let idx = mix(vec2<f32>(-1.0), ext + 1.0, corner[i]);
+    // Clamped just outside the view, which keeps the positions small when
+    // zoomed far in (the mapping stays the same on both sides).
+    let uv = clamp((idx - u.view_min) / span, vec2<f32>(-0.01), vec2<f32>(1.01));
+    out.pos = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    out.uv = uv;
     return out;
 }
 
