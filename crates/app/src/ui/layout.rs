@@ -38,6 +38,9 @@ pub struct PaneCtx<'a> {
     /// Multiplies line widths and marker sizes (figure panels draw them in
     /// page points, whatever the zoom).
     pub line_scale: f32,
+    /// Screen points per page point in a figure panel (1 elsewhere): sizes
+    /// set in points (vector spacing) follow the page.
+    pub page_scale: f32,
     /// The pane follows linked steps (and moves them).
     pub linked: bool,
     /// The time the linked panes show, for the marker on time series.
@@ -154,6 +157,7 @@ impl Behavior<PaneId> for Shell<'_> {
             exporting: self.exporting,
             print: false,
             line_scale: 1.0,
+            page_scale: 1.0,
             linked,
             time_cursor: self.time_cursor,
             tools: false,

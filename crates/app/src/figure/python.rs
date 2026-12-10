@@ -163,6 +163,8 @@ struct Ctx<'a> {
     images: Vec<(PathBuf, egui::ColorImage)>,
     uses_cartopy: bool,
     coast: bool,
+    /// A map has arrows or streamlines: the sampling helper.
+    vectors: bool,
 }
 
 impl Ctx<'_> {
@@ -248,6 +250,118 @@ impl Ctx<'_> {
     }
 }
 
+/// A map's arrows (quiver) or streamlines (streamplot) from its u and v,
+/// read over the same cells as the plane. `area` is the axes on the page.
+#[allow(clippy::too_many_arguments)]
+fn vectors_code(
+    c: &mut Ctx,
+    prefix: &str,
+    m: &crate::panes::MapPane,
+    vec: &crate::panes::Vectors,
+    source: &SharedSource,
+    cells: ((usize, usize), (usize, usize), usize),
+    (cartopy, geo): (bool, bool),
+    area: Rect,
+) {
+    let ((x0, x1), (y0, y1), stride) = cells;
+    let (un, vn) = (format!("{prefix}_u"), format!("{prefix}_v"));
+    for (name, var) in [(&un, &vec.u), (&vn, &vec.v)] {
+        let Some(key) = m.plane_of(var) else { return };
+        let slab = Hyperslab(
+            (0..var.ndim())
+                .map(|d| {
+                    if d == key.x_dim {
+                        DimSlice::strided(x0, x1, stride)
+                    } else if d == key.y_dim {
+                        DimSlice::strided(y0, y1, stride)
+                    } else {
+                        DimSlice::index(key.fixed[d])
+                    }
+                })
+                .collect(),
+        );
+        let mut attrs = keep(Some(var));
+        attrs.push(attr(
+            "source",
+            &format!(
+                "{} in {}",
+                var.path,
+                crate::view::location_key(source.location())
+            ),
+        ));
+        c.reads.push(PlaneRead {
+            prefix: name.clone(),
+            source: source.clone(),
+            var: var.clone(),
+            slab,
+            x_first: key.x_dim < key.y_dim,
+            attrs,
+        });
+    }
+    let sp = vec.spacing.max(4.0) as f64;
+    let units = vec.u.units().unwrap_or("").to_string();
+    let (w, h) = (area.width() as f64, area.height() as f64);
+    c.vectors = true;
+    c.line(format!(
+        "x, y, u, v = (data[k].values for k in (\"{prefix}_x\", \"{prefix}_y\", \"{un}\", \"{vn}\"))"
+    ));
+    match vec.ref_speed {
+        Some(r) => c.line(format!(
+            "ref = {}  # reference speed: the field's 90th percentile, as FirstLook found it",
+            py_f(r as f64)
+        )),
+        None => c.line("ref = np.nanpercentile(np.hypot(u, v), 90)  # reference speed"),
+    }
+    let lon = if cartopy && geo { "True" } else { "False" };
+    if vec.streamlines {
+        // matplotlib's density 1 is a 30-cell mask across the axes, and its
+        // lines end up about 1.7 cells apart.
+        let (dx, dy) = (w / (18.0 * sp), h / (18.0 * sp));
+        let (nx, ny) = (
+            ((w * 2.0) as usize).clamp(60, 600),
+            ((h * 2.0) as usize).clamp(60, 600),
+        );
+        c.line(format!(
+            "# Streamlines about {} pt apart, thicker where faster (as in FirstLook).",
+            py_f(sp)
+        ));
+        c.line(format!(
+            "gx, gy, gu, gv = on_axes(ax, x, y, u, v, {nx}, {ny}, lon={lon})"
+        ));
+        c.line("lw = 0.7 + 1.1 * np.clip(np.nan_to_num(np.hypot(gu, gv)) / ref, 0, 1.5)");
+        c.line(format!(
+            "st = ax.streamplot(gx, gy, gu, gv, density=({}, {}), color=\"#1a1a1a\", linewidth=lw, arrowsize=0.8)\nst.lines.set_path_effects([withStroke(linewidth=2.2, foreground=\"white\", alpha=0.45)])",
+            py_f((dx * 100.0).round() / 100.0),
+            py_f((dy * 100.0).round() / 100.0),
+        ));
+    } else {
+        // Arrows `spacing` apart, centred on their points; a speed of `ref`
+        // is 0.9 × spacing × length long (FirstLook's scale).
+        let len = sp * 0.9 * vec.scale as f64;
+        let (nx, ny) = (
+            ((w / sp).round() as usize).max(1),
+            ((h / sp).round() as usize).max(1),
+        );
+        c.line(format!(
+            "# Arrows about {} pt apart; a speed of ref is {} pt long.",
+            py_f(sp),
+            py_f(len)
+        ));
+        c.line(format!(
+            "gx, gy, gu, gv = on_axes(ax, x, y, u, v, {nx}, {ny}, lon={lon})"
+        ));
+        c.line(format!(
+            "q = ax.quiver(gx, gy, gu, gv, pivot=\"middle\", color=\"#1a1a1a\", edgecolor=\"white\", linewidth=0.4, units=\"inches\", width=0.9 / 72,\n    headwidth=4, headlength=4.5, headaxislength=4, scale_units=\"inches\", scale=ref / ({} / 72))",
+            py_f(len)
+        ));
+        c.line(format!(
+            "ax.quiverkey(q, 1.0, 1.04, ref, f\"{{ref:.3g}} {}\", labelpos=\"W\", coordinates=\"axes\",\n             fontproperties={{\"size\": {}}})  # the key, above the top right corner",
+            units.replace('"', "'").replace('{', "{{").replace('}', "}}"),
+            py_f(c.fig.style.tick_pt as f64)
+        ));
+    }
+}
+
 /// Prepare the export. `page` is the export pass's layout (points), `img`
 /// its raster of the GPU-drawn data at `ppp` pixels per point.
 pub fn plan(
@@ -278,6 +392,7 @@ pub fn plan(
         images: vec![],
         uses_cartopy: false,
         coast: false,
+        vectors: false,
     };
     let style = &fig.style;
     let order = fig.reading_order();
@@ -510,6 +625,9 @@ fn header(c: &Ctx, fig: &Figure, stem: &str, data_name: &str) -> String {
     );
     h.push_str("from pathlib import Path\n\nimport numpy as np\nimport xarray as xr\nimport matplotlib as mpl\nimport matplotlib.pyplot as plt\n");
     h.push_str("from matplotlib.colors import BoundaryNorm, ListedColormap, LogNorm, Normalize, SymLogNorm\nfrom matplotlib.patches import FancyArrowPatch\n");
+    if c.vectors {
+        h.push_str("from matplotlib.patheffects import withStroke\n");
+    }
     if c.uses_cartopy {
         h.push_str("import cartopy.crs as ccrs\n");
     }
@@ -586,6 +704,11 @@ fn header(c: &Ctx, fig: &Figure, stem: &str, data_name: &str) -> String {
             h,
             "\ndef coastlines(ax, linewidth={}):\n    \"\"\"Natural Earth coastlines, saved with the data (no download needed).\"\"\"\n    lon, lat = data[\"coast_lon\"].values, data[\"coast_lat\"].values\n    breaks = np.flatnonzero(np.isnan(lon))\n    lines = [np.column_stack([lo, la]) for lo, la in zip(np.split(lon, breaks), np.split(lat, breaks))]\n    lines = [ln[~np.isnan(ln[:, 0])] for ln in lines]\n    ax.add_geometries([MultiLineString([ln for ln in lines if len(ln) > 1])], ccrs.PlateCarree(),\n                      facecolor=\"none\", edgecolor=\"#141414\", linewidth=linewidth)\n",
             py_f((0.55 * st.data_line) as f64)
+        );
+    }
+    if c.vectors {
+        h.push_str(
+            "\ndef sample(x, y, f, px, py):\n    \"\"\"f on the grid x, y (1-D, either order) at points px, py: bilinear, NaN outside.\"\"\"\n    def at(c, p):\n        o = np.argsort(c)\n        return np.interp(p, c[o], np.arange(len(c), dtype=float)[o], left=np.nan, right=np.nan)\n    tx, ty = at(x, px), at(y, py)\n    ok = np.isfinite(tx) & np.isfinite(ty)\n    tx, ty = np.where(ok, tx, 0), np.where(ok, ty, 0)\n    i = np.clip(tx.astype(int), 0, max(len(x) - 2, 0))\n    j = np.clip(ty.astype(int), 0, max(len(y) - 2, 0))\n    fx, fy = tx - i, ty - j\n    i1, j1 = np.minimum(i + 1, len(x) - 1), np.minimum(j + 1, len(y) - 1)\n    v = (f[j, i] * (1 - fx) * (1 - fy) + f[j, i1] * fx * (1 - fy)\n         + f[j1, i] * (1 - fx) * fy + f[j1, i1] * fx * fy)\n    return np.where(ok, v, np.nan)\n\n\ndef on_axes(ax, x, y, u, v, nx, ny, lon=False):\n    \"\"\"u and v at the centres of an even nx \u{d7} ny grid over the axes, in the axes' own\n    coordinates and, on a map, directions (eastward/northward turned by the projection).\"\"\"\n    geo = hasattr(ax, \"projection\")\n    if geo:\n        x0, x1, y0, y1 = ax.get_extent()\n    else:\n        (x0, x1), (y0, y1) = sorted(ax.get_xlim()), sorted(ax.get_ylim())\n    gx = x0 + (np.arange(nx) + 0.5) * (x1 - x0) / nx\n    gy = y0 + (np.arange(ny) + 0.5) * (y1 - y0) / ny\n    px, py = np.meshgrid(gx, gy)\n    if geo:\n        ll = ccrs.PlateCarree().transform_points(ax.projection, px, py)\n        px, py = ll[..., 0], ll[..., 1]\n    qx = np.nanmin(x) + (px - np.nanmin(x)) % 360 if lon else px\n    gu, gv = sample(x, y, u, qx, py), sample(x, y, v, qx, py)\n    if geo:\n        ok = np.isfinite(gu) & np.isfinite(gv) & np.isfinite(px) & np.isfinite(py)\n        tu, tv = np.full_like(gu, np.nan), np.full_like(gv, np.nan)\n        if ok.any():\n            tu[ok], tv[ok] = ax.projection.transform_vectors(ccrs.PlateCarree(), px[ok], py[ok], gu[ok], gv[ok])\n        gu, gv = tu, tv\n    return gx, gy, gu, gv\n",
         );
     }
     let _ = writeln!(
@@ -868,6 +991,20 @@ fn panel_code(
                     }
                     title(c);
                 }
+            }
+            if let Some(vec) = m.vectors.as_ref().filter(|v| v.visible) {
+                let cartopy = m.projection.is_some() || (geo && m.coastlines);
+                let area = if m.projection.is_none() { frame } else { data };
+                vectors_code(
+                    c,
+                    prefix,
+                    m,
+                    vec,
+                    &meta.0,
+                    ((x0, x1), (y0, y1), stride),
+                    (cartopy, geo),
+                    area,
+                );
             }
             Ok(Some(mappable))
         }

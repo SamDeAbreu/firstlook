@@ -92,7 +92,9 @@ pub(crate) fn draw(
         }
         None
     };
-    let spacing = vec.spacing.max(8.0);
+    // In a figure panel, sizes are page points (as the export draws them).
+    let k = ctx.page_scale;
+    let spacing = vec.spacing.max(4.0) * k;
     let unit = spacing * 0.9 * vec.scale / reference;
     let streamlines = vec.streamlines;
     let (fg, halo) = if dark {
@@ -153,31 +155,31 @@ pub(crate) fn draw(
         };
         let lines = trace(rect, spacing, &mut flow);
         for line in &lines {
-            let w = 0.7 + 1.1 * (line.speed / reference).clamp(0.0, 1.5);
+            let w = (0.7 + 1.1 * (line.speed / reference).clamp(0.0, 1.5)) * k;
             painter.add(egui::Shape::line(
                 line.points.clone(),
-                Stroke::new(w + 1.6, halo),
+                Stroke::new(w + 1.6 * k, halo),
             ));
             painter.add(egui::Shape::line(line.points.clone(), Stroke::new(w, fg)));
             // Heads along the flow: one per few spacings (one on a short line).
             let n = line.points.len();
             let every = ((spacing * 4.0 / STEP) as usize).max(4);
             let first = if n < every { n / 2 } else { every / 2 };
-            let mut k = first.max(1);
-            while k + 1 < n {
-                let (a, b) = (line.points[k - 1], line.points[k + 1]);
+            let mut at = first.max(1);
+            while at + 1 < n {
+                let (a, b) = (line.points[at - 1], line.points[at + 1]);
                 let d = b - a;
                 if d.length() > 0.0 {
                     head(
                         painter,
-                        line.points[k],
+                        line.points[at],
                         d.normalized(),
-                        3.0 + w * 1.5,
+                        3.0 * k + w * 1.5,
                         fg,
                         halo,
                     );
                 }
-                k += every;
+                at += every;
             }
         }
         return;
@@ -207,16 +209,23 @@ pub(crate) fn draw(
             // The projected direction, at the true speed (as cartopy does).
             let d = east * u + north * v;
             if d.length().is_nan() || d.length() <= 0.0 {
-                painter.circle_filled(p, 1.0, fg);
+                painter.circle_filled(p, k, fg);
                 continue;
             }
             let len = (u.hypot(v) * unit).min(spacing * 2.0);
-            if len < 1.0 {
-                painter.circle_filled(p, 1.0, fg);
+            if len < k {
+                painter.circle_filled(p, k, fg);
                 continue;
             }
             let dir = d.normalized();
-            arrow(painter, p - dir * len * 0.5, p + dir * len * 0.5, fg, halo);
+            arrow(
+                painter,
+                p - dir * len * 0.5,
+                p + dir * len * 0.5,
+                fg,
+                halo,
+                k,
+            );
         }
         y += spacing;
     }
@@ -224,6 +233,7 @@ pub(crate) fn draw(
         painter,
         rect,
         spacing * 0.9 * vec.scale,
+        (k, ctx.print),
         reference,
         vec.u.units().unwrap_or(""),
         dark,
@@ -232,20 +242,20 @@ pub(crate) fn draw(
     );
 }
 
-fn arrow(painter: &Painter, a: Pos2, b: Pos2, fg: Color32, halo: Color32) {
+fn arrow(painter: &Painter, a: Pos2, b: Pos2, fg: Color32, halo: Color32, k: f32) {
     let d = b - a;
     let len = d.length();
     let dir = d / len.max(1e-6);
-    let head = (len * 0.35).clamp(3.0, 7.0);
+    let head = (len * 0.35).clamp(3.0 * k, 7.0 * k);
     let side = vec2(-dir.y, dir.x) * head * 0.5;
     let base = b - dir * head;
     for (c, w) in [(halo, 2.6), (fg, 1.2)] {
-        painter.line_segment([a, base], Stroke::new(w, c));
+        painter.line_segment([a, base], Stroke::new(w * k, c));
     }
     painter.add(egui::Shape::convex_polygon(
         vec![b, base + side, base - side],
         fg,
-        Stroke::new(0.8, halo),
+        Stroke::new(0.8 * k, halo),
     ));
 }
 
@@ -255,6 +265,7 @@ fn legend(
     painter: &Painter,
     rect: Rect,
     len: f32,
+    (k, print): (f32, bool),
     speed: f32,
     units: &str,
     dark: bool,
@@ -267,25 +278,33 @@ fn legend(
     );
     let galley = painter.layout_no_wrap(
         text.trim_end().to_string(),
-        egui::FontId::proportional(12.0),
+        egui::FontId::proportional(if print { 7.0 * k } else { 12.0 }),
         fg,
     );
-    let w = len.max(galley.size().x) + 20.0;
-    let h = galley.size().y + 24.0;
+    let pad = if print { 3.0 * k } else { 10.0 };
+    let w = len.max(galley.size().x) + 2.0 * pad;
+    let h = galley.size().y + 1.4 * pad + (0.7 * pad).max(4.0 * k);
+    // Above the floating colorbar on screen; in the corner on a figure.
+    let lift = if print { 4.0 * k } else { 60.0 };
     let r = Rect::from_min_size(
-        pos2(rect.left() + 10.0, rect.bottom() - h - 60.0),
+        pos2(rect.left() + pad, rect.bottom() - h - lift),
         vec2(w, h),
     );
-    painter.rect_filled(r, 6.0, crate::theme::card_fill(dark));
-    let y = r.top() + 10.0;
+    painter.rect_filled(r, 2.0 * pad / 3.0, crate::theme::card_fill(dark));
+    let y = r.top() + pad;
     arrow(
         painter,
-        pos2(r.left() + 10.0, y),
-        pos2(r.left() + 10.0 + len, y),
+        pos2(r.left() + pad, y),
+        pos2(r.left() + pad + len, y),
         fg,
         halo,
+        k,
     );
-    painter.galley(pos2(r.left() + 10.0, y + 7.0), galley, fg);
+    painter.galley(
+        pos2(r.left() + pad, y + (0.7 * pad).max(4.0 * k)),
+        galley,
+        fg,
+    );
 }
 
 /// Step along a streamline, in screen points.

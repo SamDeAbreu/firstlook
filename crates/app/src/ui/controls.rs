@@ -1237,7 +1237,7 @@ fn vectors(ui: &mut Ui, m: &mut MapPane, candidates: &[firstlook_core::Variable]
                 });
                 ui.horizontal(|ui| {
                     ui.label("Spacing");
-                    ui.add(egui::Slider::new(&mut vec.spacing, 12.0..=96.0).suffix(" pt"))
+                    ui.add(egui::Slider::new(&mut vec.spacing, 4.0..=96.0).suffix(" pt"))
                         .on_hover_text(if vec.streamlines {
                             "Distance between streamlines on screen"
                         } else {

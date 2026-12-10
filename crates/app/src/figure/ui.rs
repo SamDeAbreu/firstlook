@@ -529,6 +529,7 @@ pub fn draw_page(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, editing: boo
             print: true,
             // Coastlines 0.55 pt, series 0.9 pt on paper (× the style).
             line_scale: z * 0.55 * style.data_line,
+            page_scale: z,
             linked: false,
             time_cursor: None,
             tools: editing && selected_pane == Some(panel.pane),
