@@ -592,3 +592,35 @@ fn a_click_plots_a_time_series_only_with_the_point_tool() {
             .any(|p| h.state().series_values(p).len() == 1)
     });
 }
+
+#[test]
+fn a_mesh_pane_plots_a_time_series_only_with_the_point_tool() {
+    let mut h = app(vec![data("meshes/mpas_hex.nc")]);
+    wait(&mut h, "the mesh pane", |h| {
+        h.state()
+            .focused_id()
+            .is_some_and(|p| h.state().map_rect(p).is_some())
+    });
+    let mesh = h.state().focused_id().unwrap();
+    // Cells drawn (the mesh's geometry and values loaded).
+    for _ in 0..200 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let r = h.state().map_rect(mesh).unwrap();
+    let panes = h.state().pane_ids().len();
+    click_at(&mut h, r.center());
+    assert_eq!(
+        h.state().pane_ids().len(),
+        panes,
+        "a click with the pan tool plotted"
+    );
+    click_at(&mut h, r.left_top() + egui::vec2(26.0, 54.0));
+    click_at(&mut h, r.center());
+    wait(&mut h, "the time series", |h| {
+        h.state()
+            .pane_ids()
+            .into_iter()
+            .any(|p| h.state().series_values(p).len() == 1)
+    });
+}

@@ -100,7 +100,7 @@ A mesh pane (`mesh_pane.rs`, `ui/mesh_view.rs`) reads one whole plane of values 
 - **Values.** Values sit in a 4096-wide float texture indexed by cell. Normalisation and colormap work as in the heatmap.
 - **Wrap-around.** For cylindrical and pseudo-cylindrical projections, the mesh is drawn three times, shifted by ±360°. The fragment shader discards anything outside the map, so cells crossing the antimeridian appear on both sides.
 
-Hover and picks invert the projection on the CPU and find the cell with `MeshGeometry::cell_at`. A click plots that cell's time series; the hover card outlines the cell and lists its indices.
+Hover and picks invert the projection on the CPU and find the cell with `MeshGeometry::cell_at`. A click with the point tool plots that cell's time series; the hover card outlines the cell and lists its indices.
 
 ## 3-D views
 

@@ -369,7 +369,7 @@ fn mesh_controls(
             ui.checkbox(&mut m.show_marks, "Show markers")
                 .on_hover_text("Mark the cells whose time series are plotted");
         }
-        ui.label(RichText::new("Click a cell for its time series. Drag to pan (or turn the globe), scroll to zoom.").weak().small());
+        ui.label(RichText::new("Drag to pan (or turn the globe), scroll to zoom. With the point tool (the pin in the corner), click a cell for its time series.").weak().small());
     });
     let names: Vec<String> = m.cf.dims.iter().map(|d| d.dim.clone()).collect();
     dims(

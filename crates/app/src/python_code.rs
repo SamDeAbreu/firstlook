@@ -447,11 +447,12 @@ impl FirstLookApp {
         }
     }
 
-    /// Where a map pane was last drawn (for tests).
+    /// Where a map or mesh pane was last drawn (for tests).
     #[doc(hidden)]
     pub fn map_rect(&self, id: PaneId) -> Option<egui::Rect> {
         match self.panes.get(&id).map(|e| &e.pane) {
             Some(Pane::Map(m)) => m.last_rect,
+            Some(Pane::Mesh(m)) => m.last_rect,
             _ => None,
         }
     }

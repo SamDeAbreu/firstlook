@@ -25,6 +25,9 @@ pub enum Tool {
 }
 
 impl Tool {
+    /// Panes of unstructured meshes: no areas, sections or drawing yet.
+    pub const MESH: [Tool; 2] = [Tool::Pan, Tool::Point];
+
     pub const ALL: [Tool; 6] = [
         Tool::Pan,
         Tool::Point,
@@ -93,17 +96,24 @@ pub struct Draft {
 
 /// Draw the tool strip in the top-left corner of `rect`; returns its area
 /// (pointer input there belongs to the strip).
-pub fn toolbar(ui: &mut Ui, rect: Rect, id: egui::Id, tool: &mut Tool, draft: &mut Draft) -> Rect {
+pub fn toolbar(
+    ui: &mut Ui,
+    rect: Rect,
+    id: egui::Id,
+    tools: &[Tool],
+    tool: &mut Tool,
+    draft: &mut Draft,
+) -> Rect {
     let size = 28.0;
     let pad = 4.0;
     let strip = Rect::from_min_size(
         rect.left_top() + vec2(8.0, 8.0),
-        vec2(size + 2.0 * pad, Tool::ALL.len() as f32 * size + 2.0 * pad),
+        vec2(size + 2.0 * pad, tools.len() as f32 * size + 2.0 * pad),
     );
     let dark = ui.visuals().dark_mode;
     ui.painter()
         .rect_filled(strip, 6.0, crate::theme::card_fill(dark));
-    for (k, t) in Tool::ALL.into_iter().enumerate() {
+    for (k, &t) in tools.iter().enumerate() {
         let r = Rect::from_min_size(
             strip.min + vec2(pad, pad + k as f32 * size),
             vec2(size, size),
@@ -135,8 +145,9 @@ pub fn toolbar(ui: &mut Ui, rect: Rect, id: egui::Id, tool: &mut Tool, draft: &m
     }
     // The pen's shapes, beside the strip.
     let mut all = strip;
-    if let Tool::Draw(kind) = *tool {
-        let pen = Tool::ALL.len() - 1;
+    if let Tool::Draw(kind) = *tool
+        && let Some(pen) = tools.iter().position(|t| matches!(t, Tool::Draw(_)))
+    {
         let y = strip.min.y + pad + pen as f32 * size;
         let w = 62.0;
         let flyout = Rect::from_min_size(

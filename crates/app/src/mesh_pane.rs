@@ -60,6 +60,11 @@ pub struct MeshPane {
     pub error: Option<String>,
     /// Follow (and lead) the pan and zoom of other panes with this on.
     pub link_view: bool,
+    /// The tool chosen in the strip in the pane's corner.
+    pub tool: crate::ui::tools::Tool,
+    pub draft: crate::ui::tools::Draft,
+    /// Where the pane was last drawn.
+    pub last_rect: Option<egui::Rect>,
 }
 
 impl MeshPane {
@@ -105,6 +110,9 @@ impl MeshPane {
             markers: vec![],
             error: None,
             link_view: false,
+            tool: Default::default(),
+            draft: Default::default(),
+            last_rect: None,
         }
     }
 

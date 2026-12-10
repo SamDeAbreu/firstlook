@@ -52,6 +52,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MeshPane, ui: &mut Ui) {
         }
     }
     m.last_size = Some(rect.size());
+    m.last_rect = Some(rect);
     let before = (target, params);
     if resp.dragged() {
         let d = resp.drag_delta();
@@ -266,7 +267,23 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MeshPane, ui: &mut Ui) {
         );
     }
 
-    // ---- Hover and pick ----
+    // ---- Tools, hover and pick ----
+    // A figure panel not selected for editing only pans and zooms.
+    if ctx.print && !ctx.tools {
+        m.tool = super::tools::Tool::Pan;
+    }
+    let strip = if ctx.exporting && !ctx.tools {
+        Rect::NOTHING
+    } else {
+        super::tools::toolbar(
+            ui,
+            rect,
+            ui.scope_id().with(("mesh_tools", ctx.id)),
+            &super::tools::Tool::MESH,
+            &mut m.tool,
+            &mut m.draft,
+        )
+    };
     let cell_at = |p: Pos2| -> Option<usize> {
         let g = m.geom.as_ref()?;
         let q = view.to_plane(rect, p);
@@ -274,8 +291,11 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MeshPane, ui: &mut Ui) {
         g.geometry.cell_at(lon, lat)
     };
     if resp.clicked()
+        && (!ctx.print || ctx.tools)
+        && m.tool == super::tools::Tool::Point
         && ctx.focused
         && let Some(p) = resp.interact_pointer_pos()
+        && !strip.contains(p)
         && let Some(c) = cell_at(p)
     {
         ctx.actions.push(Action::PickCell {

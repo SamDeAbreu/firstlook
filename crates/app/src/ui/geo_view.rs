@@ -609,6 +609,7 @@ pub fn show(
             ui,
             rect,
             ui.scope_id().with(("map_tools", ctx.id)),
+            &super::tools::Tool::ALL,
             &mut m.tool,
             &mut m.draft,
         )

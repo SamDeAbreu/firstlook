@@ -549,6 +549,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
             ui,
             rect,
             ui.scope_id().with(("map_tools", ctx.id)),
+            &super::tools::Tool::ALL,
             &mut m.tool,
             &mut m.draft,
         )
