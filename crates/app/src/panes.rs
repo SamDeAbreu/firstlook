@@ -190,6 +190,8 @@ pub struct Vectors {
     pub scale: f32,
     /// The speed drawn as an arrow `spacing` long (from the data).
     pub ref_speed: Option<f32>,
+    /// Streamlines `spacing` apart instead of arrows.
+    pub streamlines: bool,
 }
 
 impl Vectors {
@@ -201,6 +203,7 @@ impl Vectors {
             spacing: 32.0,
             scale: 1.0,
             ref_speed: None,
+            streamlines: false,
         }
     }
 }

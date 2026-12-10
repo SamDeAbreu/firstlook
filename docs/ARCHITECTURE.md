@@ -130,6 +130,8 @@ A map's overlays are planes of other variables on the same x/y grid. Their other
 
 Because sections are derived variables, they work remotely. Protocol v3 makes `Define` return the companion variables, and `Undefine` list everything it removed, so the client's metadata keeps the distance coordinate.
 
+Vector overlays (`ui/vectors.rs`) read the u and v tiles at the heatmap's level and draw through two closures from the view: `locate` (screen point → source cell) and `basis` (the screen directions of east and north there), so the same code serves flat maps and every projection. Arrows sit on a screen grid. Streamlines (`vectors::trace`) are evenly spaced after Jobard and Lefer: seeds on a half-spacing grid start a line only `spacing` from finished ones, and each line is integrated both ways in screen space (midpoint steps of 2 points, the flow bilinear between cells, each cell read once per frame) until it leaves the data, meets another line at half the spacing, or meets itself. Points are bucketed by spacing, so the checks look at 3 × 3 buckets. They are traced again every frame, so panning, zooming and stepping need nothing kept.
+
 Annotations (`annotations.rs`) are one list on the app, in data coordinates. Each view maps them to the screen:
 - **Flat maps:** coordinate → index (`Coord::index_of`, longitudes tried ±360°).
 - **Projected and mesh views:** forward projection (`ProjParams::project_line`).

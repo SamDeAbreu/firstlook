@@ -119,6 +119,8 @@ pub struct VectorsRef {
     pub visible: bool,
     pub spacing: f32,
     pub scale: f32,
+    #[serde(default)]
+    pub streamlines: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -386,6 +388,7 @@ impl FirstLookApp {
                     visible: v.visible,
                     spacing: v.spacing,
                     scale: v.scale,
+                    streamlines: v.streamlines,
                 }),
                 linked: e.linked,
                 link_view: m.link_view,
@@ -797,6 +800,7 @@ impl FirstLookApp {
                     vec.visible = r.visible;
                     vec.spacing = r.spacing;
                     vec.scale = r.scale;
+                    vec.streamlines = r.streamlines;
                     m.vectors = Some(vec);
                 }
                 (Pane::Map(Box::new(m)), *linked)

@@ -1214,9 +1214,9 @@ fn vectors(ui: &mut Ui, m: &mut MapPane, candidates: &[firstlook_core::Variable]
             Some(vec) => {
                 let mut remove = false;
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut vec.visible, "Show arrows");
+                    ui.checkbox(&mut vec.visible, "Show");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icons::small(ui, Icon::Close, "Remove the arrows").clicked() {
+                        if icons::small(ui, Icon::Close, "Remove the vectors").clicked() {
                             remove = true;
                         }
                     });
@@ -1230,14 +1230,27 @@ fn vectors(ui: &mut Ui, m: &mut MapPane, candidates: &[firstlook_core::Variable]
                     vec.ref_speed = None;
                 }
                 ui.horizontal(|ui| {
-                    ui.label("Spacing");
-                    ui.add(egui::Slider::new(&mut vec.spacing, 12.0..=96.0).suffix(" pt"));
+                    ui.label("Style");
+                    ui.selectable_value(&mut vec.streamlines, false, "Arrows");
+                    ui.selectable_value(&mut vec.streamlines, true, "Streamlines")
+                        .on_hover_text("Lines along the flow, evenly spaced, with heads showing its direction; thicker where it is faster");
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Length");
-                    ui.add(egui::Slider::new(&mut vec.scale, 0.1..=10.0).logarithmic(true))
-                        .on_hover_text("Arrow length relative to the automatic scale, where a high speed of the field (its 90th percentile) is as long as the spacing");
+                    ui.label("Spacing");
+                    ui.add(egui::Slider::new(&mut vec.spacing, 12.0..=96.0).suffix(" pt"))
+                        .on_hover_text(if vec.streamlines {
+                            "Distance between streamlines on screen"
+                        } else {
+                            "Distance between arrows on screen"
+                        });
                 });
+                if !vec.streamlines {
+                    ui.horizontal(|ui| {
+                        ui.label("Length");
+                        ui.add(egui::Slider::new(&mut vec.scale, 0.1..=10.0).logarithmic(true))
+                            .on_hover_text("Arrow length relative to the automatic scale, where a high speed of the field (its 90th percentile) is as long as the spacing");
+                    });
+                }
                 if remove {
                     m.vectors = None;
                 }
@@ -1264,7 +1277,7 @@ fn vectors(ui: &mut Ui, m: &mut MapPane, candidates: &[firstlook_core::Variable]
                 }
                 ui.label(
                     RichText::new(
-                        "Arrows of a vector field, drawn over the map on any projection.",
+                        "Arrows or streamlines of a vector field, drawn over the map on any projection.",
                     )
                     .weak()
                     .small(),
