@@ -624,3 +624,74 @@ fn a_mesh_pane_plots_a_time_series_only_with_the_point_tool() {
             .any(|p| h.state().series_values(p).len() == 1)
     });
 }
+
+fn drag(h: &mut Harness<'_, FirstLookApp>, from: egui::Pos2, to: egui::Pos2) {
+    let button = |h: &mut Harness<'_, FirstLookApp>, pos, pressed| {
+        h.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+    };
+    h.event(egui::Event::PointerMoved(from));
+    h.step();
+    button(h, from, true);
+    for k in 1..=10 {
+        h.event(egui::Event::PointerMoved(
+            from + (to - from) * (k as f32 / 10.0),
+        ));
+        h.step();
+    }
+    button(h, to, false);
+    for _ in 0..3 {
+        h.step();
+    }
+}
+
+#[test]
+fn mesh_boxes_average_cells_and_lines_take_sections() {
+    let mut h = app(vec![data("meshes/mpas_hex.nc")]);
+    wait(&mut h, "the mesh pane", |h| {
+        h.state()
+            .focused_id()
+            .is_some_and(|p| h.state().map_rect(p).is_some())
+    });
+    let mesh = h.state().focused_id().unwrap();
+    for _ in 0..200 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let r = h.state().map_rect(mesh).unwrap();
+    let c = r.center();
+    // The box tool (third in the strip): a drag averages the cells inside.
+    click_at(&mut h, r.left_top() + egui::vec2(26.0, 82.0));
+    drag(
+        &mut h,
+        c - egui::vec2(60.0, 40.0),
+        c + egui::vec2(60.0, 40.0),
+    );
+    wait(&mut h, "the box mean", |h| {
+        h.state().pane_ids().into_iter().any(|p| {
+            let v = h.state().series_values(p);
+            v.len() == 1
+                && v[0]
+                    .as_ref()
+                    .is_some_and(|s| s.iter().any(|x| x.is_finite()))
+        })
+    });
+    let panes = h.state().pane_ids().len();
+    // The line tool (fifth): a section in a new pane.
+    click_at(&mut h, r.left_top() + egui::vec2(26.0, 138.0));
+    let r = h.state().map_rect(mesh).unwrap();
+    let c = r.center();
+    drag(
+        &mut h,
+        c - egui::vec2(r.width() * 0.3, 0.0),
+        c + egui::vec2(r.width() * 0.3, 0.0),
+    );
+    wait(&mut h, "the section pane", |h| {
+        h.state().pane_ids().len() > panes
+    });
+}

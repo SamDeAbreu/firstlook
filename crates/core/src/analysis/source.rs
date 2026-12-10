@@ -826,6 +826,66 @@ impl DerivedSource {
                     in_units.clone().unwrap_or_default(),
                 )
             }
+            Op::CellPath {
+                var,
+                dims: names,
+                cells,
+                km,
+                ends,
+            } => {
+                let hd: Vec<usize> = names.iter().map(|n| dim_index(n)).collect::<Result<_>>()?;
+                check_cells(&primary, &hd, cells)?;
+                if km.len() != cells.len() {
+                    return Err(Error::Other("a section needs a distance per cell".into()));
+                }
+                let keep: Vec<usize> = (0..dims.len()).filter(|d| !hd.contains(d)).collect();
+                dims = keep.iter().map(|&d| primary.dims[d].clone()).collect();
+                dims.push(Dimension {
+                    name: String::new(),
+                    len: cells.len(),
+                    unlimited: false,
+                });
+                chunks = chunks.map(|c| {
+                    let mut v: Vec<usize> = keep.iter().map(|&d| c[d]).collect();
+                    v.push(cells.len().min(4096));
+                    v
+                });
+                let ll = |p: [f64; 2]| {
+                    format!(
+                        "{:.2}°{}, {:.2}°{}",
+                        p[1].abs(),
+                        if p[1] < 0.0 { "S" } else { "N" },
+                        p[0].abs(),
+                        if p[0] < 0.0 { "W" } else { "E" }
+                    )
+                };
+                (
+                    format!("{}_section", short(var)),
+                    format!(
+                        "{} along a line from {} to {}",
+                        short(var),
+                        ll(ends[0]),
+                        ll(ends[1])
+                    ),
+                    in_units.clone().unwrap_or_default(),
+                )
+            }
+            Op::CellPathDistance { km, .. } => {
+                if km.is_empty() {
+                    return Err(Error::Other("a section needs points".into()));
+                }
+                dims = vec![Dimension {
+                    name: spec.name.clone(),
+                    len: km.len(),
+                    unlimited: false,
+                }];
+                chunks = Some(vec![km.len().min(4096)]);
+                (
+                    spec.name.clone(),
+                    "distance along the line".to_string(),
+                    "km".to_string(),
+                )
+            }
             Op::SectionDistance {
                 x_dim, y_dim, n, ..
             } => {
@@ -906,6 +966,26 @@ impl DerivedSource {
             }
             helpers.push(v.path);
         }
+        if let Op::CellPath { var, km, .. } = &spec.op {
+            let dist = format!("{name}_distance");
+            if let Some(last) = dims.last_mut() {
+                last.name = dist.clone();
+            }
+            let km = km.clone();
+            let coord = DerivedSpec {
+                name: dist.clone(),
+                op: Op::CellPathDistance {
+                    var: var.clone(),
+                    km,
+                },
+            };
+            let v = self.define(&coord)?;
+            if v.name != dist {
+                let _ = self.remove(&v.path);
+                return Err(Error::Other(format!("{dist} already exists")));
+            }
+            helpers.push(v.path);
+        }
         let mut attrs = vec![
             Attribute {
                 name: "long_name".into(),
@@ -938,7 +1018,13 @@ impl DerivedSource {
                 value: AttrValue::Str("true".into()),
             });
         }
-        let section = matches!(spec.op, Op::Section { .. } | Op::SectionDistance { .. });
+        let section = matches!(
+            spec.op,
+            Op::Section { .. }
+                | Op::SectionDistance { .. }
+                | Op::CellPath { .. }
+                | Op::CellPathDistance { .. }
+        );
         for keep in [
             "coordinates",
             "grid_mapping",
@@ -1112,6 +1198,18 @@ impl DerivedSource {
                 .iter()
                 .map(|&k| all.get(k.max(0) as usize).copied().unwrap_or(f64::NAN))
                 .collect());
+        }
+        if let Op::CellPathDistance { km, .. } = &d.spec.op {
+            return Ok(region[0]
+                .iter()
+                .map(|&k| km.get(k.max(0) as usize).copied().unwrap_or(f64::NAN))
+                .collect());
+        }
+        if let Op::CellPath {
+            var, dims, cells, ..
+        } = &d.spec.op
+        {
+            return self.eval_cells(var, dims, cells, region, cancel);
         }
         let g = self.geom(&d.var.path)?;
         let shape = shape_of(region);
@@ -1301,7 +1399,9 @@ impl DerivedSource {
                 b,
                 n,
             } => self.eval_section(var, x_dim, y_dim, *a, *b, *n, region, cancel),
-            Op::SectionDistance { .. } => unreachable!("evaluated above"),
+            Op::SectionDistance { .. } | Op::CellPathDistance { .. } | Op::CellPath { .. } => {
+                unreachable!("evaluated above")
+            }
             Op::Reduce {
                 var,
                 dim: name,
@@ -1350,6 +1450,91 @@ impl DerivedSource {
                 .map(|x| x * scale + offset)
                 .collect()),
         }
+    }
+
+    /// Values of `var` at the listed cells (indices along `dims`), which
+    /// become the last dimension; the region's other dims are kept.
+    fn eval_cells(
+        &self,
+        var: &str,
+        dims: &[String],
+        cells: &[Vec<usize>],
+        region: &Region,
+        cancel: &CancelToken,
+    ) -> Result<Vec<f64>> {
+        let v = self.variable(var)?;
+        let hd: Vec<usize> = dims
+            .iter()
+            .map(|n| {
+                v.dims
+                    .iter()
+                    .position(|d| d.name == *n)
+                    .ok_or_else(|| Error::Other(format!("no dimension {n}")))
+            })
+            .collect::<Result<_>>()?;
+        let along = region.len() - 1;
+        let ks: Vec<usize> = region[along].iter().map(|&k| k.max(0) as usize).collect();
+        // The indices needed along each horizontal dim.
+        let mut need: Vec<Vec<usize>> = vec![vec![]; hd.len()];
+        for &k in &ks {
+            if let Some(c) = cells.get(k) {
+                for (j, n) in need.iter_mut().enumerate() {
+                    n.push(c[j]);
+                }
+            }
+        }
+        for n in &mut need {
+            n.sort_unstable();
+            n.dedup();
+            if n.is_empty() {
+                n.push(0);
+            }
+        }
+        let mut rin: Region = Vec::with_capacity(v.ndim());
+        let mut o = 0;
+        for d in 0..v.ndim() {
+            if let Some(j) = hd.iter().position(|&h| h == d) {
+                rin.push(need[j].iter().map(|&i| i as isize).collect());
+            } else {
+                rin.push(region[o].clone());
+                o += 1;
+            }
+        }
+        let vals = self.input(var, &rin, cancel)?;
+        let sin = shape_of(&rin);
+        let mut sstride = vec![1usize; sin.len()];
+        for d in (0..sin.len().saturating_sub(1)).rev() {
+            sstride[d] = sstride[d + 1] * sin[d + 1];
+        }
+        let shape = shape_of(region);
+        let total: usize = shape.iter().product();
+        let mut out = vec![f64::NAN; total];
+        let mut idx = vec![0usize; shape.len()];
+        for (flat, slot) in out.iter_mut().enumerate() {
+            let mut r = flat;
+            for d in (0..shape.len()).rev() {
+                idx[d] = r % shape[d];
+                r /= shape[d];
+            }
+            let Some(c) = cells.get(ks[idx[along]]) else {
+                continue;
+            };
+            let mut off = 0;
+            let mut o = 0;
+            for (d, stride) in sstride.iter().enumerate() {
+                let p = match hd.iter().position(|&h| h == d) {
+                    Some(j) => need[j].binary_search(&c[j]).unwrap_or(0),
+                    None => {
+                        let p = idx[o];
+                        o += 1;
+                        p
+                    }
+                };
+                off += p * stride;
+            }
+            *slot = vals[off];
+        }
+        Ok(out)
     }
 
     /// Values along a section's line, bilinear between the four cells
@@ -2447,6 +2632,21 @@ fn deriv_raw(
     let d = fd::derivative(&vals, &shape, dim, &pos, order, acc);
     let picks: Vec<usize> = want.iter().map(|&v| (v - start) as usize).collect();
     Ok(select_along(&d, &shape, dim, &picks))
+}
+
+fn check_cells(v: &Variable, dims: &[usize], cells: &[Vec<usize>]) -> Result<()> {
+    if dims.is_empty() {
+        return Err(Error::Other("a section needs the mesh's dimensions".into()));
+    }
+    if !(1..=100_000).contains(&cells.len()) {
+        return Err(Error::Other("a section needs 1 to 100000 cells".into()));
+    }
+    for c in cells {
+        if c.len() != dims.len() || c.iter().zip(dims).any(|(&i, &d)| i >= v.dims[d].len) {
+            return Err(Error::Other("a section's cell is outside the mesh".into()));
+        }
+    }
+    Ok(())
 }
 
 fn check_section(x: usize, y: usize, n: usize) -> Result<()> {

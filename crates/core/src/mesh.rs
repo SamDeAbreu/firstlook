@@ -403,6 +403,34 @@ struct Bins {
     cells: Vec<Vec<u32>>,
 }
 
+/// Angle (radians) between two longitude/latitude points in degrees.
+pub fn angle_between(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let (p, q) = (to_xyz(a[0], a[1]), to_xyz(b[0], b[1]));
+    let dot = p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let cross = [
+        p[1] * q[2] - p[2] * q[1],
+        p[2] * q[0] - p[0] * q[2],
+        p[0] * q[1] - p[1] * q[0],
+    ];
+    (cross[0].hypot(cross[1]).hypot(cross[2])).atan2(dot)
+}
+
+/// The point a fraction `t` of the way from `a` to `b` along the great
+/// circle (longitude/latitude in degrees).
+pub fn great_circle_at(a: [f64; 2], b: [f64; 2], t: f64) -> [f64; 2] {
+    let (p, q) = (to_xyz(a[0], a[1]), to_xyz(b[0], b[1]));
+    let w = angle_between(a, b);
+    if w < 1e-12 {
+        return a;
+    }
+    let (s0, s1) = (((1.0 - t) * w).sin() / w.sin(), (t * w).sin() / w.sin());
+    from_xyz([
+        s0 * p[0] + s1 * q[0],
+        s0 * p[1] + s1 * q[1],
+        s0 * p[2] + s1 * q[2],
+    ])
+}
+
 /// Unit vector of a longitude/latitude in degrees.
 pub fn to_xyz(lon: f64, lat: f64) -> [f64; 3] {
     let (l, p) = (lon.to_radians(), lat.to_radians());
@@ -461,6 +489,32 @@ impl MeshGeometry {
             rem /= counts[k];
         }
         out
+    }
+
+    /// Area of a cell on the unit sphere (its polygon flattened about the
+    /// centre; fine for cells much smaller than the sphere), or 1 for a cell
+    /// without corners. Weights for area means.
+    pub fn cell_area(&self, cell: usize) -> f64 {
+        let p = self.polygon(cell);
+        if p.len() < 3 {
+            return 1.0;
+        }
+        let [lon0, lat0] = self.centers[cell];
+        let k = lat0.to_radians().cos();
+        let xy: Vec<[f64; 2]> = p
+            .iter()
+            .map(|v| {
+                let lon = unwrap_lon(v[0] as f64, lon0);
+                [((lon - lon0) * k).to_radians(), (v[1] as f64).to_radians()]
+            })
+            .collect();
+        let mut a = 0.0;
+        for i in 0..xy.len() {
+            let (u, w) = (xy[i], xy[(i + 1) % xy.len()]);
+            a += u[0] * w[1] - w[0] * u[1];
+        }
+        let a = (a / 2.0).abs();
+        if a.is_finite() && a > 0.0 { a } else { 1.0 }
     }
 
     pub fn polygon(&self, cell: usize) -> &[[f32; 2]] {

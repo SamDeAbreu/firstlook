@@ -670,6 +670,12 @@ pub enum SeriesKind {
         y: (usize, usize),
         weights: Option<Vec<f64>>,
     },
+    /// Area mean over cells of a mesh (a box or polygon on a mesh pane):
+    /// each cell's indices along the horizontal dims `dims`, and its area.
+    Cells {
+        dims: Vec<usize>,
+        cells: Vec<(Vec<usize>, f64)>,
+    },
 }
 
 /// What a series asks the reader for; a change means a new read.

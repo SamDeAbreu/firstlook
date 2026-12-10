@@ -54,7 +54,9 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MeshPane, ui: &mut Ui) {
     m.last_size = Some(rect.size());
     m.last_rect = Some(rect);
     let before = (target, params);
-    if resp.dragged() {
+    let shift = ui.input(|i| i.modifiers.shift);
+    let area_mode = shift || m.tool == super::tools::Tool::Box || m.area_drag.is_some();
+    if super::tools::pans(&resp, m.tool, area_mode) {
         let d = resp.drag_delta();
         if params.proj.rotates() {
             let k = view.scale.to_degrees();
@@ -224,6 +226,39 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MeshPane, ui: &mut Ui) {
         }
     }
 
+    // Areas and section lines taken here.
+    let ll_runs = |ll: Vec<[f64; 2]>| -> Vec<Vec<Pos2>> {
+        params
+            .project_line(ll)
+            .into_iter()
+            .map(|r| r.into_iter().map(to_screen).collect())
+            .collect()
+    };
+    // A great circle between two longitude/latitude points, sampled.
+    let arc = |a: [f64; 2], b: [f64; 2]| -> Vec<[f64; 2]> {
+        let n = ((firstlook_core::mesh::angle_between(a, b).to_degrees() * 2.0).ceil() as usize)
+            .clamp(2, 720);
+        (0..=n)
+            .map(|k| firstlook_core::mesh::great_circle_at(a, b, k as f64 / n as f64))
+            .collect()
+    };
+    if m.show_marks {
+        for a in &m.areas {
+            let mut ll = a.outline.clone();
+            if let Some(f) = ll.first().copied() {
+                ll.push(f);
+            }
+            for run in ll_runs(ll) {
+                painter.add(Shape::line(run, Stroke::new(2.0, a.color)));
+            }
+        }
+        for t in &m.transects {
+            for run in ll_runs(arc(t.ends[0], t.ends[1])) {
+                super::tools::paint_transect(&painter, &run);
+            }
+        }
+    }
+
     // ---- Colorbar ----
     if m.values.is_some()
         && !ctx.print
@@ -284,6 +319,80 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MeshPane, ui: &mut Ui) {
             &mut m.draft,
         )
     };
+    // ---- Area and line gestures (in the projection plane). ----
+    if resp.drag_started_by(egui::PointerButton::Primary)
+        && (shift || m.tool == super::tools::Tool::Box)
+        && (!ctx.print || ctx.tools)
+        && let Some(p) = resp.interact_pointer_pos()
+        && !strip.contains(p)
+    {
+        m.area_drag = Some(view.to_plane(rect, p));
+    }
+    if let (Some(a), Some(p)) = (m.area_drag, ui.input(|i| i.pointer.interact_pos())) {
+        let b = view.to_plane(rect, p);
+        let corners = vec![a, [b[0], a[1]], b, [a[0], b[1]]];
+        let r = Rect::from_two_pos(to_screen(a), to_screen(b));
+        painter.rect_stroke(
+            r,
+            0.0,
+            Stroke::new(1.5, Color32::WHITE),
+            egui::StrokeKind::Middle,
+        );
+        if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+            m.area_drag = None;
+            if r.width() > 2.0 && r.height() > 2.0 {
+                ctx.actions.push(Action::MeshArea {
+                    pane: ctx.id,
+                    poly: corners,
+                    boxed: true,
+                });
+            }
+        }
+    }
+    if !ctx.print || ctx.tools {
+        let tool = m.tool;
+        let path = |pts: &[[f64; 2]], closed: bool| -> Vec<Vec<Pos2>> {
+            // A section follows the great circle; areas are drawn in the
+            // plane they are tested in.
+            if tool == super::tools::Tool::Line
+                && !closed
+                && pts.len() == 2
+                && let (Some(a), Some(b)) = (
+                    params.inverse(pts[0][0], pts[0][1]),
+                    params.inverse(pts[1][0], pts[1][1]),
+                )
+            {
+                return ll_runs(arc(a, b));
+            }
+            vec![
+                super::tools::densify(pts, closed, 1)
+                    .into_iter()
+                    .map(to_screen)
+                    .collect(),
+            ]
+        };
+        match super::tools::gestures(
+            ui,
+            &resp,
+            m.tool,
+            &mut m.draft,
+            &|p| (!strip.contains(p)).then(|| view.to_plane(rect, p)),
+            &path,
+        ) {
+            Some(super::tools::Gesture::Polygon(poly)) => ctx.actions.push(Action::MeshArea {
+                pane: ctx.id,
+                poly,
+                boxed: false,
+            }),
+            Some(super::tools::Gesture::Line(a, b)) => {
+                if let (Some(a), Some(b)) = (params.inverse(a[0], a[1]), params.inverse(b[0], b[1]))
+                {
+                    ctx.actions.push(Action::MeshLine { pane: ctx.id, a, b });
+                }
+            }
+            _ => {}
+        }
+    }
     let cell_at = |p: Pos2| -> Option<usize> {
         let g = m.geom.as_ref()?;
         let q = view.to_plane(rect, p);

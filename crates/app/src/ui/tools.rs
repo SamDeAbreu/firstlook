@@ -25,8 +25,8 @@ pub enum Tool {
 }
 
 impl Tool {
-    /// Panes of unstructured meshes: no areas, sections or drawing yet.
-    pub const MESH: [Tool; 2] = [Tool::Pan, Tool::Point];
+    /// Panes of unstructured meshes: no drawing tools.
+    pub const MESH: [Tool; 5] = [Tool::Pan, Tool::Point, Tool::Box, Tool::Polygon, Tool::Line];
 
     pub const ALL: [Tool; 6] = [
         Tool::Pan,

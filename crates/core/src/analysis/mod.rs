@@ -177,6 +177,22 @@ pub enum Op {
         b: [f64; 2],
         n: usize,
     },
+    /// Values at a list of cells of an unstructured or curvilinear mesh (a
+    /// line drawn across it): the horizontal dimensions `dims` are replaced
+    /// by one point per cell, `cells` holding each cell's indices along
+    /// `dims`, `km` its distance from the start. Other dimensions stay, so
+    /// a field with levels gives a vertical section. `ends` (longitude,
+    /// latitude in degrees) name the line. Defines its distance coordinate
+    /// alongside.
+    CellPath {
+        var: String,
+        dims: Vec<String>,
+        cells: Vec<Vec<usize>>,
+        km: Vec<f64>,
+        ends: [[f64; 2]; 2],
+    },
+    /// Distance along a cell path from its start, in km (given).
+    CellPathDistance { var: String, km: Vec<f64> },
     /// `scale · var + offset`, labelled with new units.
     Convert {
         var: String,
@@ -488,6 +504,8 @@ impl Op {
             | Op::Anomaly { var, .. }
             | Op::Section { var, .. }
             | Op::SectionDistance { var, .. }
+            | Op::CellPath { var, .. }
+            | Op::CellPathDistance { var, .. }
             | Op::Convert { var, .. }
             | Op::Reduce { var, .. } => vec![var],
             // Resolved when defined; see `DerivedSource`.

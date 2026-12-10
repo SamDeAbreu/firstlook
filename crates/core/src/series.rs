@@ -169,3 +169,95 @@ pub fn area_mean_series(
     }
     Ok(out)
 }
+
+/// Weighted mean over listed cells along `along`: `cells` holds each cell's
+/// indices along the horizontal dimensions `dims` and its weight (an area).
+/// Reads the box around the cells a few steps at a time. Missing values are
+/// left out of the mean.
+#[allow(clippy::too_many_arguments)]
+pub fn cells_mean_series(
+    src: &dyn DataSource,
+    var: &Variable,
+    along: usize,
+    dims: &[usize],
+    cells: &[(Vec<usize>, f64)],
+    fixed: &[usize],
+    cancel: &CancelToken,
+    progress: &dyn Fn(f32),
+) -> Result<Vec<f32>> {
+    let shape = checked(var, along, fixed)?;
+    if dims.is_empty()
+        || dims.contains(&along)
+        || dims.iter().any(|&d| d >= shape.len())
+        || cells.is_empty()
+        || cells
+            .iter()
+            .any(|(c, _)| c.len() != dims.len() || c.iter().zip(dims).any(|(&i, &d)| i >= shape[d]))
+    {
+        return Err(Error::InvalidSelection("bad cells for the mean".into()));
+    }
+    // The box around the cells.
+    let lo: Vec<usize> = (0..dims.len())
+        .map(|j| cells.iter().map(|(c, _)| c[j]).min().unwrap_or(0))
+        .collect();
+    let hi: Vec<usize> = (0..dims.len())
+        .map(|j| cells.iter().map(|(c, _)| c[j]).max().unwrap_or(0) + 1)
+        .collect();
+    let n = shape[along];
+    let per_step: usize = lo.iter().zip(&hi).map(|(a, b)| b - a).product();
+    let piece = (PIECE_ELEMS / per_step.max(1)).clamp(1, n);
+    let decoder = Decoder::for_variable(var);
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        cancel.check()?;
+        let c = piece.min(n - i);
+        let slab: Vec<DimSlice> = (0..shape.len())
+            .map(|d| {
+                if d == along {
+                    DimSlice {
+                        start: i,
+                        count: c,
+                        stride: 1,
+                    }
+                } else if let Some(j) = dims.iter().position(|&h| h == d) {
+                    DimSlice::range(lo[j], hi[j])
+                } else {
+                    DimSlice::index(fixed[d].min(shape[d] - 1))
+                }
+            })
+            .collect();
+        let arr = src.read_f32(&var.path, &Hyperslab(slab.clone()), cancel)?;
+        let mut v = arr.data.to_vec();
+        decoder.apply_f32(&mut v);
+        let counts: Vec<usize> = slab.iter().map(|s| s.count).collect();
+        let mut strides = vec![1usize; counts.len()];
+        for d in (0..counts.len().saturating_sub(1)).rev() {
+            strides[d] = strides[d + 1] * counts[d + 1];
+        }
+        let offs: Vec<usize> = cells
+            .iter()
+            .map(|(cell, _)| {
+                cell.iter()
+                    .zip(dims)
+                    .enumerate()
+                    .map(|(j, (&i, &d))| (i - lo[j]) * strides[d])
+                    .sum()
+            })
+            .collect();
+        for k in 0..c {
+            let (mut s, mut ws) = (0f64, 0f64);
+            for ((_, w), off) in cells.iter().zip(&offs) {
+                let val = v[k * strides[along] + off];
+                if *w > 0.0 && val.is_finite() {
+                    s += val as f64 * w;
+                    ws += w;
+                }
+            }
+            out.push(if ws > 0.0 { (s / ws) as f32 } else { f32::NAN });
+        }
+        i += c;
+        progress(i as f32 / n as f32);
+    }
+    Ok(out)
+}

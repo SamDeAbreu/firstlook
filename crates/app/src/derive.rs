@@ -459,7 +459,11 @@ fn formula_of(
             2,
             None,
         )),
-        Op::Expr { .. } | Op::Section { .. } | Op::SectionDistance { .. } => None,
+        Op::Expr { .. }
+        | Op::Section { .. }
+        | Op::SectionDistance { .. }
+        | Op::CellPath { .. }
+        | Op::CellPathDistance { .. } => None,
     }
 }
 
@@ -595,7 +599,7 @@ impl FirstLookApp {
             self.notify(
                 crate::NoticeKind::Info,
                 match spec.op {
-                    Op::Section { .. } => {
+                    Op::Section { .. } | Op::CellPath { .. } => {
                         "A section changes when you draw its line again".to_string()
                     }
                     _ => format!("{} has no definition that can be edited", v.name),

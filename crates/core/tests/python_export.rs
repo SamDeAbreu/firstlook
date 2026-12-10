@@ -234,6 +234,19 @@ fn python_computes_what_firstlook_does() {
             },
         ),
         (
+            "cellpath",
+            DerivedSpec {
+                name: "cpath".into(),
+                op: Op::CellPath {
+                    var: "/temp".into(),
+                    dims: vec!["lat".into(), "lon".into()],
+                    cells: (0..12).map(|k| vec![k % 5, (3 * k) % 11]).collect(),
+                    km: (0..12).map(|k| k as f64 * 37.5).collect(),
+                    ends: [[0.0, 0.0], [30.0, 10.0]],
+                },
+            },
+        ),
+        (
             "convert",
             DerivedSpec {
                 name: "celsius".into(),

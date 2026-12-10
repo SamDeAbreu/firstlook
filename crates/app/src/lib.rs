@@ -356,6 +356,19 @@ pub enum Action {
         pane: PaneId,
         cell: usize,
     },
+    /// A box or polygon (projection-plane corners) on a mesh: the mean
+    /// over the cells whose centres are inside.
+    MeshArea {
+        pane: PaneId,
+        poly: Vec<[f64; 2]>,
+        boxed: bool,
+    },
+    /// A line (longitude/latitude ends) on a mesh: values along it.
+    MeshLine {
+        pane: PaneId,
+        a: [f64; 2],
+        b: [f64; 2],
+    },
     ToggleLink(PaneId),
     /// Show only this pane (or restore the layout if it already is).
     Maximize(PaneId),
@@ -1743,6 +1756,159 @@ impl FirstLookApp {
         }
     }
 
+    /// A box or polygon on a mesh (corners in the pane's projection plane):
+    /// the area-weighted mean over the cells whose centres are inside.
+    fn mesh_area(&mut self, pane: PaneId, poly: Vec<[f64; 2]>, boxed: bool) {
+        let Some(Pane::Mesh(m)) = self.panes.get(&pane).map(|e| &e.pane) else {
+            return;
+        };
+        let Some(g) = m.geom.clone() else { return };
+        let Some(along) = m.animation_dim() else {
+            self.notify(
+                NoticeKind::Info,
+                format!("{} has no other dimension to average along.", m.var.name),
+            );
+            return;
+        };
+        let params = m.projection;
+        let geo = &g.geometry;
+        let cells: Vec<(Vec<usize>, f64)> = (0..geo.centers.len())
+            .filter(|&c| {
+                let [lon, lat] = geo.centers[c];
+                params
+                    .forward(lon, lat)
+                    .is_some_and(|q| ui::tools::inside(&poly, q[0], q[1]))
+            })
+            .map(|c| (geo.cell_indices(c), geo.cell_area(c)))
+            .collect();
+        if cells.is_empty() {
+            self.notify(
+                NoticeKind::Info,
+                format!(
+                    "That {} holds no cell centres; draw a larger one.",
+                    if boxed { "box" } else { "polygon" }
+                ),
+            );
+            return;
+        }
+        // The outline in longitude/latitude, to draw whatever the view.
+        let outline: Vec<[f64; 2]> = ui::tools::densify(&poly, true, 24)
+            .into_iter()
+            .filter_map(|q| params.inverse(q[0], q[1]))
+            .collect();
+        let label = format!(
+            "{} mean in a {} ({} cells)",
+            m.var.name,
+            if boxed { "box" } else { "polygon" },
+            cells.len()
+        );
+        let kind = SeriesKind::Cells {
+            dims: m.spec.dims.clone(),
+            cells,
+        };
+        let (dataset, var, cf, fixed) = (m.dataset, m.var.clone(), m.cf.clone(), m.indices.clone());
+        let line = self.line_pane_for(Some(pane));
+        if let Some(id) = self.add_series(line, dataset, &var, cf, along, fixed, kind, label) {
+            let color = self.series_color(line, id);
+            if let Some(Pane::Mesh(m)) = self.panes.get_mut(&pane).map(|e| &mut e.pane) {
+                m.areas.push(mesh_pane::MeshArea {
+                    series: id,
+                    outline,
+                    color,
+                });
+            }
+        }
+    }
+
+    /// A line on a mesh (longitude/latitude ends): define the values in the
+    /// cells along its great circle (a section) and plot them beside it.
+    fn mesh_line(&mut self, pane: PaneId, a: [f64; 2], b: [f64; 2]) {
+        let Some(Pane::Mesh(m)) = self.panes.get_mut(&pane).map(|e| &mut e.pane) else {
+            return;
+        };
+        let Some(g) = m.geom.clone() else { return };
+        let geo = &g.geometry;
+        use firstlook_core::mesh::{angle_between, great_circle_at};
+        // About two samples per cell crossed, by the size of the cells at
+        // the ends and the middle.
+        let size = [a, great_circle_at(a, b, 0.5), b]
+            .iter()
+            .filter_map(|p| geo.cell_at(p[0], p[1]))
+            .map(|c| geo.cell_area(c).sqrt())
+            .fold(f64::MAX, f64::min);
+        let total = angle_between(a, b);
+        let n = if size < f64::MAX && size > 0.0 {
+            ((total / size * 2.0).ceil() as usize + 1).clamp(2, 200_000)
+        } else {
+            2000
+        };
+        let mut path: Vec<usize> = Vec::new();
+        for k in 0..=n {
+            let p = great_circle_at(a, b, k as f64 / n as f64);
+            if let Some(c) = geo.cell_at(p[0], p[1])
+                && path.last() != Some(&c)
+            {
+                path.push(c);
+            }
+        }
+        if path.len() < 2 {
+            self.notify(
+                NoticeKind::Info,
+                "That line crosses fewer than two cells; draw a longer one.".to_string(),
+            );
+            return;
+        }
+        // Distance along the line (radians; km once the radius is known).
+        let mut along = vec![0.0];
+        for w in path.windows(2) {
+            let d = angle_between(geo.centers[w[0]], geo.centers[w[1]]);
+            along.push(along.last().unwrap() + d);
+        }
+        let cells: Vec<Vec<usize>> = path.iter().map(|&c| geo.cell_indices(c)).collect();
+        let var = m.var.path.clone();
+        let dims: Vec<String> = m
+            .spec
+            .dims
+            .iter()
+            .map(|&d| m.var.dims[d].name.clone())
+            .collect();
+        m.transects.push(panes::Transect {
+            ends: [a, b],
+            var: None,
+        });
+        let steps: Vec<(String, usize)> = m
+            .var
+            .dims
+            .iter()
+            .map(|d| d.name.clone())
+            .zip(m.indices.iter().copied())
+            .collect();
+        let dataset = m.dataset;
+        let Some(ds) = self.dataset(dataset) else {
+            return;
+        };
+        let src = ds.source.clone();
+        self.jobs.spawn(move || {
+            let r = src.radius().unwrap_or(6_371_000.0) / 1000.0;
+            let spec = firstlook_core::analysis::DerivedSpec {
+                name: String::new(),
+                op: firstlook_core::analysis::Op::CellPath {
+                    var: var.clone(),
+                    dims: dims.clone(),
+                    cells: cells.clone(),
+                    km: along.iter().map(|t| t * r).collect(),
+                    ends: [a, b],
+                },
+            };
+            Some(Msg::SectionDefined {
+                dataset,
+                from: pane,
+                steps: steps.clone(),
+                result: src.define(&spec).map_err(|e| e.to_string()),
+            })
+        });
+    }
+
     /// Start reads for 3-D panes whose view changed: the wanted step from
     /// the cache if it is there, else a read (cancelling reads for steps no
     /// longer wanted); then one read ahead at a time along time.
@@ -2228,6 +2394,16 @@ impl FirstLookApp {
                         &cancel,
                         &report,
                     ),
+                    SeriesKind::Cells { dims, cells } => firstlook_core::series::cells_mean_series(
+                        source.as_ref(),
+                        &var,
+                        key.along,
+                        dims,
+                        cells,
+                        &key.fixed,
+                        &cancel,
+                        &report,
+                    ),
                 };
                 match values {
                     Err(e) if e.is_cancelled() => None,
@@ -2517,6 +2693,8 @@ impl FirstLookApp {
                 Action::ToGlobe(p) => self.map_to_globe(p),
                 Action::PlotAs(p, what) => self.plot_as(p, what),
                 Action::PickCell { pane, cell } => self.pick_cell(pane, cell),
+                Action::MeshArea { pane, poly, boxed } => self.mesh_area(pane, poly, boxed),
+                Action::MeshLine { pane, a, b } => self.mesh_line(pane, a, b),
                 Action::ToggleLink(p) => {
                     if let Some(e) = self.panes.get_mut(&p) {
                         e.linked = !e.linked;
@@ -2615,7 +2793,9 @@ impl FirstLookApp {
     fn prune_markers(&mut self) {
         let has_any = self.panes.values().any(|e| match &e.pane {
             Pane::Map(m) => !m.markers.is_empty() || !m.areas.is_empty() || !m.transects.is_empty(),
-            Pane::Mesh(m) => !m.markers.is_empty(),
+            Pane::Mesh(m) => {
+                !m.markers.is_empty() || !m.areas.is_empty() || !m.transects.is_empty()
+            }
             _ => false,
         });
         if !has_any {
@@ -2647,7 +2827,12 @@ impl FirstLookApp {
                     m.transects
                         .retain(|t| t.var.as_ref().is_none_or(|v| shown.contains(v)));
                 }
-                Pane::Mesh(m) => m.markers.retain(|mk| live.contains(&mk.series)),
+                Pane::Mesh(m) => {
+                    m.markers.retain(|mk| live.contains(&mk.series));
+                    m.areas.retain(|a| live.contains(&a.series));
+                    m.transects
+                        .retain(|t| t.var.as_ref().is_none_or(|v| shown.contains(v)));
+                }
                 _ => {}
             }
         }
@@ -2655,9 +2840,16 @@ impl FirstLookApp {
 
     fn forget_markers(&mut self, series: &[u64]) {
         for e in self.panes.values_mut() {
-            if let Pane::Map(m) = &mut e.pane {
-                m.markers.retain(|mk| !series.contains(&mk.series));
-                m.areas.retain(|a| !series.contains(&a.series));
+            match &mut e.pane {
+                Pane::Map(m) => {
+                    m.markers.retain(|mk| !series.contains(&mk.series));
+                    m.areas.retain(|a| !series.contains(&a.series));
+                }
+                Pane::Mesh(m) => {
+                    m.markers.retain(|mk| !series.contains(&mk.series));
+                    m.areas.retain(|a| !series.contains(&a.series));
+                }
+                _ => {}
             }
         }
     }
@@ -2947,6 +3139,15 @@ impl FirstLookApp {
         });
     }
 
+    /// The section lines drawn on a map or mesh pane.
+    fn transects_mut(&mut self, pane: PaneId) -> Option<&mut Vec<panes::Transect>> {
+        match self.panes.get_mut(&pane).map(|e| &mut e.pane)? {
+            Pane::Map(m) => Some(&mut m.transects),
+            Pane::Mesh(m) => Some(&mut m.transects),
+            _ => None,
+        }
+    }
+
     /// Plot a new section: a vertical section (distance × level) as a map
     /// when the field has levels, else a line of values against distance.
     fn on_section(
@@ -2959,10 +3160,10 @@ impl FirstLookApp {
         let var = match result {
             Ok(v) => v,
             Err(e) => {
-                if let Some(Pane::Map(m)) = self.panes.get_mut(&from).map(|e| &mut e.pane)
-                    && let Some(i) = m.transects.iter().rposition(|t| t.var.is_none())
+                if let Some(ts) = self.transects_mut(from)
+                    && let Some(i) = ts.iter().rposition(|t| t.var.is_none())
                 {
-                    m.transects.remove(i);
+                    ts.remove(i);
                 }
                 self.notify(
                     NoticeKind::Error,
@@ -2973,8 +3174,8 @@ impl FirstLookApp {
         };
         self.refresh_meta(dataset);
         // The newest line on the source map belongs to this section.
-        if let Some(Pane::Map(m)) = self.panes.get_mut(&from).map(|e| &mut e.pane)
-            && let Some(t) = m.transects.iter_mut().rev().find(|t| t.var.is_none())
+        if let Some(ts) = self.transects_mut(from)
+            && let Some(t) = ts.iter_mut().rev().find(|t| t.var.is_none())
         {
             t.var = Some(var.path.clone());
         }

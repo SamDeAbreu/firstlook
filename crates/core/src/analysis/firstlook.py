@@ -252,6 +252,25 @@ class FirstLook:
             return Field(r, dims + [dim], {**{d: f.idx[d] for d in dims}, dim: np.arange(n)})
         return self._lazy(dims + [dim], run, f, need=lambda w: self._drop(w, x, y, dim))
 
+    def cells(self, f, dims, idx, dim):
+        """Values at a list of mesh cells (idx: each cell's indices along dims, one
+        list per dimension). The cells become dimension dim."""
+        rest = [d for d in f.dims if d not in dims]
+        n = len(idx[0])
+
+        def run(f):
+            g = np.moveaxis(np.asarray(f), [f.dims.index(d) for d in dims],
+                            list(range(-len(dims), 0)))
+            r = g[(Ellipsis, *[np.asarray(i, dtype=np.int64) for i in idx])]
+            return Field(r, rest + [dim], {**{d: f.idx[d] for d in rest}, dim: np.arange(n)})
+        return self._lazy(rest + [dim], run, f, need=lambda w: self._drop(w, *dims, dim))
+
+    @staticmethod
+    def given(values, dim):
+        """Values given in the script, along dimension dim."""
+        v = np.asarray(values, dtype=float)
+        return Field(v, [dim], {dim: np.arange(len(v))})
+
     def distance(self, x, y, a, b, n, dim, metres=False):
         """Distance from the start at each point of the section from a to b:
 #> sphere

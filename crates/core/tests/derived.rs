@@ -1402,3 +1402,109 @@ fn chosen_dimensions_drive_the_derivatives() {
         .to_string();
     assert!(e.contains("no x"), "{e}");
 }
+
+#[test]
+fn cell_paths_pick_the_listed_cells_with_their_distances() {
+    // f(t, lev, cell) = 100 t + 10 lev + cell on a 6-cell mesh.
+    let (nt, nl, nc) = (2, 3, 6);
+    let mut f = vec![];
+    for t in 0..nt {
+        for l in 0..nl {
+            for c in 0..nc {
+                f.push((100 * t + 10 * l + c) as f64);
+            }
+        }
+    }
+    let r = |n: usize| (0..n).map(|i| i as f64).collect::<Vec<_>>();
+    let mem = MemSource::new(
+        "mesh",
+        vec![
+            (
+                "time",
+                vec![("time", nt)],
+                vec![("units", s("days since 2000-01-01"))],
+                r(nt),
+            ),
+            ("lev", vec![("lev", nl)], vec![("units", s("m"))], r(nl)),
+            (
+                "f",
+                vec![("time", nt), ("lev", nl), ("nCells", nc)],
+                vec![("units", s("K"))],
+                f,
+            ),
+        ],
+    );
+    let src = DerivedSource::new(Arc::new(mem), new_block_cache(1 << 20), None);
+    let cells = vec![vec![4], vec![1], vec![5]];
+    let v = src
+        .define(&DerivedSpec {
+            name: String::new(),
+            op: Op::CellPath {
+                var: "/f".into(),
+                dims: vec!["nCells".into()],
+                cells,
+                km: vec![0.0, 120.0, 250.0],
+                ends: [[10.0, -5.0], [20.0, 5.0]],
+            },
+        })
+        .unwrap();
+    // (time, lev, points), the points along the last dimension.
+    assert_eq!(v.shape(), vec![nt, nl, 3]);
+    assert_eq!(v.units(), Some("K"));
+    let got = read_all(&src, &v.path);
+    let mut want = vec![];
+    for t in 0..nt {
+        for l in 0..nl {
+            for c in [4, 1, 5] {
+                want.push((100 * t + 10 * l + c) as f64);
+            }
+        }
+    }
+    assert_eq!(got, want);
+    // A part of it: the second level, last two points.
+    let part = src
+        .read_f64(
+            &v.path,
+            &Hyperslab(vec![
+                DimSlice {
+                    start: 1,
+                    count: 1,
+                    stride: 1,
+                },
+                DimSlice {
+                    start: 1,
+                    count: 1,
+                    stride: 1,
+                },
+                DimSlice {
+                    start: 1,
+                    count: 2,
+                    stride: 1,
+                },
+            ]),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(part.data.to_vec(), vec![111.0, 115.0]);
+    // Its distance coordinate.
+    let dist = &v.dims[2].name;
+    let dpath = src
+        .metadata()
+        .all_variables()
+        .find(|x| x.name == *dist)
+        .map(|x| x.path.clone())
+        .unwrap();
+    assert_eq!(read_all(&src, &dpath), vec![0.0, 120.0, 250.0]);
+    // A cell outside the mesh is refused.
+    let bad = src.define(&DerivedSpec {
+        name: String::new(),
+        op: Op::CellPath {
+            var: "/f".into(),
+            dims: vec!["nCells".into()],
+            cells: vec![vec![9]],
+            km: vec![0.0],
+            ends: [[0.0, 0.0], [1.0, 1.0]],
+        },
+    });
+    assert!(bad.is_err());
+}

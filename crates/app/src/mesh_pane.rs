@@ -29,6 +29,15 @@ pub struct CellMarker {
     pub color: Color32,
 }
 
+/// An averaged box or polygon drawn on a mesh: its outline in longitude/
+/// latitude (degrees), sampled densely enough to bend with the projection.
+#[derive(Debug, Clone)]
+pub struct MeshArea {
+    pub series: u64,
+    pub outline: Vec<[f64; 2]>,
+    pub color: Color32,
+}
+
 pub struct MeshPane {
     pub dataset: DatasetId,
     pub source_uid: u64,
@@ -55,6 +64,11 @@ pub struct MeshPane {
     pub coastlines: bool,
     pub graticule: bool,
     pub markers: Vec<CellMarker>,
+    pub areas: Vec<MeshArea>,
+    /// Lines drawn for sections (longitude/latitude ends).
+    pub transects: Vec<crate::panes::Transect>,
+    /// Shift-drag start (projection plane) while drawing an area box.
+    pub area_drag: Option<[f64; 2]>,
     /// Draw the markers (where series were taken).
     pub show_marks: bool,
     pub error: Option<String>,
@@ -108,6 +122,9 @@ impl MeshPane {
             show_marks: true,
             graticule: true,
             markers: vec![],
+            areas: vec![],
+            transects: vec![],
+            area_drag: None,
             error: None,
             link_view: false,
             tool: Default::default(),

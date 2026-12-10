@@ -551,6 +551,33 @@ impl Gen<'_> {
                     if metres { ", metres=True" } else { "" }
                 )
             }
+            Op::CellPath {
+                var: input,
+                dims,
+                cells,
+                ..
+            } => {
+                let line = var.dims.last().map(|d| d.name.clone()).unwrap_or_default();
+                let f = self.value(None, input)?;
+                let names: Vec<String> = dims.iter().map(|d| py_str(d)).collect();
+                let cols: Vec<String> = (0..dims.len())
+                    .map(|j| {
+                        let v: Vec<String> = cells.iter().map(|c| c[j].to_string()).collect();
+                        format!("[{}]", v.join(", "))
+                    })
+                    .collect();
+                format!(
+                    "fl.cells({f}, [{}], [{}], {})",
+                    names.join(", "),
+                    cols.join(", "),
+                    py_str(&line)
+                )
+            }
+            Op::CellPathDistance { km, .. } => {
+                let line = var.dims.first().map(|d| d.name.clone()).unwrap_or_default();
+                let v: Vec<String> = km.iter().map(|k| num(*k)).collect();
+                format!("fl.given([{}], {})", v.join(", "), py_str(&line))
+            }
             Op::Expr { .. } => self.expr(path, &mut lines)?,
         };
         self.lines.extend(lines);
@@ -952,7 +979,10 @@ fn describe(op: &Op) -> String {
         Op::Difference { a, b } => format!("{} minus {}", a.var, b.var),
         Op::Convert { var, units, .. } => format!("{var} in {units}"),
         Op::Section { var, .. } => format!("{var} along a section"),
-        Op::SectionDistance { .. } => "distance along a section".into(),
+        Op::SectionDistance { .. } | Op::CellPathDistance { .. } => {
+            "distance along a section".into()
+        }
+        Op::CellPath { var, .. } => format!("{var} along a section"),
         Op::Expr { src, .. } => src.clone(),
     }
 }

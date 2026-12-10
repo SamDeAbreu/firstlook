@@ -3,7 +3,7 @@
 #![cfg(feature = "netcdf")]
 
 use firstlook_core::open::open_path;
-use firstlook_core::series::{area_mean_series, point_series};
+use firstlook_core::series::{area_mean_series, cells_mean_series, point_series};
 use firstlook_core::source::LatencySource;
 use firstlook_core::tiles::{PlaneKey, TileKey, get_tile, new_block_cache};
 use firstlook_core::{CancelToken, DataSource};
@@ -212,5 +212,62 @@ fn latency_wrapper_delays_and_cancels() {
         )
         .unwrap_err()
         .is_cancelled()
+    );
+}
+
+#[test]
+fn cell_means_weigh_each_listed_cell() {
+    let src = fixture();
+    let var = src.metadata().variable("/sst").unwrap().clone();
+    // Cells (j, i): (2, 10) weight 1 and (5, 30) weight 3; (0, 0) at t = 0
+    // is missing and left out.
+    let cells = vec![(vec![2, 10], 1.0), (vec![5, 30], 3.0), (vec![0, 0], 1.0)];
+    let m = cells_mean_series(
+        src.as_ref(),
+        &var,
+        0,
+        &[1, 2],
+        &cells,
+        &[0, 0, 0],
+        &CancelToken::new(),
+        &|_| {},
+    )
+    .unwrap();
+    for (t, v) in m.iter().enumerate() {
+        let (a, b, c) = (expected(t, 2, 10), expected(t, 5, 30), expected(t, 0, 0));
+        let want = if t == 0 {
+            (a + 3.0 * b) / 4.0
+        } else {
+            (a + 3.0 * b + c) / 5.0
+        };
+        assert!((v - want).abs() < 1e-3, "{t}: {v} vs {want}");
+    }
+    // Cells outside the grid, or along the series' own dimension, are refused.
+    let bad = [(vec![2, 99], 1.0)];
+    assert!(
+        cells_mean_series(
+            src.as_ref(),
+            &var,
+            0,
+            &[1, 2],
+            &bad,
+            &[0, 0, 0],
+            &CancelToken::new(),
+            &|_| {}
+        )
+        .is_err()
+    );
+    assert!(
+        cells_mean_series(
+            src.as_ref(),
+            &var,
+            0,
+            &[0, 2],
+            &cells,
+            &[0, 0, 0],
+            &CancelToken::new(),
+            &|_| {}
+        )
+        .is_err()
     );
 }

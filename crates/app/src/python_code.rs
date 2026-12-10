@@ -838,6 +838,12 @@ impl FirstLookApp {
                     SeriesKind::Area {
                         y_dim, y: (a, b), ..
                     } if d == *y_dim => Idx::Range(*a, *b),
+                    SeriesKind::Cells { dims, cells } if dims.contains(&d) => {
+                        let j = dims.iter().position(|&h| h == d).unwrap_or(0);
+                        let lo = cells.iter().map(|c| c.0[j]).min().unwrap_or(0);
+                        let hi = cells.iter().map(|c| c.0[j]).max().unwrap_or(0) + 1;
+                        Idx::Range(lo, hi)
+                    }
                     _ => {
                         notes.push(step_note(&s.coords[d], fixed));
                         Idx::At(fixed)
@@ -937,6 +943,48 @@ impl FirstLookApp {
                             pos(*x_dim)
                         );
                     }
+                }
+                SeriesKind::Cells { dims, cells } => {
+                    if cells.len() > 40_000 {
+                        return Err("the area covers too many cells to write them out".into());
+                    }
+                    let kept: Vec<usize> = (0..s.var.ndim())
+                        .filter(|&d| d == s.along || dims.contains(&d))
+                        .collect();
+                    let pa = kept.iter().position(|&k| k == s.along).unwrap_or(0);
+                    let _ = writeln!(out, "box{n} = {read}");
+                    let mut picks = Vec::new();
+                    for d in &kept {
+                        if *d == s.along {
+                            continue;
+                        }
+                        let j = dims.iter().position(|h| h == d).unwrap_or(0);
+                        let lo = cells.iter().map(|c| c.0[j]).min().unwrap_or(0);
+                        let v: Vec<String> =
+                            cells.iter().map(|c| (c.0[j] - lo).to_string()).collect();
+                        let _ = writeln!(
+                            out,
+                            "i{n}_{j} = np.array([{}])  # the cells along {}",
+                            v.join(", "),
+                            s.var.dims[*d].name
+                        );
+                        picks.push(format!("i{n}_{j}"));
+                    }
+                    let w: Vec<String> = cells.iter().map(|c| format!("{:.6e}", c.1)).collect();
+                    let _ = writeln!(
+                        out,
+                        "w{n} = np.array([{}])  # each cell's area",
+                        w.join(", ")
+                    );
+                    let _ = writeln!(
+                        out,
+                        "v{n} = np.ma.masked_invalid(np.moveaxis(box{n}, {pa}, 0)[(slice(None), {})])",
+                        picks.join(", ")
+                    );
+                    let _ = writeln!(
+                        out,
+                        "s{n} = np.ma.average(v{n}, axis=1, weights=np.broadcast_to(w{n}, v{n}.shape))  # area-weighted mean"
+                    );
                 }
                 _ => {
                     let _ = writeln!(out, "s{n} = {read}");
