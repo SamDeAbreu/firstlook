@@ -104,7 +104,7 @@ Every picture below is the FirstLook window or one of its exports. The text besi
 - **Instant on big files.** Opens multi-GB NetCDF-4 and HDF5 files at once and streams only what is on screen, at screen resolution.
 - **Remote data, local speed.** Connects to a cluster over SSH (Duo/2FA, Slurm), runs a small agent next to the data, and sends back only what you look at. Files never leave the cluster.
 - **Maps, globes and 3-D.** Eight projections and a globe, 270 colormaps, coastlines, overlays; volumes, surfaces and point clouds; curvilinear grids and unstructured meshes (UGRID, MPAS, ICON, cubed sphere); projected and rotated-pole grids placed by their grid mapping.
-- **Linked panes.** Maps, time series, profiles, sections and area means side by side, stepping through time together. Click a map for its time series; drag the time marker to move every pane.
+- **Linked panes.** Maps, time series, profiles, sections and area means side by side, stepping through time together. Pick a point on a map for its time series; drag the time marker to move every pane.
 - **Analysis on the fly.** Derivatives of any order, gradient, divergence, vorticity and curl on the sphere, anomalies, differences and unit conversions, computed where the data is.
 - **Animation.** Buffered playback through time, exported as GIF or MP4.
 - **Publication figures.** A page editor with panel letters, shared colorbars and LaTeX-style math, in matplotlib's look. Exports vector PDF/SVG, high-dpi PNG/TIFF, or a matplotlib script with its data.
@@ -123,7 +123,7 @@ Get them from the [releases](https://github.com/SamDeAbreu/nc-dataview/releases)
 ## Quick start
 
 1. **Open a file:** **File → View → Open local…**, drag it onto the window, or `firstlook path/to/file.nc`.
-2. **Click a variable** to map it. Click the map for a time series; the arrow keys step through time, Space plays.
+2. **Click a variable** to map it. Pick the **Point** tool (the pin in the map's corner) and click the map for a time series; the arrow keys step through time, Space plays.
 3. **Explore:** pick **Globe**, **Volume** or a projection under *Plot type*, split panes from their tab bars, and **File → View → Share session** to save or send the whole view.
 4. **On a cluster:** **File → View → Open remote…**, choose your host, and browse the files where they are. For Yale's Bouchet, follow [docs/BOUCHET.md](docs/BOUCHET.md).
 

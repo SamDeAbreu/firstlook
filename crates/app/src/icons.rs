@@ -41,6 +41,7 @@ pub enum Icon {
     PanelLeft,
     PanelRight,
     ToolPan,
+    ToolPoint,
     ToolBox,
     ToolPolygon,
     ToolLine,
@@ -333,6 +334,12 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(&[(6.0, 12.5), (8.0, 14.5), (10.0, 12.5)]);
             line(&[(3.5, 6.0), (1.5, 8.0), (3.5, 10.0)]);
             line(&[(12.5, 6.0), (14.5, 8.0), (12.5, 10.0)]);
+        }
+        Icon::ToolPoint => {
+            // A map pin.
+            p.circle_stroke(at(8.0, 6.0), 4.0 * u, st);
+            p.circle_filled(at(8.0, 6.0), 1.4 * u, color);
+            line(&[(5.2, 8.9), (8.0, 14.5), (10.8, 8.9)]);
         }
         Icon::ToolBox => {
             for (a, b) in [

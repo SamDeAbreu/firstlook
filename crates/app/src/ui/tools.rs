@@ -9,9 +9,11 @@ use egui::{Color32, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, pos2, vec2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tool {
-    /// Drag to pan; click for the time series at a point.
+    /// Drag to pan.
     #[default]
     Pan,
+    /// Click a point: its time series (drag still pans).
+    Point,
     /// Drag a box: its mean over time.
     Box,
     /// Click corners, double-click to finish: the polygon's mean over time.
@@ -23,8 +25,9 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 5] = [
+    pub const ALL: [Tool; 6] = [
         Tool::Pan,
+        Tool::Point,
         Tool::Box,
         Tool::Polygon,
         Tool::Line,
@@ -38,6 +41,7 @@ impl Tool {
     fn icon(self) -> Icon {
         match self {
             Tool::Pan => Icon::ToolPan,
+            Tool::Point => Icon::ToolPoint,
             Tool::Box => Icon::ToolBox,
             Tool::Polygon => Icon::ToolPolygon,
             Tool::Line => Icon::ToolLine,
@@ -47,8 +51,9 @@ impl Tool {
 
     pub fn tip(self) -> &'static str {
         match self {
-            Tool::Pan => {
-                "Pan and pick: drag to move, scroll to zoom, click a point for its time series"
+            Tool::Pan => "Pan: drag to move, scroll to zoom",
+            Tool::Point => {
+                "Point: click a point to plot its time series (drag still moves the map)"
             }
             Tool::Box => {
                 "Box mean: drag a box to plot its area-weighted mean over time (Shift+drag works with any tool)"
@@ -131,7 +136,8 @@ pub fn toolbar(ui: &mut Ui, rect: Rect, id: egui::Id, tool: &mut Tool, draft: &m
     // The pen's shapes, beside the strip.
     let mut all = strip;
     if let Tool::Draw(kind) = *tool {
-        let y = strip.min.y + pad + 4.0 * size;
+        let pen = Tool::ALL.len() - 1;
+        let y = strip.min.y + pad + pen as f32 * size;
         let w = 62.0;
         let flyout = Rect::from_min_size(
             egui::pos2(strip.max.x + 4.0, y - pad),
@@ -185,7 +191,9 @@ pub fn toolbar(ui: &mut Ui, rect: Rect, id: egui::Id, tool: &mut Tool, draft: &m
 pub fn pans(resp: &Response, tool: Tool, area_mode: bool) -> bool {
     resp.dragged_by(egui::PointerButton::Secondary)
         || resp.dragged_by(egui::PointerButton::Middle)
-        || (tool == Tool::Pan && !area_mode && resp.dragged_by(egui::PointerButton::Primary))
+        || (matches!(tool, Tool::Pan | Tool::Point)
+            && !area_mode
+            && resp.dragged_by(egui::PointerButton::Primary))
 }
 
 /// Run the polygon and line tools. `to_idx` maps a screen point to source

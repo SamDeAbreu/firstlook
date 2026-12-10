@@ -447,6 +447,15 @@ impl FirstLookApp {
         }
     }
 
+    /// Where a map pane was last drawn (for tests).
+    #[doc(hidden)]
+    pub fn map_rect(&self, id: PaneId) -> Option<egui::Rect> {
+        match self.panes.get(&id).map(|e| &e.pane) {
+            Some(Pane::Map(m)) => m.last_rect,
+            _ => None,
+        }
+    }
+
     /// The panes (for tests).
     #[doc(hidden)]
     pub fn pane_ids(&self) -> Vec<PaneId> {

@@ -2505,7 +2505,7 @@ impl FirstLookApp {
                 Action::SetIndex { pane, dim, index } => self.set_index(pane, dim, index),
                 Action::Split { pane, dir } => {
                     let id = self.add_pane(Pane::Empty);
-                    ui::layout::split(&mut self.tree, pane, id, dir, 0.5);
+                    ui::layout::split_even(&mut self.tree, pane, id, dir);
                     self.focused = Some(id);
                 }
                 Action::Close(p) => {

@@ -560,7 +560,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
     if resp.clicked()
         && (!ctx.print || ctx.tools)
         && !shift
-        && m.tool == super::tools::Tool::Pan
+        && m.tool == super::tools::Tool::Point
         && ctx.focused
         && let Some(p) = resp.interact_pointer_pos()
         && !strip.contains(p)

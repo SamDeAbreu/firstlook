@@ -48,7 +48,7 @@ pub fn show(app: &mut FirstLookApp, ctx: &egui::Context) {
                             ("R or double-click", "Reset the view"),
                             ("Scroll / pinch", "Zoom at the pointer"),
                             ("Drag", "Pan"),
-                            ("Click a map", "Time series at that point (click once to focus a pane)"),
+                            ("Point tool, then click a map", "Time series at that point (the pin in the map's tool strip)"),
                             ("Shift+drag on a map", "Box-mean time series (also the box tool)"),
                             ("Right-click a map", "Plot along any dimension through that point"),
                             ("Right / middle drag", "Pan, whichever map tool is selected"),

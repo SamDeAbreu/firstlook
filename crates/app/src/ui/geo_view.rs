@@ -621,7 +621,7 @@ pub fn show(
     if resp.clicked()
         && !ctx.print
         && !shift
-        && m.tool == super::tools::Tool::Pan
+        && m.tool == super::tools::Tool::Point
         && ctx.focused
         && let Some(p) = resp.interact_pointer_pos()
         && !strip.contains(p)

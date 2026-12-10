@@ -1698,7 +1698,7 @@ fn view(
         }
         ui.label(
             RichText::new(
-                "Click the map (once it has focus) for a time series at that point. The tools in the map's corner average a box or polygon, draw a section line, or add annotations; right-click a point for profiles through it.",
+                "The tools in the map's corner: the pin plots the time series at a clicked point; the others average a box or polygon, draw a section line, or add annotations. Right-click a point for profiles through it.",
             )
             .weak()
             .small(),
@@ -1805,7 +1805,7 @@ fn line_controls(
     line_axes(ui, id, l, in_figure);
     section(ui, "Series", true, |ui| {
         if l.series.is_empty() {
-            ui.label(RichText::new("Click a map to add the time series at a point, use the box or polygon tool for an area mean, right-click a map point for a profile, or right-click a variable → Add as a line series.").weak());
+            ui.label(RichText::new("Use a map's point tool (the pin) to add the time series at a point, the box or polygon tool for an area mean, right-click a map point for a profile, or right-click a variable → Add as a line series.").weak());
         }
         for s in &mut l.series {
             ui.horizontal(|ui| {

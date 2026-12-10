@@ -158,7 +158,7 @@ pub fn show(ctx: &mut PaneCtx, p: &mut LinePane, ui: &mut Ui) {
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
-            "No series yet.\nClick a point on a map to plot its time series here,\nor use the box or polygon tool on a map to average an area.",
+            "No series yet.\nUse a map's point tool (the pin) to plot a time series here,\nor the box or polygon tool to average an area.",
             FontId::proportional(14.0),
             weak,
         );

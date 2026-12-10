@@ -370,6 +370,50 @@ impl Behavior<PaneId> for Shell<'_> {
     }
 }
 
+/// Put `new` beside `target_pane` in direction `dir`, and give every pane in
+/// that row (or column) the same share: a new pane takes room from all of
+/// them, not only from the one it was split from.
+pub fn split_even(
+    tree: &mut egui_tiles::Tree<PaneId>,
+    target_pane: PaneId,
+    new: PaneId,
+    dir: LinearDir,
+) {
+    split(tree, target_pane, new, dir, 0.5);
+    let Some(new_tile) = tree.tiles.find_pane(&new) else {
+        return;
+    };
+    // `split` made a two-pane container; when its parent runs the same way,
+    // put both in the parent instead (as the layout's own clean-up would).
+    let Some(pair) = tree.tiles.parent_of(new_tile) else {
+        return;
+    };
+    let Some(egui_tiles::Tile::Container(egui_tiles::Container::Linear(l))) = tree.tiles.get(pair)
+    else {
+        return;
+    };
+    let kids = l.children.clone();
+    let mut row = pair;
+    if let Some(up) = tree.tiles.parent_of(pair)
+        && let Some(egui_tiles::Tile::Container(egui_tiles::Container::Linear(p))) =
+            tree.tiles.get_mut(up)
+        && p.dir == dir
+        && let Some(at) = p.children.iter().position(|c| *c == pair)
+    {
+        p.children.splice(at..=at, kids.iter().copied());
+        p.shares.retain(|t| t != pair);
+        tree.tiles.remove(pair);
+        row = up;
+    }
+    if let Some(egui_tiles::Tile::Container(egui_tiles::Container::Linear(l))) =
+        tree.tiles.get_mut(row)
+    {
+        for c in l.children.clone() {
+            l.shares.set_share(c, 1.0);
+        }
+    }
+}
+
 /// Put `new` beside `target` (a pane tile or its tab group) in direction `dir`.
 pub fn split(
     tree: &mut egui_tiles::Tree<PaneId>,
@@ -521,5 +565,54 @@ mod tests {
         remove(&mut tree, 2);
         assert_eq!(panes_in(&tree), vec![1, 3, 4]);
         assert!(tree.tiles.find_pane(&3).is_some());
+    }
+
+    #[test]
+    fn split_buttons_share_the_row_evenly() {
+        let mut tree = egui_tiles::Tree::empty(egui::Id::unique("t"));
+        tree.root = Some(tree.tiles.insert_pane(1));
+        let shares = |tree: &egui_tiles::Tree<PaneId>, pane: PaneId| {
+            let t = tree.tiles.find_pane(&pane).unwrap();
+            let Some(egui_tiles::Tile::Container(egui_tiles::Container::Linear(l))) =
+                tree.tiles.get(tree.tiles.parent_of(t).unwrap())
+            else {
+                panic!("not in a row")
+            };
+            (
+                l.dir,
+                l.children.len(),
+                l.shares.iter().map(|(_, s)| *s).collect::<Vec<_>>(),
+            )
+        };
+        // Three panes side by side, then a fourth from the middle one: all
+        // four in one row, the same width.
+        split_even(&mut tree, 1, 2, LinearDir::Horizontal);
+        split_even(&mut tree, 2, 3, LinearDir::Horizontal);
+        split_even(&mut tree, 2, 4, LinearDir::Horizontal);
+        let (dir, n, s) = shares(&tree, 4);
+        assert_eq!((dir, n), (LinearDir::Horizontal, 4));
+        assert!(s.iter().all(|x| (x - s[0]).abs() < 1e-6), "{s:?}");
+        let row: Vec<PaneId> = {
+            let Some(egui_tiles::Tile::Container(egui_tiles::Container::Linear(l))) =
+                tree.tiles.get(tree.root.unwrap())
+            else {
+                panic!()
+            };
+            l.children
+                .iter()
+                .map(|c| match tree.tiles.get(*c) {
+                    Some(egui_tiles::Tile::Pane(p)) => *p,
+                    _ => 0,
+                })
+                .collect()
+        };
+        assert_eq!(row, vec![1, 2, 4, 3]);
+        // Below one of them: that column is split in two, the row kept.
+        split_even(&mut tree, 3, 5, LinearDir::Vertical);
+        let (dir, n, s) = shares(&tree, 5);
+        assert_eq!((dir, n), (LinearDir::Vertical, 2));
+        assert!((s[0] - s[1]).abs() < 1e-6);
+        assert_eq!(shares(&tree, 1).1, 4);
+        assert_eq!(panes_in(&tree), vec![1, 2, 3, 4, 5]);
     }
 }

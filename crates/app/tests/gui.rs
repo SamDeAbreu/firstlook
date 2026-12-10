@@ -546,3 +546,49 @@ fn removing_then_defining_a_name_again_shows_the_new_values() {
         b[i]
     );
 }
+
+/// A click with the mouse at `at`.
+fn click_at(h: &mut Harness<'_, FirstLookApp>, at: egui::Pos2) {
+    h.event(egui::Event::PointerMoved(at));
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+    }
+    for _ in 0..3 {
+        h.step();
+    }
+}
+
+#[test]
+fn a_click_plots_a_time_series_only_with_the_point_tool() {
+    let mut h = app(vec![data("cf_basic.nc")]);
+    wait(&mut h, "the map pane", |h| has(h, "Close this pane"));
+    let map = h.state().focused_id().unwrap();
+    wait(&mut h, "the map drawn", |h| {
+        h.state().map_rect(map).is_some()
+    });
+    let r = h.state().map_rect(map).unwrap();
+    let panes = h.state().pane_ids().len();
+    // The pan tool (the default): a click on the map plots nothing.
+    click_at(&mut h, r.center());
+    assert_eq!(
+        h.state().pane_ids().len(),
+        panes,
+        "a click with the pan tool plotted"
+    );
+    // The point tool, second in the strip in the map's corner.
+    click_at(&mut h, r.left_top() + egui::vec2(26.0, 54.0));
+    click_at(&mut h, r.center());
+    wait(&mut h, "the time series", |h| {
+        h.state()
+            .pane_ids()
+            .into_iter()
+            .any(|p| h.state().series_values(p).len() == 1)
+    });
+}
