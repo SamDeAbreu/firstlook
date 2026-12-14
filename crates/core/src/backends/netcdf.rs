@@ -102,6 +102,9 @@ impl NetcdfSource {
         let mut ncid = 0;
         {
             let _g = nc_lock!();
+            // Before opening: netCDF-C marks variables whose filters HDF5
+            // lacks as unreadable when it opens the file.
+            super::h5chunks::register_zstd();
             // SAFETY: valid C string and out-pointer.
             let code = unsafe { nc::nc_open(cpath.as_ptr(), nc::NC_NOWRITE, &mut ncid) };
             check(code).map_err(|e| Error::Open {
@@ -128,7 +131,7 @@ impl NetcdfSource {
         if src.is_hdf5_based() && std::env::var_os("FIRSTLOOK_NO_FAST_CHUNKS").is_none() {
             src.h5 = H5File::open(path, &cpath);
         }
-        let root = src.read_group(ncid, "/", "/")?;
+        let root = src.read_group(ncid, "/", "/", &HashMap::new())?;
         let title = src.location.file_name();
         src.meta = Arc::new(DatasetMeta {
             title,
@@ -236,7 +239,20 @@ impl NetcdfSource {
         }
     }
 
-    fn read_group(&mut self, ncid: c_int, name: &str, path: &str) -> Result<Group> {
+    /// Read a group and its sub-groups. `visible` maps the ids of the
+    /// dimensions defined in the parent groups to their descriptions.
+    ///
+    /// Each dimension is described once, here, and looked up by id for every
+    /// variable: asking netCDF-C for the length of an unlimited dimension
+    /// scans every variable, so asking per variable made opening quadratic in
+    /// the number of variables.
+    fn read_group(
+        &mut self,
+        ncid: c_int,
+        name: &str,
+        path: &str,
+        visible: &HashMap<c_int, Dimension>,
+    ) -> Result<Group> {
         let mut group = Group {
             name: name.to_string(),
             path: path.to_string(),
@@ -252,13 +268,16 @@ impl NetcdfSource {
             check(unsafe { nc::nc_inq_dimids(ncid, &mut ndims, dimids.as_mut_ptr(), 0) })?;
         }
         let unlimited = unlimited_dims(ncid);
+        let mut visible = visible.clone();
         for id in dimids {
             let (dname, len) = dim_info(ncid, id)?;
-            group.dims.push(Dimension {
+            let dim = Dimension {
                 name: dname,
                 len,
                 unlimited: unlimited.contains(&id),
-            });
+            };
+            visible.insert(id, dim.clone());
+            group.dims.push(dim);
         }
 
         group.attrs = read_attrs(ncid, nc::NC_GLOBAL)?;
@@ -271,7 +290,7 @@ impl NetcdfSource {
             check(unsafe { nc::nc_inq_varids(ncid, &mut nvars, varids.as_mut_ptr()) })?;
         }
         for varid in varids {
-            match self.read_variable(ncid, varid, path) {
+            match self.read_variable(ncid, varid, path, &visible) {
                 Ok(v) => group.variables.push(v),
                 Err(e) => log::warn!("skipping variable {varid} in {path}: {e}"),
             }
@@ -289,13 +308,21 @@ impl NetcdfSource {
                 check(unsafe { nc::nc_inq_grpname(gid, buf.as_mut_ptr().cast()) })?;
                 let gname = buf_to_string(&buf);
                 let gpath = join_path(path, &gname);
-                group.groups.push(self.read_group(gid, &gname, &gpath)?);
+                group
+                    .groups
+                    .push(self.read_group(gid, &gname, &gpath, &visible)?);
             }
         }
         Ok(group)
     }
 
-    fn read_variable(&mut self, ncid: c_int, varid: c_int, group_path: &str) -> Result<Variable> {
+    fn read_variable(
+        &mut self,
+        ncid: c_int,
+        varid: c_int,
+        group_path: &str,
+        visible: &HashMap<c_int, Dimension>,
+    ) -> Result<Variable> {
         let mut buf = name_buf();
         let (mut xtype, mut ndims, mut natts) = (0, 0, 0);
         // SAFETY: query ndims first, then the dimids.
@@ -325,15 +352,21 @@ impl NetcdfSource {
                 )
             })?;
         }
-        let unlimited = unlimited_dims_all(ncid);
         let mut dims = Vec::with_capacity(dimids.len());
         for id in &dimids {
-            let (dname, len) = dim_info(ncid, *id)?;
-            dims.push(Dimension {
-                name: dname,
-                len,
-                unlimited: unlimited.contains(id),
-            });
+            let dim = match visible.get(id) {
+                Some(d) => d.clone(),
+                // Not defined in this group or a parent (not expected).
+                None => {
+                    let (name, len) = dim_info(ncid, *id)?;
+                    Dimension {
+                        name,
+                        len,
+                        unlimited: unlimited_dims_all(ncid).contains(id),
+                    }
+                }
+            };
+            dims.push(dim);
         }
         let path = join_path(group_path, &name);
         let dtype = map_type(xtype);
@@ -382,6 +415,13 @@ impl NetcdfSource {
         if total == 0 {
             return Ok(NdArray::new(out_shape, out));
         }
+        let check_read = |code: c_int| {
+            if code == nc::NC_ENOFILTER {
+                Err(filter_error(var, h))
+            } else {
+                check_read(code)
+            }
+        };
         if slab.0.is_empty() {
             // Scalar variable.
             let _g = nc_lock!();
@@ -641,6 +681,42 @@ fn storage_info(ncid: c_int, varid: c_int, ndims: usize) -> Storage {
         storage.filters.insert(0, "shuffle".into());
     }
     storage
+}
+
+/// The error for a variable whose compression HDF5 cannot undo. The caller
+/// holds the lock.
+fn filter_error(var: &str, h: VarHandle) -> Error {
+    let mut n = 0usize;
+    let mut ids = vec![];
+    // SAFETY: count query, then fill.
+    if unsafe { nc::nc_inq_var_filter_ids(h.ncid, h.varid, &mut n, std::ptr::null_mut()) }
+        == nc::NC_NOERR
+        && n > 0
+    {
+        ids = vec![0u32; n];
+        if unsafe { nc::nc_inq_var_filter_ids(h.ncid, h.varid, &mut n, ids.as_mut_ptr()) }
+            != nc::NC_NOERR
+        {
+            ids.clear();
+        }
+    }
+    let missing: Vec<String> = ids
+        .iter()
+        // SAFETY: a plain query.
+        .filter(|&&id| unsafe { hdf5_metno_sys::h5z::H5Zfilter_avail(id as _) } <= 0)
+        .map(|&id| match filter_name(h.ncid, h.varid, id) {
+            name if name.starts_with("HDF5 filter") => format!("filter {id}"),
+            name => format!("filter {id} ({name})"),
+        })
+        .collect();
+    let what = if missing.is_empty() {
+        "a filter".to_string()
+    } else {
+        missing.join(" and ")
+    };
+    Error::Other(format!(
+        "{var} is compressed with {what}, which FirstLook can't decode"
+    ))
 }
 
 fn filter_name(ncid: c_int, varid: c_int, id: u32) -> String {

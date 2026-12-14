@@ -8,15 +8,18 @@
 //! 1. under the lock, ask HDF5 where each needed chunk lives in the file
 //!    (`H5Dget_chunk_info_by_coord`, which is cheap);
 //! 2. without the lock, read those bytes with positioned reads and undo the
-//!    filter pipeline (fletcher32, deflate, shuffle) on all cores;
+//!    filter pipeline (fletcher32, deflate, zstd, shuffle) on all cores;
 //! 3. convert and scatter the selected elements into the output.
 //!
-//! Only plain integer and floating-point datasets with those three filters
-//! take this path. Anything else (other filters, compound types, a userblock,
+//! Only plain integer and floating-point datasets with those filters take
+//! this path. Anything else (other filters, compound types, a userblock,
 //! a dataset HDF5 cannot find under its netCDF name) returns `None` from
 //! [`H5File::dataset`] and the caller uses netCDF-C as before. The result is
 //! identical to netCDF-C's: the same bytes, the same C conversions, and the
 //! dataset's own fill value for chunks that were never written.
+//!
+//! [`register_zstd`] also gives HDF5 itself a zstd decoder, so that reads
+//! netCDF-C serves (small selections, strings) work on zstd data too.
 
 use crate::error::{Error, Result};
 use crate::selection::Hyperslab;
@@ -37,14 +40,16 @@ use hdf5_metno_sys as h5;
 use std::collections::HashMap;
 use std::ffi::{CString, c_uint};
 use std::fs::File;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// HDF5 filter ids this module can undo.
 const FILTER_DEFLATE: i32 = 1;
 const FILTER_SHUFFLE: i32 = 2;
 const FILTER_FLETCHER32: i32 = 3;
+/// Zstandard (netCDF-C ≥ 4.9 `compression='zstd'`, the HDF5 registered id).
+pub(crate) const FILTER_ZSTD: i32 = 32015;
 
 /// `HADDR_UNDEF`: the chunk was never written.
 const ADDR_UNDEF: u64 = u64::MAX;
@@ -92,7 +97,10 @@ impl Drop for Dataset {
 /// a plain file handle for positioned reads.
 pub(crate) struct H5File {
     id: hid_t,
-    file: File,
+    path: PathBuf,
+    /// Opened on the first chunk read, so that the files of a large
+    /// multi-file dataset that are never read hold one descriptor, not two.
+    file: OnceLock<Option<File>>,
     datasets: parking_lot::Mutex<HashMap<String, Option<Arc<Dataset>>>>,
 }
 
@@ -118,7 +126,6 @@ impl H5File {
     /// HDF5 shares one open file between handles, but only when they agree
     /// on the file-close degree, so try the ones netCDF-C versions use.
     pub(crate) fn open(path: &Path, cpath: &CString) -> Option<H5File> {
-        let file = File::open(path).ok()?;
         let degrees = [
             H5F_close_degree_t::H5F_CLOSE_WEAK,
             H5F_close_degree_t::H5F_CLOSE_SEMI,
@@ -157,7 +164,8 @@ impl H5File {
             }
             return Some(H5File {
                 id,
-                file,
+                path: path.to_path_buf(),
+                file: OnceLock::new(),
                 datasets: parking_lot::Mutex::new(HashMap::new()),
             });
         }
@@ -350,7 +358,14 @@ impl H5File {
         tmp: &mut Vec<u8>,
     ) -> Result<bool> {
         raw.resize(job.size as usize, 0);
-        read_at(&self.file, raw, job.addr)?;
+        let file = self
+            .file
+            .get_or_init(|| File::open(&self.path).ok())
+            .as_ref()
+            .ok_or_else(|| {
+                Error::backend("HDF5", format!("cannot reopen {}", self.path.display()))
+            })?;
+        read_at(file, raw, job.addr)?;
         // Undo filters in reverse pipeline order; `cur` holds the bytes.
         std::mem::swap(raw, buf);
         for (i, &f) in ds.filters.iter().enumerate().rev() {
@@ -390,6 +405,10 @@ impl H5File {
                             _ => {}
                         }
                     }
+                    std::mem::swap(buf, tmp);
+                }
+                FILTER_ZSTD => {
+                    zstd_decompress(buf, tmp, chunk_bytes)?;
                     std::mem::swap(buf, tmp);
                 }
                 FILTER_SHUFFLE => {
@@ -661,7 +680,10 @@ unsafe fn inspect(id: hid_t, shape: &[usize]) -> Option<Dataset> {
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                 );
-                if !matches!(f, FILTER_DEFLATE | FILTER_SHUFFLE | FILTER_FLETCHER32) {
+                if !matches!(
+                    f,
+                    FILTER_DEFLATE | FILTER_SHUFFLE | FILTER_FLETCHER32 | FILTER_ZSTD
+                ) {
                     return None;
                 }
                 filters.push(f);
@@ -681,6 +703,96 @@ unsafe fn inspect(id: hid_t, shape: &[usize]) -> Option<Dataset> {
         H5Pclose(dcpl);
         result
     }
+}
+
+/// Decompress the zstd frames in `input` into `out` (replacing its
+/// contents); `hint` is the expected size.
+pub(crate) fn zstd_decompress(mut input: &[u8], out: &mut Vec<u8>, hint: usize) -> Result<()> {
+    use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
+    let err = |e: &dyn std::fmt::Display| Error::backend("zstd", e.to_string());
+    out.clear();
+    out.reserve(hint);
+    let mut dec = FrameDecoder::new();
+    while !input.is_empty() {
+        dec.init(&mut input).map_err(|e| err(&e))?;
+        dec.decode_blocks(&mut input, BlockDecodingStrategy::All)
+            .map_err(|e| err(&e))?;
+        if !dec.is_finished() {
+            return Err(err(&"truncated frame"));
+        }
+        dec.collect_to_writer(&mut *out).map_err(|e| err(&e))?;
+    }
+    Ok(())
+}
+
+/// Register a zstd decoder with HDF5 (id 32015), unless one is there
+/// already, so that netCDF-C can read zstd-compressed variables: the
+/// statically built library has no filter plugins. It decodes only; writing
+/// zstd still fails. The caller holds the netCDF lock.
+pub(crate) fn register_zstd() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        use h5::h5z::{H5Z_CLASS_T_VERS, H5Z_class2_t, H5Zfilter_avail, H5Zregister};
+        // SAFETY: H5Zregister copies the class; the name is static.
+        unsafe {
+            if H5Zfilter_avail(FILTER_ZSTD) > 0 {
+                return;
+            }
+            let class = H5Z_class2_t {
+                version: H5Z_CLASS_T_VERS as _,
+                id: FILTER_ZSTD,
+                encoder_present: 0,
+                decoder_present: 1,
+                name: c"zstd (FirstLook, decode only)".as_ptr(),
+                can_apply: None,
+                set_local: None,
+                filter: Some(zstd_filter),
+            };
+            if H5Zregister((&class as *const H5Z_class2_t).cast()) < 0 {
+                log::warn!("could not register the zstd filter with HDF5");
+            }
+        }
+    });
+}
+
+/// HDF5 filter callback: replaces `*buf` (`nbytes` of zstd frames) with the
+/// decompressed bytes. Returns their length, or 0 on failure.
+unsafe extern "C" fn zstd_filter(
+    flags: c_uint,
+    _cd_nelmts: usize,
+    _cd_values: *const c_uint,
+    nbytes: usize,
+    buf_size: *mut usize,
+    buf: *mut *mut std::ffi::c_void,
+) -> usize {
+    if flags & h5::h5z::H5Z_FLAG_REVERSE == 0 {
+        return 0; // encoding is not supported
+    }
+    std::panic::catch_unwind(|| {
+        // SAFETY: HDF5 passes a buffer of at least nbytes, allocated with
+        // its allocator, which we replace with one from the same allocator.
+        unsafe {
+            let input = std::slice::from_raw_parts((*buf).cast::<u8>(), nbytes);
+            let mut out = Vec::new();
+            if let Err(e) = zstd_decompress(input, &mut out, *buf_size) {
+                log::warn!("{e}");
+                return 0;
+            }
+            if out.is_empty() {
+                return 0;
+            }
+            let p = h5::h5::H5allocate_memory(out.len(), 0);
+            if p.is_null() {
+                return 0;
+            }
+            std::ptr::copy_nonoverlapping(out.as_ptr(), p.cast::<u8>(), out.len());
+            h5::h5::H5free_memory(*buf);
+            *buf = p;
+            *buf_size = out.len();
+            out.len()
+        }
+    })
+    .unwrap_or(0)
 }
 
 /// An output element type: conversions follow C casts, as netCDF-C's do.

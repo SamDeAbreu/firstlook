@@ -115,6 +115,58 @@ fn matches_netcdf_c_on_every_layout() {
 }
 
 #[test]
+fn zstd_reads_on_both_paths() {
+    // Written by netCDF4-python with compression="zstd" (filter 32015).
+    let (fast, slow) = open_pair("zstd.nc");
+    let cancel = CancelToken::new();
+    let shape = [3, 21, 35];
+    for var in ["/f4", "/f4_fletcher", "/i2"] {
+        let before = fast.fast_reads();
+        for slab in slabs(&shape) {
+            let want = slow.read_f64("/ref", &slab, &cancel).unwrap();
+            let want: Vec<f64> = if var == "/i2" {
+                want.data
+                    .iter()
+                    .map(|v| v.round_ties_even() + 0.0)
+                    .collect()
+            } else {
+                want.data.to_vec()
+            };
+            // Small selections go through netCDF-C, with the zstd decoder
+            // registered with HDF5; larger ones through the chunk decoder.
+            for src in [&fast, &slow] {
+                let a = src.read_f64(var, &slab, &cancel).unwrap();
+                assert!(same_f64(&a.data, &want), "{var} {slab:?}");
+                let a = src.read_f32(var, &slab, &cancel).unwrap();
+                let w: Vec<f32> = want.iter().map(|&v| v as f32).collect();
+                assert!(same_f32(&a.data, &w), "{var} f32 {slab:?}");
+            }
+        }
+        assert!(fast.fast_reads() > before, "{var} never used the fast path");
+    }
+    let meta = fast.metadata();
+    let storage = &meta.variable("/f4").unwrap().storage;
+    assert_eq!(storage.filters, vec!["zstd".to_string()]);
+}
+
+#[test]
+fn undecodable_filter_says_which() {
+    let src = NetcdfSource::open(&data("zstd.nc")).unwrap();
+    let e = src
+        .read_f32(
+            "/bzip2",
+            &Hyperslab::full(&[3, 21, 35]),
+            &CancelToken::new(),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("compressed with filter 307 (bzip2), which FirstLook can't decode"),
+        "{e}"
+    );
+}
+
+#[test]
 fn unwritten_chunks_read_as_fill() {
     let (fast, _) = open_pair("chunks.nc");
     let a = fast

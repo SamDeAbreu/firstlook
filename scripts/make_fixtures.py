@@ -154,6 +154,29 @@ def chunks(path):
     ds.close()
 
 
+def zstd(path):
+    """Zstandard compression (netCDF-C >= 4.9, HDF5 filter 32015), which the
+    static netCDF-C has no plugin for, beside the same data uncompressed;
+    and a bzip2 variable, which FirstLook cannot decode."""
+    rng = np.random.default_rng(11)
+    ds = netCDF4.Dataset(path, "w", format="NETCDF4")
+    ds.createDimension("t", 3)
+    ds.createDimension("y", 21)
+    ds.createDimension("x", 35)
+    dims = ("t", "y", "x")
+    data = (rng.standard_normal((3, 21, 35)) * 100).astype("f4")
+    ds.createVariable("ref", "f4", dims)[:] = data
+    ds.createVariable("f4", "f4", dims, chunksizes=(1, 8, 16), compression="zstd",
+                      complevel=4)[:] = data
+    ds.createVariable("f4_fletcher", "f4", dims, chunksizes=(2, 8, 16), compression="zstd",
+                      fletcher32=True)[:] = data
+    ds.createVariable("i2", "i2", dims, chunksizes=(3, 21, 35),
+                      compression="zstd")[:] = np.round(data).astype("i2")
+    ds.createVariable("bzip2", "f4", dims, chunksizes=(1, 21, 35),
+                      compression="bzip2")[:] = data
+    ds.close()
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 2:
         globals()[sys.argv[2]](os.path.join(OUT, sys.argv[2] + ".nc"))
@@ -162,5 +185,6 @@ if __name__ == "__main__":
     classic(os.path.join(OUT, "classic.nc"))
     plain_hdf5(os.path.join(OUT, "plain.h5"))
     chunks(os.path.join(OUT, "chunks.nc"))
+    zstd(os.path.join(OUT, "zstd.nc"))
     for f in sorted(os.listdir(OUT)):
         print(f, os.path.getsize(os.path.join(OUT, f)))

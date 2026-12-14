@@ -58,6 +58,15 @@ What follows:
 - **Every other layout** costs about the bytes of one step, and nothing can make a cold read cheaper than reading the data. FirstLook hides that time by reading the next steps in the background while one is shown. Stepping forward then shows a step at once, and playback runs at the read speed instead of stopping at every step.
 - **Remote volumes** are sent as half floats over their own range. The values of a typical volume step then take 1.9–2.7× fewer bytes on the wire than lossless floats: 2.2× for the idealized hurricane, 2.7× for ERA-Interim winds, 2.2× for ERSST, 1.9× for turbulence, and 2.0× for the noisy synthetic field above.
 
+## Opening files with many variables
+
+NetCDF-4 files with thousands of variables on a shared unlimited `time` dimension (each 3 × 4 × 5, deflated), written by netCDF4-python. Opening reads every variable's dimensions, attributes and storage. netCDF-C finds an unlimited dimension's length by scanning every variable, and FirstLook used to ask for it once per variable; it now describes each group's dimensions once.
+
+| Variables | Before | After | netCDF4-python (shapes and attributes) |
+|---|---|---|---|
+| 1500 | 2.14 s | 0.26 s | 2.15 s |
+| 3000 | 9.15 s | 0.43 s | 8.51 s |
+
 ## Results (milestone 3)
 
 Same machine and settings as below (4 cores, virtual disk, 1920×1080, 4 tile workers, 1 GiB block cache). Milestone 3 decodes compressed NetCDF-4/HDF5 chunks in parallel outside netCDF-C's lock (see [ARCHITECTURE.md](ARCHITECTURE.md#thread-safety)). The "netCDF-C" column is the same build with `FIRSTLOOK_NO_FAST_CHUNKS=1`, measured in the same session.

@@ -667,6 +667,8 @@ pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(
 
 /// Entry point for `firstlook agent --stdio`.
 pub fn run_stdio(cache_bytes: Option<usize>) -> Result<(), String> {
+    // Datasets of many files hold descriptors for every file.
+    firstlook_core::fdlimit::raise_fd_limit();
     let mut cfg = Config::default();
     if let Some(b) = cache_bytes {
         cfg.cache_bytes = b;

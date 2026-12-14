@@ -1172,6 +1172,142 @@ impl DerivedSource {
         gather(self, &self.cache, &var, &idx, cancel)
     }
 
+    /// The mean (`kind` `None`) or another reduction of `var` along `d` over
+    /// `r` (whose `d` entry lists the indices to reduce); the result has
+    /// length 1 along `d`.
+    ///
+    /// The values along `d` are not held at once: a long time axis times a
+    /// large block would not fit in memory. They are read in pieces along
+    /// `d` of at most `budget` bytes (aligned to the storage chunks), into
+    /// running sums, counts, extremes and (for the variance) Welford's
+    /// updates. A median needs every value of a cell, so it is taken over
+    /// parts of the region along the other dimensions instead.
+    #[allow(clippy::too_many_arguments)]
+    fn reduce(
+        &self,
+        var: &str,
+        r: &Region,
+        d: usize,
+        kind: Option<Reduction>,
+        g: &AxisGeom,
+        budget: usize,
+        cancel: &CancelToken,
+    ) -> Result<Vec<f64>> {
+        let shape = shape_of(r);
+        let len = shape[d];
+        let cells: usize = shape
+            .iter()
+            .enumerate()
+            .filter(|&(e, _)| e != d)
+            .map(|(_, &n)| n)
+            .product();
+        let whole = |vals: &[f64], shape: &[usize], idx: &[isize]| match kind {
+            None => mean_along(vals, shape, d),
+            Some(k) => reduce_along(vals, shape, d, k, g, idx),
+        };
+        if len.saturating_mul(cells).saturating_mul(8) <= budget {
+            let vals = self.input(var, r, cancel)?;
+            return Ok(whole(&vals, &shape, &r[d]));
+        }
+        if kind == Some(Reduction::Median) {
+            return self.reduce_split(var, r, d, MEDIAN_BYTES.max(budget), cancel, &|v, s, sub| {
+                whole(v, s, &sub[d])
+            });
+        }
+
+        // Pieces along d: as many steps as the budget allows, a whole number
+        // of storage chunks where that is at least one chunk.
+        let mut piece = (budget / (8 * cells.max(1))).max(1);
+        let chunk = self
+            .variable(var)?
+            .storage
+            .chunks
+            .as_ref()
+            .and_then(|c| c.get(d).copied())
+            .unwrap_or(1)
+            .max(1);
+        if piece >= chunk {
+            piece -= piece % chunk;
+        }
+        let inner: usize = shape[d + 1..].iter().product();
+        let outer: usize = shape[..d].iter().product();
+        let mut acc = Accum::new(kind, outer * inner);
+        let mut s = 0;
+        while s < len {
+            cancel.check()?;
+            // End on a chunk boundary of the (virtual) index.
+            let k0 = r[d][s];
+            let mut e = s + piece;
+            if piece >= chunk {
+                e -= k0.rem_euclid(chunk as isize) as usize;
+            }
+            let e = e.clamp(s + 1, len);
+            let mut sub = r.clone();
+            sub[d] = r[d][s..e].to_vec();
+            let vals = self.input(var, &sub, cancel)?;
+            let pos: Vec<f64> = match kind {
+                Some(Reduction::Integral) => sub[d].iter().map(|&k| g.position(k)).collect(),
+                _ => vec![],
+            };
+            acc.add(&vals, outer, e - s, inner, &pos);
+            s = e;
+        }
+        Ok(acc.finish())
+    }
+
+    /// Apply `f` (a reduction along `d` of the values of a region, given
+    /// with their shape and the region) to parts of `r` split along the
+    /// other dimensions, each at most `budget` bytes, and put the results
+    /// together.
+    #[allow(clippy::type_complexity)]
+    fn reduce_split(
+        &self,
+        var: &str,
+        r: &Region,
+        d: usize,
+        budget: usize,
+        cancel: &CancelToken,
+        f: &dyn Fn(&[f64], &[usize], &Region) -> Vec<f64>,
+    ) -> Result<Vec<f64>> {
+        cancel.check()?;
+        let shape = shape_of(r);
+        let total: usize = shape.iter().product();
+        if total.saturating_mul(8) <= budget {
+            let vals = self.input(var, r, cancel)?;
+            return Ok(f(&vals, &shape, r));
+        }
+        let Some(e) = (0..shape.len()).find(|&e| e != d && shape[e] > 1) else {
+            return Err(Error::TooLarge(format!(
+                "a median along {} steps needs more than {} MB per point",
+                shape[d],
+                budget >> 20
+            )));
+        };
+        let rest = total / shape[e];
+        let n = (budget / (8 * rest).max(1)).max(1);
+        let mut oshape = shape.clone();
+        oshape[d] = 1;
+        let mut out = vec![f64::NAN; oshape.iter().product()];
+        let outer: usize = oshape[..e].iter().product();
+        let inner: usize = oshape[e + 1..].iter().product();
+        let mut s = 0;
+        while s < shape[e] {
+            let m = n.min(shape[e] - s);
+            let mut sub = r.clone();
+            sub[e] = r[e][s..s + m].to_vec();
+            let part = self.reduce_split(var, &sub, d, budget, cancel, f)?;
+            for o in 0..outer {
+                for i in 0..m {
+                    let from = (o * m + i) * inner;
+                    let to = (o * shape[e] + s + i) * inner;
+                    out[to..to + inner].copy_from_slice(&part[from..from + inner]);
+                }
+            }
+            s += m;
+        }
+        Ok(out)
+    }
+
     fn eval(&self, d: &Derived, region: &Region, cancel: &CancelToken) -> Result<Vec<f64>> {
         cancel.check()?;
         // A section's distance is its own dimension's coordinate: evaluate it
@@ -1371,8 +1507,7 @@ impl DerivedSource {
                 // A range may run past the end of a periodic axis (wraps).
                 let (a, b) = range.unwrap_or((0, ig[d].len()));
                 r[d] = (a as isize..b as isize).collect();
-                let vals = self.input(var, &r, cancel)?;
-                Ok(mean_along(&vals, &shape_of(&r), d))
+                self.reduce(var, &r, d, None, &ig[d], REDUCE_PIECE_BYTES, cancel)
             }
             Op::Anomaly { var, dim: name, .. } => {
                 let di = dim(name)?;
@@ -1419,9 +1554,9 @@ impl DerivedSource {
                 // A range may run past the end of a periodic axis (wraps).
                 let (a, b) = range.unwrap_or((0, ig[d].len()));
                 r[d] = (a as isize..b as isize).collect();
-                let vals = self.input(var, &r, cancel)?;
                 let rshape = shape_of(&r);
-                let mut out = reduce_along(&vals, &rshape, d, *kind, &ig[d], &r[d]);
+                let mut out =
+                    self.reduce(var, &r, d, Some(*kind), &ig[d], REDUCE_PIECE_BYTES, cancel)?;
                 if *kind == Reduction::Integral {
                     let a = self.radius();
                     match ig[d].phys {
@@ -2874,6 +3009,102 @@ fn mean_along(vals: &[f64], shape: &[usize], dim: usize) -> Vec<f64> {
     out
 }
 
+/// Bytes of input a mean or reduction reads at once along its dimension.
+const REDUCE_PIECE_BYTES: usize = 64 << 20;
+/// Bytes of input a median may hold (it needs every value of a cell).
+const MEDIAN_BYTES: usize = 256 << 20;
+
+/// Running state of a mean or reduction along a dimension, per output cell,
+/// fed piece by piece. Values arrive in order along the dimension, so sums
+/// and integrals add up in the same order as over the whole range.
+struct Accum {
+    kind: Option<Reduction>,
+    n: Vec<u32>,
+    /// Sum, extreme, Welford mean or integral so far.
+    a: Vec<f64>,
+    /// Welford's sum of squared deviations, or the last valid value.
+    b: Vec<f64>,
+    /// Position of the last valid value (integrals).
+    p: Vec<f64>,
+}
+
+impl Accum {
+    fn new(kind: Option<Reduction>, cells: usize) -> Accum {
+        let start = match kind {
+            Some(Reduction::Min) => f64::INFINITY,
+            Some(Reduction::Max) => f64::NEG_INFINITY,
+            _ => 0.0,
+        };
+        let two = matches!(
+            kind,
+            Some(Reduction::Var | Reduction::Std | Reduction::Integral)
+        );
+        Accum {
+            kind,
+            n: vec![0; cells],
+            a: vec![start; cells],
+            b: if two { vec![0.0; cells] } else { vec![] },
+            p: if kind == Some(Reduction::Integral) {
+                vec![0.0; cells]
+            } else {
+                vec![]
+            },
+        }
+    }
+
+    /// Add a piece of shape `outer × len × inner`; `pos` are the positions
+    /// along the dimension (integrals only).
+    fn add(&mut self, vals: &[f64], outer: usize, len: usize, inner: usize, pos: &[f64]) {
+        for o in 0..outer {
+            for i in 0..len {
+                let row = &vals[(o * len + i) * inner..(o * len + i + 1) * inner];
+                for (j, &v) in row.iter().enumerate() {
+                    if v.is_nan() {
+                        continue;
+                    }
+                    let c = o * inner + j;
+                    self.n[c] += 1;
+                    match self.kind {
+                        None | Some(Reduction::Sum) => self.a[c] += v,
+                        Some(Reduction::Min) => self.a[c] = self.a[c].min(v),
+                        Some(Reduction::Max) => self.a[c] = self.a[c].max(v),
+                        Some(Reduction::Var | Reduction::Std) => {
+                            let delta = v - self.a[c];
+                            self.a[c] += delta / self.n[c] as f64;
+                            self.b[c] += delta * (v - self.a[c]);
+                        }
+                        Some(Reduction::Integral) => {
+                            if self.n[c] > 1 {
+                                self.a[c] += (pos[i] - self.p[c]).abs() * (self.b[c] + v) / 2.0;
+                            }
+                            self.b[c] = v;
+                            self.p[c] = pos[i];
+                        }
+                        Some(Reduction::Median) => unreachable!("medians are not streamed"),
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Vec<f64> {
+        (0..self.n.len())
+            .map(|c| {
+                let n = self.n[c];
+                if n == 0 {
+                    return f64::NAN;
+                }
+                match self.kind {
+                    None => self.a[c] / n as f64,
+                    Some(Reduction::Var) => self.b[c] / n as f64,
+                    Some(Reduction::Std) => (self.b[c] / n as f64).sqrt(),
+                    _ => self.a[c],
+                }
+            })
+            .collect()
+    }
+}
+
 /// `vals − mean`, `mean` having length 1 along `dim`.
 fn broadcast_sub(vals: &[f64], shape: &[usize], dim: usize, mean: &[f64]) -> Vec<f64> {
     let inner: usize = shape[dim + 1..].iter().product();
@@ -3357,4 +3588,117 @@ fn reduce_along(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::MemSource;
+    use crate::tiles::new_block_cache;
+
+    /// 9 times × 3 latitudes × 12 longitudes (30°, periodic), with gaps.
+    fn source() -> DerivedSource {
+        let s = |v: &str| AttrValue::Str(v.into());
+        let (nt, ny, nx) = (9, 3, 12);
+        let mut f = Vec::with_capacity(nt * ny * nx);
+        for t in 0..nt {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let v = ((t * 7 + y * 3 + x * 5) % 11) as f64 * 1.3 + 100.0;
+                    // Missing values, and one cell missing at every time.
+                    let gap = (t + x) % 4 == 0 || (y == 1 && x == 2);
+                    f.push(if gap { f64::NAN } else { v });
+                }
+            }
+        }
+        let mem = MemSource::new(
+            "m",
+            vec![
+                (
+                    "time",
+                    vec![("time", nt)],
+                    vec![("units", s("days since 2000-01-01"))],
+                    (0..nt).map(|t| (t * t) as f64).collect(),
+                ),
+                (
+                    "lat",
+                    vec![("lat", ny)],
+                    vec![("units", s("degrees_north"))],
+                    vec![-10.0, 0.0, 10.0],
+                ),
+                (
+                    "lon",
+                    vec![("lon", nx)],
+                    vec![("units", s("degrees_east"))],
+                    (0..nx).map(|i| i as f64 * 30.0).collect(),
+                ),
+                (
+                    "t",
+                    vec![("time", nt), ("lat", ny), ("lon", nx)],
+                    vec![("units", s("K"))],
+                    f,
+                ),
+            ],
+        );
+        DerivedSource::new(Arc::new(mem), new_block_cache(1 << 20), None)
+    }
+
+    fn close(a: &[f64], b: &[f64]) {
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b) {
+            assert!(
+                x.is_nan() && y.is_nan() || (x - y).abs() <= 1e-9 * y.abs().max(1.0),
+                "{x} vs {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn streamed_reductions_match_whole_range() {
+        let src = source();
+        let c = CancelToken::new();
+        let g = src.geom("/t").unwrap();
+        assert!(g[2].period.is_some(), "longitude should wrap");
+        let full = |n: usize| (0..n as isize).collect::<Vec<_>>();
+        // Along time (all, part), and along longitude over the seam.
+        let cases: Vec<(usize, Region)> = vec![
+            (0, vec![full(9), full(3), full(12)]),
+            (0, vec![(2..7).collect(), vec![1, 2], (3..9).collect()]),
+            (2, vec![full(9), full(3), (9..17).collect()]),
+            (2, vec![vec![4], vec![0, 1], (-2..5).collect()]),
+        ];
+        let mut kinds = vec![None];
+        kinds.extend(Reduction::ALL.iter().map(|&k| Some(k)));
+        for (d, r) in &cases {
+            let cells: usize = shape_of(r)
+                .iter()
+                .enumerate()
+                .filter(|&(e, _)| e != *d)
+                .map(|(_, n)| n)
+                .product();
+            for &kind in &kinds {
+                let whole = src
+                    .reduce("/t", r, *d, kind, &g[*d], usize::MAX, &c)
+                    .unwrap();
+                // One step per piece, and three.
+                for steps in [1, 3] {
+                    let budget = 8 * cells * steps;
+                    let got = src.reduce("/t", r, *d, kind, &g[*d], budget, &c).unwrap();
+                    close(&got, &whole);
+                }
+                if kind == Some(Reduction::Median) {
+                    // Medians split the other dimensions instead.
+                    let f = |v: &[f64], s: &[usize], sub: &Region| {
+                        reduce_along(v, s, *d, Reduction::Median, &g[*d], &sub[*d])
+                    };
+                    let len = r[*d].len();
+                    for budget in [8 * len, 8 * len * 2 + 8] {
+                        let got = src.reduce_split("/t", r, *d, budget, &c, &f).unwrap();
+                        close(&got, &whole);
+                    }
+                    assert!(src.reduce_split("/t", r, *d, 8, &c, &f).is_err());
+                }
+            }
+        }
+    }
 }

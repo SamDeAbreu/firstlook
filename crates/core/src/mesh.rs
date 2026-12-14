@@ -762,6 +762,12 @@ fn synth_lonlat(
     };
     let (xs, ys) = (coord(x, len[0])?, coord(y, len[1])?);
     let (nx, ny) = (len[0], len[1]);
+    // Coordinate ranges, worked out once (not per cell).
+    let range = |v: &[f64]| {
+        v.iter()
+            .fold((f64::MAX, f64::MIN), |m, &x| (m.0.min(x), m.1.max(x)))
+    };
+    let (xr, yr) = (range(&xs), range(&ys));
     let lonlat = |ix: usize, iy: usize| -> (f64, f64) {
         match sy {
             Synth::Projected { mapping, scale, .. } => mapping
@@ -771,11 +777,8 @@ fn synth_lonlat(
                 // Cell centres spread evenly by coordinate value: larger x
                 // further east, larger y further north (as the heatmap
                 // draws them).
-                let frac = |v: &[f64], i: usize| -> f64 {
+                let frac = |v: &[f64], (lo, hi): (f64, f64), i: usize| -> f64 {
                     let n = v.len().max(1);
-                    let (lo, hi) = v
-                        .iter()
-                        .fold((f64::MAX, f64::MIN), |m, &x| (m.0.min(x), m.1.max(x)));
                     let t = if n > 1 && hi > lo {
                         (v[i] - lo) / (hi - lo)
                     } else {
@@ -784,8 +787,8 @@ fn synth_lonlat(
                     (t * (n as f64 - 1.0) + 0.5) / n as f64
                 };
                 (
-                    -180.0 + 360.0 * frac(&xs, ix),
-                    -90.0 + 180.0 * frac(&ys, iy),
+                    -180.0 + 360.0 * frac(&xs, xr, ix),
+                    -90.0 + 180.0 * frac(&ys, yr, iy),
                 )
             }
         }
@@ -1191,6 +1194,32 @@ fn unstructured(read: &Reader, spec: &MeshSpec) -> Result<MeshGeometry> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn large_wrapped_grid_positions_in_linear_time() {
+        // 2000 × 1000 cells: the coordinate ranges are found once, not per
+        // cell (which took 3.4 s in a release build).
+        let (nx, ny) = (2000, 1000);
+        let w = Synth::Wrapped {
+            x: Some("x".into()),
+            y: Some("y".into()),
+            x_dim: 1,
+            y_dim: 0,
+            len: [nx, ny],
+        };
+        let read = |p: &str| -> Result<Vec<f64>> {
+            let n = if p == "x" { nx } else { ny };
+            Ok((0..n).map(|i| i as f64 * 0.5).collect())
+        };
+        let t = std::time::Instant::now();
+        let (shape, lon, lat) = synth_lonlat(&w, &read).unwrap();
+        eprintln!("wrapped {nx}x{ny}: {:?}", t.elapsed());
+        assert_eq!(shape, vec![ny, nx]);
+        assert!((lon[0] - (-180.0 + 180.0 / nx as f64)).abs() < 1e-9);
+        assert!((lon[nx - 1] - (180.0 - 180.0 / nx as f64)).abs() < 1e-9);
+        assert!((lat[0] - (-90.0 + 90.0 / ny as f64)).abs() < 1e-9);
+        assert!((lat[nx * ny - 1] - (90.0 - 90.0 / ny as f64)).abs() < 1e-9);
+    }
+
     #[test]
     fn wrapped_and_projected_grids_get_positions() {
         // (y, x) order, x ascending, y descending: y's first row is north.
