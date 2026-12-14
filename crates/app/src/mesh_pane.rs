@@ -19,6 +19,27 @@ pub const MAX_CELLS: usize = 2_000_000;
 pub struct MeshGeom {
     pub geometry: MeshGeometry,
     pub triangles: MeshTriangles,
+    /// Coarse stand-ins drawn instead when cells are under a pixel (none
+    /// for small meshes), finest first.
+    pub lod: firstlook_core::mesh::Lod,
+    pub lod_triangles: Vec<MeshTriangles>,
+}
+
+impl MeshGeom {
+    /// The level of detail to draw at `scale` (plane units, about radians,
+    /// per pixel): `None` for the cells themselves, while they are at
+    /// least a pixel across; else the finest level whose bins are at least
+    /// 1.5 pixels.
+    pub fn lod_at(&self, scale: f64) -> Option<usize> {
+        let levels = &self.lod.levels;
+        if levels.is_empty() || self.lod.cell_deg.to_radians() / scale >= 1.0 {
+            return None;
+        }
+        levels
+            .iter()
+            .position(|l| l.deg.to_radians() / scale >= 1.5)
+            .or(Some(levels.len() - 1))
+    }
 }
 
 /// A picked cell, drawn as a marker.
@@ -49,6 +70,8 @@ pub struct MeshPane {
     pub geom: Option<Arc<MeshGeom>>,
     pub geom_loading: bool,
     pub values: Option<MeshValues>,
+    /// The values of each level of detail, for `values`.
+    pub lod_values: Option<Arc<[MeshValues]>>,
     pub values_key: Option<String>,
     pub loading: Option<String>,
     pub color: ColorSettings,
@@ -107,6 +130,7 @@ impl MeshPane {
             geom: None,
             geom_loading: false,
             values: None,
+            lod_values: None,
             values_key: None,
             loading: None,
             color,
@@ -229,15 +253,18 @@ pub fn load_geom(
         &firstlook_core::CancelToken::new(),
     )
     .map_err(|e| e.to_string())?;
-    let triangles = MeshTriangles::from_polygons(
-        next_id(),
-        g.ncells,
-        |c| g.polygon(c).to_vec(),
-        |c| g.centers[c][0] as f32,
-    );
+    let triangles = MeshTriangles::new(next_id(), g.offsets.clone(), g.verts.clone());
+    let lod = g.lod();
+    let lod_triangles = lod
+        .levels
+        .iter()
+        .map(|l| MeshTriangles::new(next_id(), l.offsets.clone(), l.verts.clone()))
+        .collect();
     Ok(MeshGeom {
         geometry: g,
         triangles,
+        lod,
+        lod_triangles,
     })
 }
 
@@ -245,13 +272,15 @@ pub fn load_geom(
 #[derive(Clone)]
 pub struct MeshStep {
     pub values: MeshValues,
+    /// Per level of detail.
+    pub lod: Arc<[MeshValues]>,
     pub stats: Option<(f32, f32)>,
     pub robust: Option<(f64, f64)>,
 }
 
 impl MeshStep {
     pub fn bytes(&self) -> usize {
-        self.values.data.len() * 4
+        (self.values.data.len() + self.lod.iter().map(|v| v.data.len()).sum::<usize>()) * 4
     }
 }
 
@@ -260,19 +289,26 @@ pub fn load_values(
     src: &dyn firstlook_core::DataSource,
     var: &Variable,
     spec: &MeshSpec,
-    geom: &MeshGeometry,
+    geom: &MeshGeom,
     indices: &[usize],
     cancel: &firstlook_core::CancelToken,
 ) -> Result<MeshStep, String> {
-    let slab = geom.slab(spec, var, indices);
+    let slab = geom.geometry.slab(spec, var, indices);
     let a = firstlook_core::coords::read_decoded_f32(src, var, &slab, cancel)
         .map_err(|e| e.to_string())?;
     let mut v = a.data.to_vec();
-    v.resize(geom.ncells, f32::NAN);
+    v.resize(geom.geometry.ncells, f32::NAN);
+    let lod = geom
+        .lod
+        .levels
+        .iter()
+        .map(|l| values(l.values(&v)))
+        .collect();
     let stats = firstlook_render::scene::minmax(&v);
     let robust = firstlook_core::stats::quantile_range(&v, 0.02, 0.98, 1 << 18);
     Ok(MeshStep {
         values: values(v),
+        lod,
         stats,
         robust,
     })

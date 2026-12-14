@@ -8,12 +8,14 @@
 //! sharing a corner) and a lookup from a point to its cell.
 
 use crate::cf::{AxisKind, VarCf, classify};
-use crate::coords::read_decoded_f64;
+use crate::coords::{read_decoded_f32, read_decoded_f64};
 use crate::error::{Error, Result};
 use crate::model::{DatasetMeta, Variable};
 use crate::selection::{DimSlice, Hyperslab};
 use crate::source::{CancelToken, DataSource};
 use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeshKind {
@@ -385,9 +387,10 @@ pub struct MeshGeometry {
     pub ncells: usize,
     /// Centre of each cell (longitude, latitude in degrees).
     pub centers: Vec<[f64; 2]>,
-    /// Polygon of cell `i`: `verts[offsets[i]..offsets[i + 1]]`.
-    pub offsets: Vec<u32>,
-    pub verts: Vec<[f32; 2]>,
+    /// Polygon of cell `i`: `verts[offsets[i]..offsets[i + 1]]` (shared with
+    /// the renderer, which draws them as they are).
+    pub offsets: Arc<[u32]>,
+    pub verts: Arc<[[f32; 2]]>,
     /// Cells sharing a corner with cell `i`:
     /// `neighbors[nbr_offsets[i]..nbr_offsets[i + 1]]`.
     pub nbr_offsets: Vec<u32>,
@@ -395,12 +398,14 @@ pub struct MeshGeometry {
     bins: Bins,
 }
 
-/// Longitude/latitude bins listing the cells whose bounding box touches them.
+/// Longitude/latitude bins listing the cells whose bounding box touches
+/// them: bin `b` holds `cells[off[b]..off[b + 1]]`.
 #[derive(Debug, Clone, Default)]
 struct Bins {
     nx: usize,
     ny: usize,
-    cells: Vec<Vec<u32>>,
+    off: Vec<u32>,
+    cells: Vec<u32>,
 }
 
 /// Angle (radians) between two longitude/latitude points in degrees.
@@ -534,7 +539,8 @@ impl MeshGeometry {
         }
         let bx = (((lon + 180.0).rem_euclid(360.0)) / 360.0 * b.nx as f64) as usize;
         let by = (((lat + 90.0) / 180.0 * b.ny as f64) as usize).min(b.ny - 1);
-        let cand = &b.cells[by * b.nx + bx.min(b.nx - 1)];
+        let bin = by * b.nx + bx.min(b.nx - 1);
+        let cand = &b.cells[b.off[bin] as usize..b.off[bin + 1] as usize];
         let mut best: Option<(f64, usize)> = None;
         for &c in cand {
             let c = c as usize;
@@ -567,32 +573,248 @@ impl MeshGeometry {
         // About four cells per bin on average over the globe.
         let k = ((n as f64 / 4.0).sqrt() as usize).clamp(8, 2048);
         let (nx, ny) = (2 * k, k);
-        let mut cells = vec![Vec::new(); nx * ny];
-        for c in 0..self.ncells {
-            let p = self.polygon(c);
-            if p.is_empty() {
-                continue;
-            }
-            let (mut x0, mut x1) = lon_range(p);
-            let y0 = p.iter().map(|v| v[1] as f64).fold(f64::MAX, f64::min);
-            let y1 = p.iter().map(|v| v[1] as f64).fold(f64::MIN, f64::max);
-            if x1 - x0 > 180.0 {
-                // A polar cap: every longitude.
-                (x0, x1) = (-180.0, 180.0 - 1e-9);
-            }
-            let fx = |l: f64| ((l + 180.0) / 360.0 * nx as f64).floor() as isize;
-            let fy = |l: f64| {
-                (((l + 90.0) / 180.0 * ny as f64).floor() as isize).clamp(0, ny as isize - 1)
-            };
-            for by in fy(y0)..=fy(y1) {
-                for bx in fx(x0)..=fx(x1) {
-                    let bx = bx.rem_euclid(nx as isize) as usize;
-                    cells[by as usize * nx + bx].push(c as u32);
+        // (bin, cell) pairs in cell order, then a stable counting sort by bin
+        // (so each bin lists its cells in ascending order).
+        let pairs: Vec<Vec<[u32; 2]>> = par_map(self.ncells, 50_000, |r| {
+            let mut out = Vec::with_capacity(r.len() * 2);
+            for c in r {
+                let p = self.polygon(c);
+                if p.is_empty() {
+                    continue;
+                }
+                let (mut x0, mut x1) = lon_range(p);
+                let (y0, y1) = p.iter().fold((f64::MAX, f64::MIN), |(a, b), v| {
+                    (a.min(v[1] as f64), b.max(v[1] as f64))
+                });
+                if x1 - x0 > 180.0 {
+                    // A polar cap: every longitude.
+                    (x0, x1) = (-180.0, 180.0 - 1e-9);
+                }
+                let fx = |l: f64| ((l + 180.0) / 360.0 * nx as f64).floor() as isize;
+                let fy = |l: f64| {
+                    (((l + 90.0) / 180.0 * ny as f64).floor() as isize).clamp(0, ny as isize - 1)
+                };
+                for by in fy(y0)..=fy(y1) {
+                    for bx in fx(x0)..=fx(x1) {
+                        let bx = bx.rem_euclid(nx as isize) as usize;
+                        out.push([(by as usize * nx + bx) as u32, c as u32]);
+                    }
                 }
             }
+            out
+        });
+        let mut off = vec![0u32; nx * ny + 1];
+        for &[b, _] in pairs.iter().flatten() {
+            off[b as usize + 1] += 1;
         }
-        self.bins = Bins { nx, ny, cells };
+        for b in 0..nx * ny {
+            off[b + 1] += off[b];
+        }
+        let mut fill = off.clone();
+        let mut cells = vec![0u32; off[nx * ny] as usize];
+        for &[b, c] in pairs.iter().flatten() {
+            cells[fill[b as usize] as usize] = c;
+            fill[b as usize] += 1;
+        }
+        self.bins = Bins { nx, ny, off, cells };
     }
+}
+
+/// Meshes with fewer cells are always drawn cell by cell.
+pub const LOD_MIN_CELLS: usize = 200_000;
+
+/// Coarse stand-ins for a large mesh seen from afar, finest first.
+#[derive(Debug, Clone, Default)]
+pub struct Lod {
+    /// Typical cell size (degrees of arc).
+    pub cell_deg: f64,
+    pub levels: Vec<LodLevel>,
+}
+
+/// Longitude/latitude bins of `deg` degrees, kept where the mesh has
+/// cells. A bin shows the mean of the cells centred in it or, with none
+/// (bins smaller than cells, near the poles), the cell under its centre.
+#[derive(Debug, Clone)]
+pub struct LodLevel {
+    pub deg: f64,
+    /// The kept bins as quads: bin `b` is `verts[offsets[b]..offsets[b + 1]]`.
+    pub offsets: Arc<[u32]>,
+    pub verts: Arc<[[f32; 2]]>,
+    /// Per cell, the bin its centre is in (`u32::MAX`: none).
+    member: Vec<u32>,
+    /// Per bin, the cell under its centre when no centre is in it
+    /// (`u32::MAX` otherwise).
+    fill: Vec<u32>,
+}
+
+impl LodLevel {
+    pub fn len(&self) -> usize {
+        self.fill.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.fill.is_empty()
+    }
+
+    /// The bins' values from the cells' values (NaN where no value).
+    pub fn values(&self, cells: &[f32]) -> Vec<f32> {
+        let mut sum = vec![0.0f64; self.len()];
+        let mut n = vec![0u32; self.len()];
+        for (c, &b) in self.member.iter().enumerate() {
+            if b != u32::MAX
+                && let Some(&v) = cells.get(c)
+                && v.is_finite()
+            {
+                sum[b as usize] += v as f64;
+                n[b as usize] += 1;
+            }
+        }
+        (0..self.len())
+            .map(|b| match (n[b], self.fill[b]) {
+                (0, u32::MAX) => f32::NAN,
+                (0, c) => cells.get(c as usize).copied().unwrap_or(f32::NAN),
+                (k, _) => (sum[b] / k as f64) as f32,
+            })
+            .collect()
+    }
+}
+
+impl MeshGeometry {
+    /// Levels of detail: bins about twice the typical cell, then doubling
+    /// down to 4° bins. None below [`LOD_MIN_CELLS`] cells.
+    pub fn lod(&self) -> Lod {
+        if self.ncells < LOD_MIN_CELLS {
+            return Lod::default();
+        }
+        // The median cell size, from a sample.
+        let step = (self.ncells / 20_000).max(1);
+        let mut areas: Vec<f64> = (0..self.ncells)
+            .step_by(step)
+            .filter(|&c| self.polygon(c).len() >= 3)
+            .map(|c| self.cell_area(c))
+            .filter(|a| a.is_finite() && *a < 1.0)
+            .collect();
+        if areas.is_empty() {
+            return Lod::default();
+        }
+        let mid = areas.len() / 2;
+        let area = *areas.select_nth_unstable_by(mid, f64::total_cmp).1;
+        let cell_deg = area.sqrt().to_degrees();
+        let mut levels = vec![];
+        let mut nx = ((360.0 / (2.0 * cell_deg)) as usize).min(8192) & !1;
+        while nx >= 90 {
+            levels.push(self.lod_level(nx));
+            nx /= 2;
+        }
+        Lod { cell_deg, levels }
+    }
+
+    fn lod_level(&self, nx: usize) -> LodLevel {
+        let ny = nx / 2;
+        let deg = 360.0 / nx as f64;
+        let bin_of = |lon: f64, lat: f64| -> Option<usize> {
+            if !(lon.is_finite() && lat.is_finite()) {
+                return None;
+            }
+            let bx = (((lon + 180.0).rem_euclid(360.0) / deg) as usize).min(nx - 1);
+            let by = (((lat + 90.0) / deg).max(0.0) as usize).min(ny - 1);
+            Some(by * nx + bx)
+        };
+        let mut count = vec![0u32; nx * ny];
+        let bins: Vec<u32> = self
+            .centers
+            .iter()
+            .map(|c| match bin_of(c[0], c[1]) {
+                Some(b) => {
+                    count[b] += 1;
+                    b as u32
+                }
+                None => u32::MAX,
+            })
+            .collect();
+        // Empty bins take the cell under their centre, if any.
+        let under: Vec<u32> = par_map(nx * ny, 20_000, |r| {
+            r.map(|b| {
+                if count[b] > 0 {
+                    return u32::MAX;
+                }
+                let (bx, by) = (b % nx, b / nx);
+                let lon = -180.0 + (bx as f64 + 0.5) * deg;
+                let lat = -90.0 + (by as f64 + 0.5) * deg;
+                self.cell_at(lon, lat).map_or(u32::MAX, |c| c as u32)
+            })
+            .collect::<Vec<_>>()
+        })
+        .concat();
+        let mut kept = vec![u32::MAX; nx * ny];
+        let mut fill = vec![];
+        let mut offsets = vec![0u32];
+        let mut verts = vec![];
+        for b in 0..nx * ny {
+            if count[b] == 0 && under[b] == u32::MAX {
+                continue;
+            }
+            kept[b] = fill.len() as u32;
+            fill.push(under[b]);
+            let (x0, y0) = (
+                -180.0 + (b % nx) as f64 * deg,
+                -90.0 + (b / nx) as f64 * deg,
+            );
+            let (x1, y1) = (x0 + deg, (y0 + deg).min(90.0));
+            verts.extend(
+                [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|q| [q[0] as f32, q[1] as f32]),
+            );
+            offsets.push(verts.len() as u32);
+        }
+        let member = bins
+            .iter()
+            .map(|&b| if b == u32::MAX { b } else { kept[b as usize] })
+            .collect();
+        LodLevel {
+            deg,
+            offsets: offsets.into(),
+            verts: verts.into(),
+            member,
+            fill,
+        }
+    }
+}
+
+/// Run `f` over `0..n` split into contiguous ranges, one per core (one
+/// range below `min` items), and return the results in order.
+pub(crate) fn par_map<R: Send>(
+    n: usize,
+    min: usize,
+    f: impl Fn(Range<usize>) -> R + Sync,
+) -> Vec<R> {
+    #[cfg(target_arch = "wasm32")]
+    let threads = {
+        let _ = min;
+        1
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let threads = if n < min.max(1) {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|t| t.get())
+            .unwrap_or(1)
+            .min(32)
+    };
+    if threads <= 1 {
+        return vec![f(0..n)];
+    }
+    let step = n.div_ceil(threads);
+    std::thread::scope(|s| {
+        let f = &f;
+        let handles: Vec<_> = (0..threads)
+            .map(|t| s.spawn(move || f((t * step).min(n)..((t + 1) * step).min(n))))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("mesh worker panicked"))
+            .collect()
+    })
 }
 
 /// Longitude span of a polygon (already unwrapped around its centre).
@@ -633,13 +855,29 @@ fn inside(poly: &[[f32; 2]], lon: f64, lat: f64) -> bool {
 /// pole split in two (at the neighbouring corners' longitudes), and a
 /// polygon around a pole closed along the pole.
 pub fn lonlat_polygon(p: &[[f64; 2]], lon0: f64) -> Vec<[f32; 2]> {
+    let mut out = Vec::with_capacity(p.len() + 2);
+    lonlat_polygon_into(p, lon0, &mut Scratch::default(), &mut out);
+    out
+}
+
+/// Buffers reused from cell to cell while building polygons.
+#[derive(Default)]
+struct Scratch {
+    seq: Vec<[f64; 2]>,
+    out: Vec<[f64; 2]>,
+}
+
+/// [`lonlat_polygon`], appended to `dst`.
+fn lonlat_polygon_into(p: &[[f64; 2]], lon0: f64, sc: &mut Scratch, dst: &mut Vec<[f32; 2]>) {
     let n = p.len();
     let pole = |q: &[f64; 2]| q[1].abs() > 89.99999;
     let Some(s) = (0..n).find(|&k| !pole(&p[k])) else {
-        return p.iter().map(|q| [q[0] as f32, q[1] as f32]).collect();
+        dst.extend(p.iter().map(|q| [q[0] as f32, q[1] as f32]));
+        return;
     };
     // Unwrap corner to corner; a full turn means the cell holds a pole.
-    let mut seq: Vec<[f64; 2]> = Vec::with_capacity(n + 2);
+    let seq = &mut sc.seq;
+    seq.clear();
     let mut prev = unwrap_lon(p[s][0], lon0);
     for j in 0..n {
         let q = p[(s + j) % n];
@@ -652,8 +890,9 @@ pub fn lonlat_polygon(p: &[[f64; 2]], lon0: f64) -> Vec<[f32; 2]> {
     }
     let first = seq[0][0];
     let swept = prev - first + (unwrap_lon(first, prev) - prev);
-    let mut out: Vec<[f64; 2]> = Vec::with_capacity(n + 2);
     if swept.abs() > 180.0 {
+        let out = &mut sc.out;
+        out.clear();
         let lat = if p.iter().map(|q| q[1]).sum::<f64>() >= 0.0 {
             90.0
         } else {
@@ -668,25 +907,24 @@ pub fn lonlat_polygon(p: &[[f64; 2]], lon0: f64) -> Vec<[f32; 2]> {
             + out.iter().map(|q| q[0]).fold(f64::MIN, f64::max))
             / 2.0;
         let shift = 360.0 * ((mid - lon0) / 360.0).round();
-        out.iter_mut().for_each(|q| q[0] -= shift);
+        dst.extend(out.iter().map(|q| [(q[0] - shift) as f32, q[1] as f32]));
     } else {
+        let m = seq.len();
         for (j, q) in seq.iter().enumerate() {
             if q[0].is_finite() {
-                out.push([unwrap_lon(q[0], lon0), q[1]]);
+                dst.push([unwrap_lon(q[0], lon0) as f32, q[1] as f32]);
             } else {
-                let m = seq.len();
                 let before = (1..m)
                     .map(|k| seq[(j + m - k) % m])
                     .find(|x| x[0].is_finite());
                 let after = (1..m).map(|k| seq[(j + k) % m]).find(|x| x[0].is_finite());
                 if let (Some(b), Some(a)) = (before, after) {
-                    out.push([unwrap_lon(b[0], lon0), q[1]]);
-                    out.push([unwrap_lon(a[0], lon0), q[1]]);
+                    dst.push([unwrap_lon(b[0], lon0) as f32, q[1] as f32]);
+                    dst.push([unwrap_lon(a[0], lon0) as f32, q[1] as f32]);
                 }
             }
         }
     }
-    out.iter().map(|q| [q[0] as f32, q[1] as f32]).collect()
 }
 
 /// Read the geometry, thinning curvilinear grids above `max_cells`.
@@ -697,51 +935,152 @@ pub fn load(
     max_cells: usize,
     cancel: &CancelToken,
 ) -> Result<MeshGeometry> {
-    let var = |p: &str| {
-        meta.variable(p)
-            .cloned()
-            .ok_or_else(|| Error::NoSuchVariable(p.to_string()))
-    };
-    let read_file = |p: &str| -> Result<(Vec<usize>, Vec<f64>)> {
-        let v = var(p)?;
-        let a = read_decoded_f64(src, &v, &Hyperslab::full(&v.shape()), cancel)?;
-        let k = if spec.radians {
+    let io = Io {
+        src,
+        meta,
+        cancel,
+        k: if spec.radians {
             180.0 / std::f64::consts::PI
         } else {
             1.0
-        };
-        Ok((a.shape.clone(), a.data.iter().map(|x| x * k).collect()))
-    };
-    // Projected and wrapped grids: longitude/latitude computed per point.
-    let computed = match &spec.synth {
-        Some(sy) => Some(synth_lonlat(sy, &|p: &str| read_file(p).map(|r| r.1))?),
-        None => None,
-    };
-    let read = |p: &str| -> Result<(Vec<usize>, Vec<f64>)> {
-        match (&computed, p) {
-            (Some((shape, lon, _)), SYNTH_LON) => Ok((shape.clone(), lon.clone())),
-            (Some((shape, _, lat)), SYNTH_LAT) => Ok((shape.clone(), lat.clone())),
-            _ => read_file(p),
-        }
+        },
     };
     let mut g = match spec.kind {
         MeshKind::Curvilinear | MeshKind::CubedSphere | MeshKind::Projected | MeshKind::Wrapped => {
-            curvilinear(&read, spec, max_cells)?
+            curvilinear(&io, spec, max_cells)?
         }
-        _ => unstructured(&read, spec)?,
+        _ => unstructured(&io, spec)?,
     };
     g.build_bins();
     Ok(g)
 }
 
-type Reader<'a> = dyn Fn(&str) -> Result<(Vec<usize>, Vec<f64>)> + 'a;
+/// Reads for `load`: coordinates in degrees (`k` per file unit).
+struct Io<'a> {
+    src: &'a dyn DataSource,
+    meta: &'a DatasetMeta,
+    cancel: &'a CancelToken,
+    k: f64,
+}
 
-/// Longitude and latitude of every point of a projected or wrapped grid,
-/// shaped like the variable's two grid dimensions (in its order).
+impl Io<'_> {
+    fn var(&self, p: &str) -> Result<Variable> {
+        self.meta
+            .variable(p)
+            .cloned()
+            .ok_or_else(|| Error::NoSuchVariable(p.to_string()))
+    }
+
+    /// A whole coordinate variable, exact.
+    fn f64(&self, p: &str) -> Result<(Vec<usize>, Vec<f64>)> {
+        let v = self.var(p)?;
+        let a = read_decoded_f64(self.src, &v, &Hyperslab::full(&v.shape()), self.cancel)?;
+        Ok((a.shape, a.data.iter().map(|x| x * self.k).collect()))
+    }
+
+    /// A coordinate variable in single precision (half the bytes read,
+    /// remote included), every `stride`-th point along its last two dims.
+    fn f32(&self, p: &str, stride: usize) -> Result<(Vec<usize>, Vec<f32>)> {
+        let v = self.var(p)?;
+        let shape = v.shape();
+        let r = shape.len();
+        let slab = Hyperslab(
+            shape
+                .iter()
+                .enumerate()
+                .map(|(d, &n)| {
+                    if d + 2 >= r && stride > 1 {
+                        DimSlice {
+                            start: 0,
+                            count: n.div_ceil(stride),
+                            stride,
+                        }
+                    } else {
+                        DimSlice::full(n)
+                    }
+                })
+                .collect(),
+        );
+        let a = read_decoded_f32(self.src, &v, &slab, self.cancel)?;
+        let k = self.k as f32;
+        let data = if k == 1.0 {
+            a.data.to_vec()
+        } else {
+            a.data.iter().map(|x| x * k).collect()
+        };
+        Ok((a.shape, data))
+    }
+
+    /// Node indices (`start` subtracted), `u32::MAX` where missing or not
+    /// below `nodes`. Read in blocks of rows, in single precision when that
+    /// holds every index exactly.
+    fn indices(&self, p: &str, start: i64, nodes: usize) -> Result<(Vec<usize>, Vec<u32>)> {
+        let v = self.var(p)?;
+        let shape = v.shape();
+        let Some(&rows) = shape.first() else {
+            return Err(Error::Other(format!("{p} is not an array")));
+        };
+        let per: usize = shape[1..].iter().product::<usize>().max(1);
+        let exact32 = (nodes as i64 + start.abs()) < (1 << 24);
+        let block = ((1usize << 22) / per).max(1);
+        let conv = |x: f64| -> u32 {
+            if !x.is_finite() {
+                return u32::MAX;
+            }
+            let i = x.round() as i64 - start;
+            if i < 0 || i as usize >= nodes {
+                u32::MAX
+            } else {
+                i as u32
+            }
+        };
+        let mut out = Vec::with_capacity(rows * per);
+        for r0 in (0..rows).step_by(block) {
+            let slab = Hyperslab(
+                std::iter::once(DimSlice {
+                    start: r0,
+                    count: block.min(rows - r0),
+                    stride: 1,
+                })
+                .chain(shape[1..].iter().map(|&n| DimSlice::full(n)))
+                .collect(),
+            );
+            if exact32 {
+                let a = read_decoded_f32(self.src, &v, &slab, self.cancel)?;
+                out.extend(a.data.iter().map(|&x| conv(x as f64)));
+            } else {
+                let a = read_decoded_f64(self.src, &v, &slab, self.cancel)?;
+                out.extend(a.data.iter().map(|&x| conv(x)));
+            }
+        }
+        Ok((shape, out))
+    }
+
+    /// Small integers (corner counts), as stored.
+    fn counts(&self, p: &str) -> Result<Vec<usize>> {
+        let v = self.var(p)?;
+        let a = read_decoded_f32(self.src, &v, &Hyperslab::full(&v.shape()), self.cancel)?;
+        Ok(a.data
+            .iter()
+            .map(|x| {
+                if x.is_finite() {
+                    x.round().max(0.0) as usize
+                } else {
+                    0
+                }
+            })
+            .collect())
+    }
+}
+
+/// Longitude and latitude of every `step`-th point (along both dims) of a
+/// projected or wrapped grid, shaped like the variable's two grid
+/// dimensions thinned (in its order).
 #[allow(clippy::type_complexity)]
 fn synth_lonlat(
     sy: &Synth,
     read: &dyn Fn(&str) -> Result<Vec<f64>>,
+    step: usize,
 ) -> Result<(Vec<usize>, Vec<f64>, Vec<f64>)> {
     let coord = |p: &Option<String>, n: usize| -> Result<Vec<f64>> {
         match p {
@@ -795,20 +1134,27 @@ fn synth_lonlat(
     };
     // Row-major over the two dims in the variable's order.
     let x_first = xd < yd;
+    let step = step.max(1);
     let (n0, n1) = if x_first { (nx, ny) } else { (ny, nx) };
-    let mut lon = Vec::with_capacity(n0 * n1);
-    let mut lat = Vec::with_capacity(n0 * n1);
-    for a in 0..n0 {
-        for b in 0..n1 {
-            let (ix, iy) = if x_first { (a, b) } else { (b, a) };
-            let (l, p) = lonlat(ix, iy);
-            lon.push(l);
-            lat.push(p);
+    let (m0, m1) = (n0.div_ceil(step), n1.div_ceil(step));
+    // Only the points kept, rows on all cores (inverse projections are
+    // the cost).
+    let rows = par_map(m0, 64, |r| {
+        let mut out = Vec::with_capacity(r.len() * m1);
+        for a in r {
+            for b in 0..m1 {
+                let (a, b) = (a * step, b * step);
+                let (ix, iy) = if x_first { (a, b) } else { (b, a) };
+                out.push(lonlat(ix, iy));
+            }
         }
-    }
+        out
+    });
+    let (mut lon, mut lat): (Vec<f64>, Vec<f64>) = rows.into_iter().flatten().unzip();
+    let n1 = m1;
     // Points outside a projection's domain (off an orthographic disk)
     // take their row neighbour's position, so no cell has NaN corners.
-    for row in 0..n0 {
+    for row in 0..m0 {
         let r = row * n1;
         let first = (0..n1).find(|&k| lon[r + k].is_finite());
         let Some(f) = first else { continue };
@@ -827,13 +1173,29 @@ fn synth_lonlat(
             "the grid mapping places no point of some rows".into(),
         ));
     }
-    Ok((vec![n0, n1], lon, lat))
+    Ok((vec![m0, m1], lon, lat))
 }
 
-fn curvilinear(read: &Reader, spec: &MeshSpec, max_cells: usize) -> Result<MeshGeometry> {
-    let (shape, lon) = read(&spec.lon)?;
-    let (_, lat) = read(&spec.lat)?;
+fn curvilinear(io: &Io, spec: &MeshSpec, max_cells: usize) -> Result<MeshGeometry> {
+    // Sizes from the metadata, so only the points kept are read.
+    let shape: Vec<usize> = match &spec.synth {
+        Some(sy) => {
+            let (xd, yd) = sy.dims();
+            let len = match sy {
+                Synth::Projected { len, .. } | Synth::Wrapped { len, .. } => *len,
+            };
+            if xd < yd {
+                vec![len[0], len[1]]
+            } else {
+                vec![len[1], len[0]]
+            }
+        }
+        None => io.var(&spec.lon)?.shape(),
+    };
     let rank = shape.len();
+    if rank < 2 {
+        return Err(Error::Other("the grid's coordinates are not 2-D".into()));
+    }
     let (ny, nx) = (shape[rank - 2], shape[rank - 1]);
     let tiles: usize = shape[..rank - 2].iter().product();
     // Thin by the same stride along both horizontal axes.
@@ -843,11 +1205,30 @@ fn curvilinear(read: &Reader, spec: &MeshSpec, max_cells: usize) -> Result<MeshG
     let mut stride = vec![1; rank];
     stride[rank - 2] = s;
     stride[rank - 1] = s;
+    // The centres kept: exact at full resolution, single precision when
+    // thinned (cells are then far larger than its error).
+    let (lon, lat) = match &spec.synth {
+        Some(sy) => {
+            let (_, lon, lat) = synth_lonlat(sy, &|p: &str| io.f64(p).map(|r| r.1), s)?;
+            (lon, lat)
+        }
+        None if s == 1 => (io.f64(&spec.lon)?.1, io.f64(&spec.lat)?.1),
+        None => {
+            let wide = |p: &str| -> Result<Vec<f64>> {
+                Ok(io.f32(p, s)?.1.iter().map(|&x| x as f64).collect())
+            };
+            (wide(&spec.lon)?, wide(&spec.lat)?)
+        }
+    };
+    if lon.len() != tiles * my * mx || lat.len() != lon.len() {
+        return Err(Error::Other(
+            "the grid's longitudes and latitudes do not match its shape".into(),
+        ));
+    }
     let bounds = match (&spec.lon_bnds, &spec.lat_bnds) {
-        (Some(a), Some(b)) if s == 1 => Some((read(a)?.1, read(b)?.1)),
+        (Some(a), Some(b)) if s == 1 => Some((io.f32(a, 1)?.1, io.f32(b, 1)?.1)),
         _ => None,
     };
-    let at = |t: usize, j: usize, i: usize| (t * ny + j) * nx + i;
     let ncells = tiles * my * mx;
     let (h, w) = (my + 1, mx + 1);
     let cell = |t: usize, j: usize, i: usize| (t * my + j) * mx + i;
@@ -860,7 +1241,7 @@ fn curvilinear(read: &Reader, spec: &MeshSpec, max_cells: usize) -> Result<MeshG
         let mut c = vec![[0.0f64; 2]; my * mx];
         for j in 0..my {
             for i in 0..mx {
-                let k = at(t, j * s, i * s);
+                let k = cell(t, j, i);
                 let mut l = lon[k];
                 if i > 0 {
                     l = unwrap_lon(l, c[j * mx + i - 1][0]);
@@ -986,26 +1367,29 @@ fn curvilinear(read: &Reader, spec: &MeshSpec, max_cells: usize) -> Result<MeshG
             }
         }
     }
-    let mut offsets = vec![0u32];
-    let mut verts = Vec::new();
-    for t in 0..tiles {
-        for j in 0..my {
-            for i in 0..mx {
-                let ctr = centers[cell(t, j, i)];
-                let g = |j: usize, i: usize| from_xyz(grid[(t * h + j) * w + i]);
-                let poly: Vec<[f64; 2]> = match &bounds {
-                    Some((lb, ab)) => {
-                        let k = at(t, j, i);
-                        let nv = lb.len() / total;
-                        (0..nv).map(|v| [lb[k * nv + v], ab[k * nv + v]]).collect()
-                    }
-                    None => vec![g(j, i), g(j, i + 1), g(j + 1, i + 1), g(j + 1, i)],
-                };
-                verts.extend(lonlat_polygon(&poly, ctr[0]));
-                offsets.push(verts.len() as u32);
+    let nv = bounds.as_ref().map_or(0, |(lb, _)| lb.len() / total.max(1));
+    let parts = par_map(ncells, 50_000, |r| {
+        let mut sc = Scratch::default();
+        let mut corners = Vec::with_capacity(nv.max(4));
+        let mut verts = Vec::with_capacity(r.len() * 4);
+        let mut counts = Vec::with_capacity(r.len());
+        for c in r {
+            let (t, j, i) = (c / (my * mx), (c / mx) % my, c % mx);
+            let g = |j: usize, i: usize| from_xyz(grid[(t * h + j) * w + i]);
+            corners.clear();
+            match &bounds {
+                Some((lb, ab)) => {
+                    corners.extend((0..nv).map(|v| [lb[c * nv + v] as f64, ab[c * nv + v] as f64]))
+                }
+                None => corners.extend([g(j, i), g(j, i + 1), g(j + 1, i + 1), g(j + 1, i)]),
             }
+            let before = verts.len();
+            lonlat_polygon_into(&corners, centers[c][0], &mut sc, &mut verts);
+            counts.push((verts.len() - before) as u32);
         }
-    }
+        (counts, verts)
+    });
+    let (offsets, verts) = join_polygons(parts);
     // Neighbours: the 8 surrounding cells of the same tile, plus cells of
     // other tiles sharing a corner.
     let mut nbr_offsets = vec![0u32];
@@ -1052,134 +1436,319 @@ fn normalize(v: [f64; 3]) -> [f64; 3] {
     v.map(|x| x / n)
 }
 
-fn unstructured(read: &Reader, spec: &MeshSpec) -> Result<MeshGeometry> {
-    // Polygons as lists of corner coordinates, plus a key per corner so
-    // cells sharing a corner can be found.
-    let mut polys: Vec<Vec<[f64; 2]>> = Vec::new();
-    let mut keys: Vec<Vec<u64>> = Vec::new();
+/// Concatenate per-range (corner counts, corners) into offsets and corners,
+/// copying each range into the shared arrays and freeing it.
+fn join_polygons(parts: Vec<(Vec<u32>, Vec<[f32; 2]>)>) -> (Arc<[u32]>, Arc<[[f32; 2]]>) {
+    let ncells: usize = parts.iter().map(|p| p.0.len()).sum();
+    let mut offsets = Vec::with_capacity(ncells + 1);
+    offsets.push(0u32);
+    let mut n = 0u32;
+    for (counts, _) in &parts {
+        for &k in counts {
+            n += k;
+            offsets.push(n);
+        }
+    }
+    let mut verts = Arc::<[[f32; 2]]>::new_uninit_slice(n as usize);
+    let dst = Arc::get_mut(&mut verts).expect("unique");
+    let mut at = 0;
+    for (_, v) in parts {
+        for (d, s) in dst[at..at + v.len()].iter_mut().zip(&v) {
+            d.write(*s);
+        }
+        at += v.len();
+    }
+    // SAFETY: the parts' lengths add up to `n`, so every element was written.
+    let verts = unsafe { verts.assume_init() };
+    (offsets.into(), verts)
+}
+
+/// Neighbours through shared nodes: cell `c` has corners
+/// `node[off[c]..off[c + 1]]` (ids below `nodes`). Returns the CSR
+/// (offsets, neighbours), each cell's neighbours in the order its corners
+/// meet them.
+fn neighbours_by_node(off: &[u32], node: &[u32], nodes: usize) -> (Vec<u32>, Vec<u32>) {
+    let ncells = off.len().saturating_sub(1);
+    let mut start = vec![0u32; nodes + 1];
+    for &n in node {
+        start[n as usize + 1] += 1;
+    }
+    for k in 0..nodes {
+        start[k + 1] += start[k];
+    }
+    let mut fill = start.clone();
+    let mut cells_of = vec![0u32; node.len()];
+    for c in 0..ncells {
+        for &n in &node[off[c] as usize..off[c + 1] as usize] {
+            cells_of[fill[n as usize] as usize] = c as u32;
+            fill[n as usize] += 1;
+        }
+    }
+    drop(fill);
+    let parts = par_map(ncells, 50_000, |r| {
+        let mut counts = Vec::with_capacity(r.len());
+        let mut list = Vec::with_capacity(r.len() * 8);
+        for c in r {
+            let s0 = list.len();
+            for &n in &node[off[c] as usize..off[c + 1] as usize] {
+                let n = n as usize;
+                for &o in &cells_of[start[n] as usize..start[n + 1] as usize] {
+                    if o as usize != c && !list[s0..].contains(&o) {
+                        list.push(o);
+                    }
+                }
+            }
+            counts.push((list.len() - s0) as u32);
+        }
+        (counts, list)
+    });
+    let mut offsets = Vec::with_capacity(ncells + 1);
+    offsets.push(0u32);
+    let mut neighbors = Vec::with_capacity(parts.iter().map(|p| p.1.len()).sum());
+    for (counts, list) in parts {
+        for k in counts {
+            offsets.push(offsets.last().unwrap() + k);
+        }
+        neighbors.extend_from_slice(&list);
+    }
+    (offsets, neighbors)
+}
+
+/// A fast hash for corner keys (already spread over 64 bits).
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(self.0 ^ b as u64);
+        }
+    }
+    fn write_u64(&mut self, k: u64) {
+        self.0 = mix(k);
+    }
+}
+
+/// SplitMix64's finaliser.
+fn mix(k: u64) -> u64 {
+    let mut z = k.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Number equal keys 0, 1, … (in no particular order): the id of each key
+/// and the number of distinct keys. Keys are split by hash into one map per
+/// core.
+fn dedupe(keys: &[u64]) -> (Vec<u32>, usize) {
+    type Map = HashMap<u64, u32, std::hash::BuildHasherDefault<KeyHasher>>;
+    #[cfg(target_arch = "wasm32")]
+    let shards = 1;
+    #[cfg(not(target_arch = "wasm32"))]
+    let shards = if keys.len() < 100_000 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|t| t.get())
+            .unwrap_or(1)
+            .min(32)
+    };
+    let shard = |k: u64| ((mix(k) >> 20) % shards as u64) as usize;
+    let maps: Vec<Map> = par_map(shards, 2, |r| {
+        r.map(|sh| {
+            let mut m = Map::default();
+            for &k in keys {
+                if shard(k) == sh {
+                    let next = m.len() as u32;
+                    m.entry(k).or_insert(next);
+                }
+            }
+            m
+        })
+        .collect::<Vec<_>>()
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    let mut base = vec![0u32; shards + 1];
+    for (k, m) in maps.iter().enumerate() {
+        base[k + 1] = base[k] + m.len() as u32;
+    }
+    let ids = par_map(keys.len(), 100_000, |r| {
+        keys[r]
+            .iter()
+            .map(|&k| {
+                let sh = shard(k);
+                base[sh] + maps[sh][&k]
+            })
+            .collect::<Vec<_>>()
+    })
+    .concat();
+    (ids, base[shards] as usize)
+}
+
+/// A cell-bounds corner's identity: cells sharing a corner have the same
+/// coordinates (to 1e-5°); every point of a pole is the same corner.
+fn corner_key(lon: f64, lat: f64) -> u64 {
+    let x = ((lon + 180.0).rem_euclid(360.0) * 1e5).round() as u64;
+    let y = ((lat + 90.0) * 1e5).round() as u64;
+    if y == 0 || y == 180 * 100_000 {
+        y
+    } else {
+        (y << 32) | x
+    }
+}
+
+fn unstructured(io: &Io, spec: &MeshSpec) -> Result<MeshGeometry> {
+    // Centres from the file when given (exact), else the mean of the
+    // corners.
+    let given = |n: usize| -> Option<(Vec<f64>, Vec<f64>)> {
+        if spec.lon.is_empty() || spec.lat.is_empty() {
+            return None;
+        }
+        match (io.f64(&spec.lon), io.f64(&spec.lat)) {
+            (Ok((_, a)), Ok((_, b))) if a.len() == n && b.len() == n => Some((a, b)),
+            _ => None,
+        }
+    };
+    // Corners as flat lists: cell `c`'s are `idx[off[c]..off[c + 1]]`,
+    // indices into the coordinate arrays.
     match (&spec.conn, &spec.lon_bnds, &spec.lat_bnds) {
         (Some(conn), _, _) => {
-            let (_, nlon) = read(&conn.node_lon)?;
-            let (_, nlat) = read(&conn.node_lat)?;
-            let (cshape, cells) = read(&conn.cells)?;
-            // Connectivity values are indices: undo the radians factor.
-            let k = if spec.radians {
-                std::f64::consts::PI / 180.0
-            } else {
-                1.0
-            };
+            let (_, nlon) = io.f64(&conn.node_lon)?;
+            let (_, nlat) = io.f64(&conn.node_lat)?;
+            let nodes = nlon.len().min(nlat.len());
+            let (cshape, cells) = io.indices(&conn.cells, conn.start_index, nodes)?;
             let ncell = cshape[0];
             let maxv = cshape.get(1).copied().unwrap_or(1);
             let count = match &conn.count {
-                Some(c) => Some(
-                    read(c)?
-                        .1
-                        .iter()
-                        .map(|x| (x * k).round() as usize)
-                        .collect::<Vec<_>>(),
-                ),
+                Some(c) => Some(io.counts(c)?),
                 None => None,
             };
+            let mut off = Vec::with_capacity(ncell + 1);
+            off.push(0u32);
+            let mut idx = Vec::with_capacity(cells.len());
             for c in 0..ncell {
-                let n = count.as_ref().map(|v| v[c].min(maxv)).unwrap_or(maxv);
-                let mut p = Vec::with_capacity(n);
-                let mut kk = Vec::with_capacity(n);
-                for v in 0..n {
-                    let raw = cells[c * maxv + v] * k;
-                    if !raw.is_finite() {
-                        continue;
-                    }
-                    let idx = raw.round() as i64 - conn.start_index;
-                    if idx < 0 || idx as usize >= nlon.len() {
-                        continue; // fill value: fewer corners
-                    }
-                    p.push([nlon[idx as usize], nlat[idx as usize]]);
-                    kk.push(idx as u64);
-                }
-                polys.push(p);
-                keys.push(kk);
+                let n = count
+                    .as_ref()
+                    .map(|v| v.get(c).copied().unwrap_or(0).min(maxv))
+                    .unwrap_or(maxv);
+                // Fill values: fewer corners.
+                idx.extend(
+                    cells[c * maxv..c * maxv + n]
+                        .iter()
+                        .filter(|&&i| i != u32::MAX),
+                );
+                off.push(idx.len() as u32);
             }
+            drop(cells);
+            let centres = given(ncell);
+            Ok(assemble(
+                spec.kind, &nlon, &nlat, &off, &idx, None, nodes, centres,
+            ))
         }
         (None, Some(lb), Some(ab)) => {
-            let (bshape, lb) = read(lb)?;
-            let (_, ab) = read(ab)?;
+            let (bshape, lb) = io.f32(lb, 1)?;
+            let (_, ab) = io.f32(ab, 1)?;
+            if bshape.len() != 2 || lb.len() != ab.len() {
+                return Err(Error::Other("cell bounds of different shapes".into()));
+            }
             let (ncell, nv) = (bshape[0], bshape[1]);
+            let mut off = Vec::with_capacity(ncell + 1);
+            off.push(0u32);
+            let mut idx = Vec::with_capacity(lb.len());
             for c in 0..ncell {
-                let p: Vec<[f64; 2]> = (0..nv)
-                    .map(|v| [lb[c * nv + v], ab[c * nv + v]])
-                    .filter(|p| p[0].is_finite() && p[1].is_finite())
-                    .collect();
-                // Corners shared between cells have the same coordinates.
-                let kk = p
+                idx.extend(
+                    (c * nv..(c + 1) * nv)
+                        .filter(|&k| lb[k].is_finite() && ab[k].is_finite())
+                        .map(|k| k as u32),
+                );
+                off.push(idx.len() as u32);
+            }
+            let keys = par_map(idx.len(), 100_000, |r| {
+                idx[r]
                     .iter()
-                    .map(|q| {
-                        let lon = ((q[0] + 180.0).rem_euclid(360.0) * 1e5).round() as u64;
-                        let lat = ((q[1] + 90.0) * 1e5).round() as u64;
-                        if lat == 0 || lat == 180 * 100_000 {
-                            lat
-                        } else {
-                            (lat << 32) | lon
-                        }
-                    })
-                    .collect();
-                polys.push(p);
-                keys.push(kk);
-            }
+                    .map(|&k| corner_key(lb[k as usize] as f64, ab[k as usize] as f64))
+                    .collect::<Vec<_>>()
+            })
+            .concat();
+            let (node, nodes) = dedupe(&keys);
+            drop(keys);
+            let centres = given(ncell);
+            Ok(assemble(
+                spec.kind,
+                &lb,
+                &ab,
+                &off,
+                &idx,
+                Some(&node),
+                nodes,
+                centres,
+            ))
         }
-        _ => return Err(Error::Other("this mesh has no cell corners".into())),
+        _ => Err(Error::Other("this mesh has no cell corners".into())),
     }
-    let ncells = polys.len();
-    // Centres: from the file when given, else the mean of the corners.
-    let given = if !spec.lon.is_empty() && !spec.lat.is_empty() {
-        match (read(&spec.lon), read(&spec.lat)) {
-            (Ok((_, a)), Ok((_, b))) if a.len() == ncells => Some((a, b)),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let mut centers = Vec::with_capacity(ncells);
-    let mut offsets = vec![0u32];
-    let mut verts = Vec::new();
-    for (c, p) in polys.iter().enumerate() {
-        let ctr = match &given {
-            Some((a, b)) => [a[c], b[c]],
-            None if !p.is_empty() => {
-                let r = p[0][0];
-                [
-                    p.iter().map(|q| unwrap_lon(q[0], r)).sum::<f64>() / p.len() as f64,
-                    p.iter().map(|q| q[1]).sum::<f64>() / p.len() as f64,
-                ]
-            }
-            None => [f64::NAN, f64::NAN],
-        };
-        let ctr = [((ctr[0] + 180.0).rem_euclid(360.0)) - 180.0, ctr[1]];
-        centers.push(ctr);
-        verts.extend(lonlat_polygon(p, ctr[0]));
-        offsets.push(verts.len() as u32);
-    }
-    // Neighbours through shared corners.
-    let mut by_corner: HashMap<u64, Vec<u32>> = HashMap::new();
-    for (c, kk) in keys.iter().enumerate() {
-        for k in kk {
-            by_corner.entry(*k).or_default().push(c as u32);
-        }
-    }
-    let mut nbr_offsets = vec![0u32];
-    let mut neighbors = Vec::new();
-    for (c, kk) in keys.iter().enumerate() {
-        let start = neighbors.len();
-        for k in kk {
-            for &o in &by_corner[k] {
-                if o as usize != c && !neighbors[start..].contains(&o) {
-                    neighbors.push(o);
+}
+
+/// Centres, polygons and neighbours of cells whose corners are
+/// `(xs[k], ys[k])` for `k` in `idx[off[c]..off[c + 1]]`, sharing corners
+/// through `node` (parallel to `idx`; `idx` itself when `None`).
+#[allow(clippy::too_many_arguments)]
+fn assemble<T: Copy + Into<f64> + Sync>(
+    kind: MeshKind,
+    xs: &[T],
+    ys: &[T],
+    off: &[u32],
+    idx: &[u32],
+    node: Option<&[u32]>,
+    nodes: usize,
+    given: Option<(Vec<f64>, Vec<f64>)>,
+) -> MeshGeometry {
+    let ncells = off.len() - 1;
+    let pos = |k: u32| -> [f64; 2] { [xs[k as usize].into(), ys[k as usize].into()] };
+    let corners = |c: usize| &idx[off[c] as usize..off[c + 1] as usize];
+    let centers: Vec<[f64; 2]> = par_map(ncells, 50_000, |r| {
+        r.map(|c| {
+            let p = corners(c);
+            let ctr = match &given {
+                Some((a, b)) => [a[c], b[c]],
+                None if !p.is_empty() => {
+                    let r = pos(p[0])[0];
+                    let n = p.len() as f64;
+                    [
+                        p.iter().map(|&k| unwrap_lon(pos(k)[0], r)).sum::<f64>() / n,
+                        p.iter().map(|&k| pos(k)[1]).sum::<f64>() / n,
+                    ]
                 }
-            }
+                None => [f64::NAN, f64::NAN],
+            };
+            [((ctr[0] + 180.0).rem_euclid(360.0)) - 180.0, ctr[1]]
+        })
+        .collect::<Vec<_>>()
+    })
+    .concat();
+    drop(given);
+    let parts = par_map(ncells, 50_000, |r| {
+        let mut sc = Scratch::default();
+        let mut buf = Vec::new();
+        let mut verts = Vec::with_capacity(r.len() * 6);
+        let mut counts = Vec::with_capacity(r.len());
+        for c in r {
+            buf.clear();
+            buf.extend(corners(c).iter().map(|&k| pos(k)));
+            let before = verts.len();
+            lonlat_polygon_into(&buf, centers[c][0], &mut sc, &mut verts);
+            counts.push((verts.len() - before) as u32);
         }
-        nbr_offsets.push(neighbors.len() as u32);
-    }
-    Ok(MeshGeometry {
-        kind: spec.kind,
+        (counts, verts)
+    });
+    let (offsets, verts) = join_polygons(parts);
+    let (nbr_offsets, neighbors) = neighbours_by_node(off, node.unwrap_or(idx), nodes);
+    MeshGeometry {
+        kind,
         shape: vec![ncells],
         stride: vec![1],
         ncells,
@@ -1189,7 +1758,7 @@ fn unstructured(read: &Reader, spec: &MeshSpec) -> Result<MeshGeometry> {
         nbr_offsets,
         neighbors,
         bins: Bins::default(),
-    })
+    }
 }
 
 #[cfg(test)]
@@ -1236,7 +1805,7 @@ mod tests {
                 _ => vec![10.0, 0.0],
             })
         };
-        let (shape, lon, lat) = synth_lonlat(&w, &read).unwrap();
+        let (shape, lon, lat) = synth_lonlat(&w, &read, 1).unwrap();
         assert_eq!(shape, vec![2, 4]);
         assert_eq!(lon[..4], [-135.0, -45.0, 45.0, 135.0]);
         // Descending y: the first row (y = 10, the largest) is north.
@@ -1263,7 +1832,7 @@ mod tests {
             len: [3, 3],
         };
         let read = |_: &str| -> Result<Vec<f64>> { Ok(vec![-1.0, 0.0, 1.0]) };
-        let (_, lon, lat) = synth_lonlat(&p, &read).unwrap();
+        let (_, lon, lat) = synth_lonlat(&p, &read, 1).unwrap();
         assert!((lon[4] - 18.0).abs() < 1e-9 && (lat[4] - 50.75).abs() < 1e-9);
     }
 
@@ -1456,6 +2025,83 @@ mod tests {
         assert!((g.centers[0][0] - 1.0 / 3.0).abs() < 1e-9);
         assert_eq!(g.cell_neighbors(0), &[1]);
         assert_eq!(g.cell_at(0.8, 0.8), Some(1));
+    }
+
+    #[test]
+    fn levels_of_detail_average_the_cells() {
+        // 0.1° cells over 50° × 50°.
+        let n = 500;
+        let mut lon = vec![];
+        let mut lat = vec![];
+        for j in 0..n {
+            for i in 0..n {
+                lon.push(-10.0 + 0.1 * i as f64 + 0.05);
+                lat.push(0.1 * j as f64 + 0.05);
+            }
+        }
+        let m = MemSource::new(
+            "big",
+            vec![
+                ("lon", vec![("y", n), ("x", n)], vec![], lon),
+                ("lat", vec![("y", n), ("x", n)], vec![], lat),
+                (
+                    "t",
+                    vec![("y", n), ("x", n)],
+                    vec![("coordinates", s("lat lon"))],
+                    vec![0.0; n * n],
+                ),
+            ],
+        );
+        let meta = m.metadata();
+        let spec = detect(&meta, meta.variable("/t").unwrap()).unwrap();
+        let g = load(&m, &meta, &spec, usize::MAX, &CancelToken::new()).unwrap();
+        let lod = g.lod();
+        assert!((lod.cell_deg - 0.1 * 25f64.to_radians().cos().sqrt()).abs() < 0.01);
+        assert!(lod.levels.len() >= 4, "{} levels", lod.levels.len());
+        let values: Vec<f32> = (0..g.ncells).map(|c| g.centers[c][0] as f32).collect();
+        for l in &lod.levels {
+            assert!(l.deg > 0.15 && l.deg <= 4.0);
+            // Bins cover the cells and no more (a margin of one bin).
+            let area = l.len() as f64 * l.deg * l.deg;
+            assert!(
+                area >= 2500.0 && area < (50.0 + 2.0 * l.deg).powi(2),
+                "{area}"
+            );
+            let v = l.values(&values);
+            assert!(v.iter().all(|x| x.is_finite()));
+            // Each bin's mean longitude is within it.
+            for b in (0..l.len()).step_by(97) {
+                let x0 = l.verts[l.offsets[b] as usize][0];
+                assert!(v[b] >= x0 - 1e-3 && v[b] <= x0 + l.deg as f32 + 1e-3);
+            }
+        }
+        // A missing cell is left out of its bin's mean.
+        let mut v2 = values.clone();
+        v2[0] = f32::NAN;
+        let coarse = lod.levels.last().unwrap();
+        let (a, b) = (coarse.values(&values), coarse.values(&v2));
+        assert!(b.iter().all(|x| x.is_finite()));
+        assert!(b[0] != a[0] && (b[0] - a[0]).abs() < 0.01);
+        assert_eq!(a[1..], b[1..]);
+        // Small meshes have none.
+        assert!(
+            load(
+                &curvi(),
+                &curvi().metadata(),
+                &spec_of(&curvi()),
+                1 << 20,
+                &CancelToken::new()
+            )
+            .unwrap()
+            .lod()
+            .levels
+            .is_empty()
+        );
+    }
+
+    fn spec_of(m: &MemSource) -> MeshSpec {
+        let meta = m.metadata();
+        detect(&meta, meta.variable("/t").unwrap()).unwrap()
     }
 
     #[test]

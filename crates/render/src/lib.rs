@@ -11,7 +11,7 @@ pub mod scene;
 
 pub use colormap::{Colormap, ColormapKind, ColormapRegistry};
 pub use heatmap::{GeoDraw, Grid2D, HeatmapPaint, HeatmapRenderer, HeatmapStyle, TileDraw};
-pub use mesh::{MeshPaint, MeshRenderer, MeshTriangles, MeshValues, MeshVertex};
+pub use mesh::{MeshPaint, MeshRenderer, MeshTriangles, MeshValues};
 pub use norm::{Norm, NormKind};
 pub use projection::{CoordLut, ProjParams, Projection};
 pub use scene::{
