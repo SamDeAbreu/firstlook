@@ -173,13 +173,42 @@ fn remote_reads_match_local() {
     )
     .unwrap();
     assert_eq!((rt.w, rt.h, rt.factor), (lt.w, lt.h, lt.factor));
+    // Above level 0, means travel as 16 bits over the tile's range; the
+    // stats stay exact.
+    let tol = (lt.stats.max - lt.stats.min) / 131068.0 * 1.01;
     assert!(
         rt.data
             .iter()
             .zip(lt.data.iter())
-            .all(|(x, y)| x.to_bits() == y.to_bits())
+            .all(|(x, y)| (x.is_nan() && y.is_nan()) || (x - y).abs() <= tol)
     );
     assert_eq!(rt.stats, lt.stats);
+    // Level 0 is exact.
+    let key0 = TileKey {
+        level: 0,
+        ..key.clone()
+    };
+    let rt0 = ops.tile(&var, &key0, &CancelToken::new()).unwrap();
+    let lt0 = get_tile(
+        local.as_ref(),
+        &new_block_cache(1 << 26),
+        &var,
+        &TileKey {
+            plane: PlaneKey {
+                source: local.uid(),
+                ..key0.plane.clone()
+            },
+            ..key0.clone()
+        },
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert!(
+        rt0.data
+            .iter()
+            .zip(lt0.data.iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits())
+    );
 
     // Series.
     let rs = ops

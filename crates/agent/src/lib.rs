@@ -14,8 +14,8 @@ use firstlook_core::series::{area_mean_series, point_series};
 use firstlook_core::tiles::{BlockCache, get_tile, new_block_cache};
 use firstlook_core::{CancelToken, Error, SharedSource, Stats};
 use firstlook_protocol::{
-    Body, DirEntry, Envelope, ErrorKind, FIRSTLOOK_VERSION, Floats, FrameError, Handle,
-    PROTOCOL_VERSION, Request, Response, WireTile,
+    Body, DirEntry, Envelope, ErrorKind, FIRSTLOOK_VERSION, Floats, FrameError, Handle, MAX_FRAME,
+    PROTOCOL_VERSION, PackedTile, Request, Response, WireTile,
 };
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -33,6 +33,9 @@ pub struct Config {
     pub roots: Option<Arc<Roots>>,
     /// A block cache shared with other connections (else a new one).
     pub cache: Option<Arc<BlockCache>>,
+    /// Largest reply frame sent (tests make it small); a larger reply is
+    /// answered with an error instead.
+    pub max_frame: usize,
 }
 
 impl Default for Config {
@@ -40,11 +43,24 @@ impl Default for Config {
         let cpus = cpus();
         Config {
             cache_bytes: 2 << 30,
-            workers: cpus.clamp(2, 16),
+            workers: workers_for(cpus),
             roots: None,
             cache: None,
+            max_frame: MAX_FRAME,
         }
     }
+}
+
+/// zstd level for tiles: see `PackedTile` and docs/BENCHMARKS.md.
+const ZSTD_LEVEL: i32 = 1;
+
+/// Worker threads for `cpus` CPUs. The client keeps up to about
+/// max(its own, the agent's CPUs) + a few requests in flight (at most 48),
+/// and a request often waits on the file system rather than a CPU, so
+/// there are a few more workers than CPUs: requests in flight then run at
+/// once instead of queueing here.
+pub fn workers_for(cpus: usize) -> usize {
+    (cpus + 4).clamp(4, 48)
 }
 
 /// The paths a restricted agent may read.
@@ -300,13 +316,21 @@ impl State {
                 let v = self.var(&src, &var)?;
                 key.plane.source = src.uid();
                 let t = get_tile(src.as_ref(), &self.cache, &v, &key, cancel).map_err(from_core)?;
+                // Above full resolution the values are means shown as
+                // colour: 16 bits over the tile's range is plenty. The
+                // stats stay those of the exact values.
+                let data = if key.level == 0 {
+                    PackedTile::exact(&t.data, t.w)
+                } else {
+                    PackedTile::means(&t.data, t.w)
+                };
                 Response::Tile(WireTile {
                     x0: t.x0,
                     y0: t.y0,
                     w: t.w,
                     h: t.h,
                     factor: t.factor,
-                    data: Floats(t.data),
+                    data,
                     stats: t.stats,
                 })
             }
@@ -506,6 +530,9 @@ pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(
     writer: W,
     cfg: Config,
 ) -> Result<(), String> {
+    // Native zstd for tiles: several times faster than the pure-Rust
+    // encoder the protocol falls back to (which the browser never needs).
+    firstlook_protocol::set_compressor(|b| zstd::bulk::compress(b, ZSTD_LEVEL).unwrap_or_default());
     let state = Arc::new(State {
         roots: cfg.roots.clone(),
         sources: Mutex::new(HashMap::new()),
@@ -517,20 +544,50 @@ pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(
         running: Mutex::new(HashMap::new()),
     });
 
-    // One writer: responses from every worker funnel through it.
-    let (out_tx, out_rx): (Sender<Envelope>, Receiver<Envelope>) = channel();
+    // One writer: responses from every worker funnel through it, as whole
+    // frames (encoded and compressed by the worker, not here).
+    let max_frame = cfg.max_frame;
+    let (out_tx, out_rx): (Sender<Vec<u8>>, Receiver<Vec<u8>>) = channel();
     let writer_thread = std::thread::Builder::new()
         .name("agent-writer".into())
         .spawn(move || {
             let mut w = writer;
-            for env in out_rx {
-                if let Err(e) = env.send(&mut w) {
+            for frame in out_rx {
+                if let Err(e) = w.write_all(&frame).and_then(|_| w.flush()) {
                     log::error!("agent: write failed: {e}");
                     break;
                 }
             }
         })
         .map_err(|e| e.to_string())?;
+    // A reply as a frame; one too large becomes an error for that request,
+    // so the connection carries on.
+    let frame = move |id: u64, body: Response| -> Vec<u8> {
+        let env = Envelope {
+            id,
+            body: Body::Response(body),
+        };
+        match env.frame(max_frame) {
+            Ok(f) => f,
+            Err(e) => {
+                log::warn!("agent: reply to request {id} not sent: {e}");
+                let message = match e {
+                    FrameError::TooLarge(n) => format!(
+                        "the reply ({} MB) is larger than the protocol allows ({} MB): read a smaller part",
+                        n >> 20,
+                        max_frame >> 20
+                    ),
+                    other => other.to_string(),
+                };
+                Envelope {
+                    id,
+                    body: Body::Response(err(ErrorKind::Other, message)),
+                }
+                .frame(max_frame)
+                .unwrap_or_default()
+            }
+        }
+    };
 
     // Worker pool.
     let (job_tx, job_rx) = channel::<(u64, Request, CancelToken)>();
@@ -554,13 +611,7 @@ pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(
                         .unwrap_or_else(|_| err(ErrorKind::Other, "internal error"))
                     };
                     state.running.lock().remove(&id);
-                    if out_tx
-                        .send(Envelope {
-                            id,
-                            body: Body::Response(resp),
-                        })
-                        .is_err()
-                    {
+                    if out_tx.send(frame(id, resp)).is_err() {
                         break;
                     }
                 }
@@ -578,13 +629,13 @@ pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(
             Ok((Err(u), _)) => {
                 log::warn!("agent: unreadable request: {}", u.reason);
                 if let Some(id) = u.id {
-                    let _ = out_tx.send(Envelope {
+                    let _ = out_tx.send(frame(
                         id,
-                        body: Body::Response(err(
+                        err(
                             ErrorKind::Version,
                             "the FirstLook agent on the remote machine is older than this app and does not know this request: reconnect and accept the offer to update it",
-                        )),
-                    });
+                        ),
+                    ));
                 }
                 continue;
             }
@@ -597,14 +648,7 @@ pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(
         let Body::Request(req) = env.body else {
             continue;
         };
-        let reply = |body: Response| {
-            out_tx
-                .send(Envelope {
-                    id: env.id,
-                    body: Body::Response(body),
-                })
-                .is_ok()
-        };
+        let reply = |body: Response| out_tx.send(frame(env.id, body)).is_ok();
         match req {
             Request::Hello {
                 protocol,

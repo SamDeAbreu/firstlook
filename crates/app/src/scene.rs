@@ -1285,12 +1285,86 @@ fn read_in_pieces(
         progress.done.store(1, Relaxed);
         return Ok(arr.data);
     }
+    // A remote file: a few pieces in flight, so the agent reads the next
+    // while one travels.
+    #[cfg(not(target_arch = "wasm32"))]
+    if src.is_remote() {
+        return read_pieces_overlapped(src, var, &pieces, total, cancel, progress);
+    }
     let mut out = Vec::with_capacity(total);
+    // In the browser a remote piece is `Pending` until its answer comes:
+    // ask for every piece in the same attempt, so they travel together.
+    let (mut done, mut waiting) = (0, false);
     for p in &pieces {
         cancel.check().map_err(|e| e.to_string())?;
-        let arr = read_display_f32(src, var, p, cancel).map_err(|e| e.to_string())?;
-        out.extend_from_slice(&arr.data);
-        progress.done.fetch_add(1, Relaxed);
+        match read_display_f32(src, var, p, cancel) {
+            Ok(arr) => {
+                out.extend_from_slice(&arr.data);
+                done += 1;
+                progress.done.store(done, Relaxed);
+            }
+            Err(firstlook_core::Error::Pending) => waiting = true,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    if waiting {
+        return Err(firstlook_core::Error::Pending.to_string());
+    }
+    Ok(out.into())
+}
+
+/// Pieces of a remote read kept in flight at once.
+#[cfg(not(target_arch = "wasm32"))]
+const PIECES_IN_FLIGHT: usize = 3;
+
+/// [`read_in_pieces`] for a remote source: up to [`PIECES_IN_FLIGHT`]
+/// requests at a time, joined in order.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_pieces_overlapped(
+    src: &dyn DataSource,
+    var: &Variable,
+    pieces: &[Hyperslab],
+    total: usize,
+    cancel: &CancelToken,
+    progress: &Progress,
+) -> Result<Arc<[f32]>, String> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    type Slot = Mutex<Option<firstlook_core::Result<Arc<[f32]>>>>;
+    let slots: Vec<Slot> = pieces.iter().map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..PIECES_IN_FLIGHT.min(pieces.len()) {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Relaxed);
+                    if i >= pieces.len() || failed.load(Relaxed) || cancel.is_cancelled() {
+                        break;
+                    }
+                    let r = read_display_f32(src, var, &pieces[i], cancel).map(|a| a.data);
+                    if r.is_ok() {
+                        progress.done.fetch_add(1, Relaxed);
+                    } else {
+                        failed.store(true, Relaxed);
+                    }
+                    *slots[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
+                }
+            });
+        }
+    });
+    cancel.check().map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(total);
+    for slot in slots {
+        match slot.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            Some(Ok(d)) => out.extend_from_slice(&d),
+            Some(Err(e)) => return Err(e.to_string()),
+            // Not read because another piece failed.
+            None => continue,
+        }
+    }
+    if out.len() != total {
+        return Err("a piece of the read is missing".into());
     }
     Ok(out.into())
 }
@@ -1826,6 +1900,81 @@ mod tests {
         let p = Progress::new();
         let all = read_in_pieces(&src, &var, &slab, &cancel, &p, 0).unwrap();
         assert_eq!((&all[..], p.total.load(Relaxed)), (&whole[..], 1));
+    }
+
+    /// A source that says it is remote and takes `delay` per read,
+    /// counting reads running at once.
+    struct SlowRemote {
+        inner: firstlook_core::SharedSource,
+        delay: std::time::Duration,
+        running: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+    }
+
+    impl DataSource for SlowRemote {
+        fn location(&self) -> &firstlook_core::Location {
+            self.inner.location()
+        }
+        fn uid(&self) -> u64 {
+            self.inner.uid()
+        }
+        fn metadata(&self) -> Arc<DatasetMeta> {
+            self.inner.metadata()
+        }
+        fn read_f32(
+            &self,
+            var: &str,
+            slab: &Hyperslab,
+            cancel: &CancelToken,
+        ) -> firstlook_core::Result<firstlook_core::NdArray<f32>> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = self.running.fetch_add(1, SeqCst) + 1;
+            self.most.fetch_max(now, SeqCst);
+            std::thread::sleep(self.delay);
+            self.running.fetch_sub(1, SeqCst);
+            self.inner.read_f32(var, slab, cancel)
+        }
+        fn read_f64(
+            &self,
+            var: &str,
+            slab: &Hyperslab,
+            cancel: &CancelToken,
+        ) -> firstlook_core::Result<firstlook_core::NdArray<f64>> {
+            self.inner.read_f64(var, slab, cancel)
+        }
+        fn is_remote(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn remote_pieces_overlap_and_join_in_order() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let src = SlowRemote {
+            inner: Arc::new(volume_source()),
+            delay: std::time::Duration::from_millis(150),
+            running: Default::default(),
+            most: Default::default(),
+        };
+        let var = src.metadata().variable("/v").unwrap().clone();
+        let slab = Hyperslab(vec![
+            DimSlice::index(1),
+            DimSlice::range(0, 2),
+            DimSlice::range(0, 3),
+            DimSlice::range(0, 4),
+        ]);
+        let cancel = CancelToken::new();
+        let whole = read_display_f32(src.inner.as_ref(), &var, &slab, &cancel)
+            .unwrap()
+            .data;
+        let p = Progress::new();
+        let got = read_in_pieces(&src, &var, &slab, &cancel, &p, 0).unwrap();
+        assert_eq!(&got[..], &whole[..]);
+        assert_eq!((p.total.load(Relaxed), p.fraction()), (2, Some(1.0)));
+        assert_eq!(src.most.load(Relaxed), 2, "both pieces in flight");
+        // Cancelled: no result.
+        cancel.cancel();
+        assert!(read_in_pieces(&src, &var, &slab, &cancel, &Progress::new(), 0).is_err());
     }
 
     #[test]

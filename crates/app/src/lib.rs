@@ -2436,8 +2436,7 @@ impl FirstLookApp {
 
     /// Start the most urgent tile reads the panes asked for this frame.
     fn pump_tiles(&mut self) {
-        let remote = self.datasets.iter().any(|d| d.source.is_remote());
-        self.store.max_in_flight = self.tile_slots + if remote { REMOTE_EXTRA_TILES } else { 0 };
+        self.store.max_in_flight = tiles_in_flight(self.tile_slots, &self.datasets);
         let mut reqs = std::mem::take(&mut self.requests);
         reqs.sort_by_key(|r| r.priority);
         let mut slots = self.store.free_slots();
@@ -4491,9 +4490,32 @@ fn empty_cf() -> VarCf {
     }
 }
 
-/// Extra tile requests in flight while a remote file is open: enough to
-/// keep a 40 ms link busy (see docs/BENCHMARKS.md).
-const REMOTE_EXTRA_TILES: usize = 6;
+/// Extra tile threads (beyond the local tile slots) for remote files:
+/// tiles in flight are limited by threads too, so enough for the most.
+const REMOTE_EXTRA_TILES: usize = REMOTE_MAX_TILES;
+/// Remote tile requests in flight beyond the CPUs that build them, to
+/// keep the link busy while they travel (see docs/BENCHMARKS.md).
+const REMOTE_HEADROOM_TILES: usize = 6;
+const REMOTE_MAX_TILES: usize = 48;
+
+/// Tile requests in flight: the local tile slots, or with remote files
+/// open, enough for the larger of those and the agents' CPUs plus
+/// headroom for latency (at most [`REMOTE_MAX_TILES`]).
+fn tiles_in_flight(local: usize, datasets: &[OpenDataset]) -> usize {
+    let remote = datasets.iter().filter(|d| d.source.is_remote());
+    match remote
+        .map(|d| {
+            d.source
+                .server_ops()
+                .and_then(|o| o.parallelism())
+                .unwrap_or(0)
+        })
+        .max()
+    {
+        None => local,
+        Some(cpus) => (local.max(cpus) + REMOTE_HEADROOM_TILES).min(REMOTE_MAX_TILES),
+    }
+}
 
 /// A tile: computed by the server for remote data, from local blocks otherwise.
 fn fetch_tile(

@@ -42,26 +42,34 @@ impl From<io::Error> for FrameError {
 
 /// Write one frame (compressing it when that helps) and flush.
 pub fn write_frame(w: &mut dyn Write, payload: &[u8]) -> Result<usize, FrameError> {
-    let (flag, body) = if payload.len() > COMPRESS_OVER {
+    let frame = encode_frame(payload, true, MAX_FRAME)?;
+    w.write_all(&frame)?;
+    w.flush()?;
+    Ok(frame.len())
+}
+
+/// A whole frame (header and body) for `payload`, LZ4-compressed when
+/// `compress` and that helps; `TooLarge` if the body exceeds `limit`.
+/// Nothing is written, so a frame too large leaves the stream intact.
+pub fn encode_frame(payload: &[u8], compress: bool, limit: usize) -> Result<Vec<u8>, FrameError> {
+    let lz4 = if compress && payload.len() > COMPRESS_OVER {
         let c = lz4_flex::compress_prepend_size(payload);
-        if c.len() + 64 < payload.len() {
-            (FLAG_LZ4, c)
-        } else {
-            (0, payload.to_vec())
-        }
+        (c.len() + 64 < payload.len()).then_some(c)
     } else {
-        (0, payload.to_vec())
+        None
     };
-    if body.len() > MAX_FRAME {
+    let (flag, body) = match &lz4 {
+        Some(c) => (FLAG_LZ4, c.as_slice()),
+        None => (0, payload),
+    };
+    if body.len() > limit.min(MAX_FRAME) {
         return Err(FrameError::TooLarge(body.len()));
     }
-    let mut head = [0u8; 5];
-    head[..4].copy_from_slice(&(body.len() as u32).to_le_bytes());
-    head[4] = flag;
-    w.write_all(&head)?;
-    w.write_all(&body)?;
-    w.flush()?;
-    Ok(5 + body.len())
+    let mut frame = Vec::with_capacity(5 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    frame.push(flag);
+    frame.extend_from_slice(body);
+    Ok(frame)
 }
 
 /// Read one frame; returns the payload and the bytes read from the stream.

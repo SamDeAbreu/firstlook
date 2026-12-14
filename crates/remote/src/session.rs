@@ -195,6 +195,48 @@ impl Session {
     /// Send a request and wait for its response. Cancelling `cancel` sends
     /// a Cancel to the agent and returns `Error::Cancelled` at once.
     pub fn call(&self, req: Request, cancel: &CancelToken) -> Result<Response> {
+        let (id, rx) = self.start_call(req)?;
+        self.wait(id, &rx, cancel)
+    }
+
+    /// Send every request, keeping at most `in_flight` waiting at a time
+    /// (so the agent works on the next while this one travels), and return
+    /// the responses in order. The first failure cancels the rest.
+    pub fn call_all(
+        &self,
+        reqs: Vec<Request>,
+        in_flight: usize,
+        cancel: &CancelToken,
+    ) -> Result<Vec<Response>> {
+        let mut out = Vec::with_capacity(reqs.len());
+        let mut waiting = std::collections::VecDeque::new();
+        let mut reqs = reqs.into_iter();
+        let result = 'run: loop {
+            while waiting.len() < in_flight.max(1) {
+                let Some(r) = reqs.next() else { break };
+                match self.start_call(r) {
+                    Ok(w) => waiting.push_back(w),
+                    Err(e) => break 'run Err(e),
+                }
+            }
+            let Some((id, rx)) = waiting.pop_front() else {
+                break Ok(out);
+            };
+            match self.wait(id, &rx, cancel) {
+                Ok(r) => out.push(r),
+                Err(e) => break Err(e),
+            }
+        };
+        for (id, _) in waiting {
+            self.abandon(id);
+        }
+        result
+    }
+
+    fn start_call(
+        &self,
+        req: Request,
+    ) -> Result<(u64, Receiver<std::result::Result<Response, String>>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx): (Waiter, Receiver<_>) = channel();
         self.pending.lock().insert(id, tx);
@@ -205,6 +247,25 @@ impl Session {
             self.pending.lock().remove(&id);
             return Err(e);
         }
+        Ok((id, rx))
+    }
+
+    /// Stop waiting for request `id` and tell the agent to drop it.
+    fn abandon(&self, id: u64) {
+        if self.pending.lock().remove(&id).is_some() {
+            let _ = self.send(&Envelope {
+                id: 0,
+                body: Body::Request(Request::Cancel { id }),
+            });
+        }
+    }
+
+    fn wait(
+        &self,
+        id: u64,
+        rx: &Receiver<std::result::Result<Response, String>>,
+        cancel: &CancelToken,
+    ) -> Result<Response> {
         loop {
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(Ok(Response::Error { kind, message })) => {
@@ -214,11 +275,7 @@ impl Session {
                 Ok(Err(reason)) => return Err(Error::Disconnected(reason)),
                 Err(RecvTimeoutError::Timeout) => {
                     if cancel.is_cancelled() {
-                        self.pending.lock().remove(&id);
-                        let _ = self.send(&Envelope {
-                            id: 0,
-                            body: Body::Request(Request::Cancel { id }),
-                        });
+                        self.abandon(id);
                         return Err(Error::Cancelled);
                     }
                 }
