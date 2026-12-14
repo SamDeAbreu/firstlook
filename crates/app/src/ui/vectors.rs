@@ -51,28 +51,41 @@ pub(crate) fn draw(
         }
     }
     // The reference speed: a high speed of the whole field (90th
-    // percentile), so typical arrows are a fraction of the spacing.
-    let mut speeds: Vec<f32> = vec![];
-    for t in overview_tiles {
-        if let (Some(a), Some(b)) = (
-            ctx.store.get(&key(&pu, overview, *t)),
-            ctx.store.get(&key(&pv, overview, *t)),
-        ) && a.data.len() == b.data.len()
-        {
+    // percentile), so typical arrows are a fraction of the spacing. It is
+    // worked out again only when more of the overview has arrived or the
+    // planes change, from an even sample of each tile.
+    let pairs: Vec<_> = overview_tiles
+        .iter()
+        .filter_map(|t| {
+            let a = ctx.store.get(&key(&pu, overview, *t))?;
+            let b = ctx.store.get(&key(&pv, overview, *t))?;
+            (a.data.len() == b.data.len()).then_some((a, b))
+        })
+        .collect();
+    let from = Some((pu.clone(), pv.clone(), overview, pairs.len()));
+    if !pairs.is_empty() && vec.ref_from != from {
+        const SAMPLE: usize = 1 << 18;
+        let total: usize = pairs.iter().map(|(a, _)| a.data.len()).sum();
+        let step = total.div_ceil(SAMPLE).max(1);
+        let mut speeds: Vec<f32> = Vec::with_capacity(total / step + pairs.len());
+        for (a, b) in &pairs {
             speeds.extend(
                 a.data
                     .iter()
-                    .zip(b.data.iter())
+                    .step_by(step)
+                    .zip(b.data.iter().step_by(step))
                     .map(|(u, v)| u.hypot(*v))
                     .filter(|s| s.is_finite()),
             );
         }
-    }
-    if !speeds.is_empty() {
-        let k = ((speeds.len() - 1) as f64 * 0.9) as usize;
-        let (_, q, _) = speeds.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
-        if *q > 0.0 {
-            m.vectors.as_mut().expect("checked").ref_speed = Some(*q);
+        let vm = m.vectors.as_mut().expect("checked");
+        vm.ref_from = from;
+        if !speeds.is_empty() {
+            let k = ((speeds.len() - 1) as f64 * 0.9) as usize;
+            let (_, q, _) = speeds.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
+            if *q > 0.0 {
+                vm.ref_speed = Some(*q);
+            }
         }
     }
     let vec = m.vectors.as_ref().expect("checked");

@@ -195,6 +195,9 @@ pub struct Vectors {
     pub scale: f32,
     /// The speed drawn as an arrow `spacing` long (from the data).
     pub ref_speed: Option<f32>,
+    /// What `ref_speed` was computed from: the u and v planes, the
+    /// overview level and how many of its tile pairs were loaded.
+    pub ref_from: Option<(PlaneKey, PlaneKey, u32, usize)>,
     /// Streamlines `spacing` apart instead of arrows.
     pub streamlines: bool,
 }
@@ -208,6 +211,7 @@ impl Vectors {
             spacing: 32.0,
             scale: 1.0,
             ref_speed: None,
+            ref_from: None,
             streamlines: false,
         }
     }
