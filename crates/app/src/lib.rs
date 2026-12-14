@@ -2441,6 +2441,9 @@ impl FirstLookApp {
         let mut reqs = std::mem::take(&mut self.requests);
         reqs.sort_by_key(|r| r.priority);
         let mut slots = self.store.free_slots();
+        // With a remote file open, more tiles are in flight to keep the
+        // link busy, but local files still use only the local tile slots.
+        let mut local_busy = self.store.local_in_flight();
         // Keep a slot or two for what the views show now (priority 0–1):
         // reads ahead for later steps never take them all.
         let reserve = (self.store.max_in_flight / 4).clamp(1, 2);
@@ -2459,12 +2462,17 @@ impl FirstLookApp {
             let Some(ds) = self.dataset(r.dataset) else {
                 continue;
             };
+            let local = !ds.source.is_remote();
+            if local && local_busy >= self.tile_slots {
+                continue;
+            }
             let source = ds.source.clone();
             let meta = ds.meta.clone();
             let Some(var) = meta.variable(&r.key.plane.var).cloned() else {
                 continue;
             };
-            let (cancel, id) = self.store.start(r.key.clone());
+            local_busy += usize::from(local);
+            let (cancel, id) = self.store.start(r.key.clone(), local);
             let blocks = self.store.blocks.clone();
             let key = r.key;
             slots -= 1;

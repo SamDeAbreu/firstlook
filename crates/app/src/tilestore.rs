@@ -22,6 +22,8 @@ pub struct PendingTile {
     pub cancel: CancelToken,
     pub wanted: u64,
     pub started: Instant,
+    /// Built on this machine (not by a remote agent).
+    pub local: bool,
 }
 
 /// A tile some pane wants, in priority order (lower first).
@@ -112,7 +114,7 @@ impl TileStore {
     }
 
     /// Start a request: its cancel token and id.
-    pub fn start(&mut self, k: TileKey) -> (CancelToken, u64) {
+    pub fn start(&mut self, k: TileKey, local: bool) -> (CancelToken, u64) {
         let cancel = CancelToken::new();
         self.next_id += 1;
         let id = self.next_id;
@@ -123,6 +125,7 @@ impl TileStore {
                 cancel: cancel.clone(),
                 wanted: self.frame,
                 started: Instant::now(),
+                local,
             },
         );
         (cancel, id)
@@ -135,6 +138,11 @@ impl TileStore {
 
     pub fn set_tile_budget(&mut self, bytes: usize) {
         self.tiles.set_budget(bytes);
+    }
+
+    /// Tiles being built on this machine.
+    pub fn local_in_flight(&self) -> usize {
+        self.pending.values().filter(|p| p.local).count()
     }
 
     pub fn free_slots(&self) -> usize {

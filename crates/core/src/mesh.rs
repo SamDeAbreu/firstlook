@@ -1780,7 +1780,7 @@ mod tests {
             Ok((0..n).map(|i| i as f64 * 0.5).collect())
         };
         let t = std::time::Instant::now();
-        let (shape, lon, lat) = synth_lonlat(&w, &read).unwrap();
+        let (shape, lon, lat) = synth_lonlat(&w, &read, 1).unwrap();
         eprintln!("wrapped {nx}x{ny}: {:?}", t.elapsed());
         assert_eq!(shape, vec![ny, nx]);
         assert!((lon[0] - (-180.0 + 180.0 / nx as f64)).abs() < 1e-9);
