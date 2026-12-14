@@ -493,6 +493,7 @@ impl Write for ChanWriter {
 
 /// Entry point for `firstlook serve`: prints where to connect, then serves.
 pub fn run(opts: ServeOptions, info_file: Option<PathBuf>) -> Result<(), String> {
+    firstlook_core::fdlimit::raise_fd_limit();
     let server = Server::bind(opts)?;
     let url = server.url();
     let addr = server.addr();

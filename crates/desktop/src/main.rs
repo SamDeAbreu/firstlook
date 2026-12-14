@@ -80,6 +80,9 @@ fn main() {
         "info,wgpu_core=warn,wgpu_hal=warn,naga=warn,eframe=warn,egui_wgpu=warn",
     ))
     .init();
+    // Datasets of many files hold descriptors for every file; the default
+    // soft limit (256 on macOS) is far below what the system allows.
+    firstlook_core::fdlimit::raise_fd_limit();
     let cli = Cli::parse();
     match cli.command {
         Some(Command::Agent { cache_mb, .. }) => {

@@ -9,7 +9,7 @@ rust-version.workspace = true
 [features]
 default = ["netcdf"]
 # netCDF-C + HDF5, statically built with CMake. Native targets only.
-netcdf = ["dep:netcdf-sys", "dep:hdf5-metno-sys", "dep:flate2", "dep:libdeflater"]
+netcdf = ["dep:netcdf-sys", "dep:hdf5-metno-sys", "dep:flate2", "dep:libdeflater", "dep:ruzstd"]
 
 [dependencies]
 serde.workspace = true
@@ -25,6 +25,11 @@ hdf5-metno-sys = { version = "0.12", optional = true }
 flate2 = { version = "1.1", optional = true, default-features = false, features = ["zlib-rs"] }
 # Inflates whole chunks of known size about 1.8x faster than zlib-rs.
 libdeflater = { version = "1.26", optional = true }
+# zstd-compressed NetCDF-4 (HDF5 filter 32015), decoded in pure Rust.
+ruzstd = { version = "0.9", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 serde_json.workspace = true
