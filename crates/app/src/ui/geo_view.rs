@@ -4,8 +4,8 @@
 
 use super::layout::PaneCtx;
 use super::map_view::{
-    key, overlay_paints, overlay_readout, paint_id, prefetch_next, status_badge, tiles_in,
-    update_stats, want,
+    key, overlay_paints, overlay_readout, paint_id, prefetch_next, request_plane, status_badge,
+    tiles_in, update_stats,
 };
 use super::{colorbar, hover, pointer};
 use crate::Action;
@@ -14,10 +14,11 @@ use crate::tilestore::gpu_id;
 use egui::{Color32, Pos2, Rect, Response, Shape, Stroke, Ui, pos2};
 use firstlook_core::tiles::{TILE, level_for, tile_counts};
 use firstlook_render::coast::{Detail, coastlines, graticule};
+use firstlook_render::projection::tile_box;
 use firstlook_render::{
     CoordLut, GeoDraw, Grid2D, HeatmapPaint, HeatmapStyle, ProjParams, TileDraw,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// Coastline stroke for dark or light canvases.
@@ -179,38 +180,26 @@ pub fn show(
     m.level = level;
     m.overview_level = overview;
     let plane = m.plane();
-    let span = (TILE << level) as f64;
-    let (ntx, nty) = tile_counts(nx, ny, level);
     let periodic_x = lut.lon_span >= 359.0;
-    let mut visible: BTreeSet<(usize, usize)> = BTreeSet::new();
-    for s in samples.iter().flatten() {
-        let (tx, ty) = ((s[0] / span) as isize, (s[1] / span) as isize);
-        for dy in -1..=1isize {
-            for dx in -1..=1isize {
-                let (mut x, y) = (tx + dx, ty + dy);
-                if periodic_x {
-                    x = x.rem_euclid(ntx as isize);
-                }
-                if x >= 0 && y >= 0 && (x as usize) < ntx && (y as usize) < nty {
-                    visible.insert((x as usize, y as usize));
-                }
-            }
-        }
-    }
-    let visible: Vec<(usize, usize)> = visible.into_iter().collect();
+    // Tiles under the sampled points, per level (each level has its own
+    // tile indices).
+    let tiles_at = |l: u32| visible_tiles(&samples, nx, ny, l, periodic_x);
+    let visible = tiles_at(level);
+    let near = tiles_at(overview);
     let overview_tiles = tiles_in(nx, ny, overview, (0.0, nx as f64), (0.0, ny as f64));
-    for t in &overview_tiles {
-        want(ctx, m.dataset, key(&plane, overview, *t), 0);
-    }
-    if level < overview {
-        for t in &visible {
-            want(ctx, m.dataset, key(&plane, level, *t), 1);
-        }
-    }
-    let overview_done = overview_tiles
-        .iter()
-        .all(|t| ctx.store.has(&key(&plane, overview, *t)));
-    prefetch_next(
+    let (view_done, overview_done) = request_plane(
+        ctx,
+        m.dataset,
+        &plane,
+        overview,
+        &overview_tiles,
+        &near,
+        level,
+        &visible,
+        &[],
+    );
+    prefetch_next(ctx, m, &plane, level, &visible, view_done);
+    update_stats(
         ctx,
         m,
         &plane,
@@ -220,12 +209,51 @@ pub fn show(
         level,
         &visible,
     );
-    update_stats(ctx, m, &plane, overview, &overview_tiles, overview_done);
 
-    // ---- Draw tiles through the projection. ----
+    // ---- Draw tiles through the projection, each in the part of the
+    // pane it can reach (tiles on the far side are left out). ----
+    let (wmin, wmax) = view.window(rect);
+    // Boxes by tile origin and cell size (the same for every step and layer).
+    type Boxes = HashMap<(usize, usize, usize), Option<[f32; 4]>>;
+    let boxes: std::cell::RefCell<Boxes> = Default::default();
+    let place = |tile: &firstlook_core::tiles::Tile, k: &firstlook_core::tiles::TileKey| {
+        let f = tile.factor;
+        let b = *boxes
+            .borrow_mut()
+            .entry((tile.x0, tile.y0, f))
+            .or_insert_with(|| {
+                let x1 = (tile.x0 + tile.w * f).min(nx);
+                let y1 = (tile.y0 + tile.h * f).min(ny);
+                tile_box(
+                    &params,
+                    &lut,
+                    (wmin, wmax),
+                    (tile.x0 as f64, x1 as f64),
+                    (tile.y0 as f64, y1 as f64),
+                )
+            });
+        let b = b?;
+        let f = f as f64;
+        Some(TileDraw {
+            grid: Grid2D {
+                width: tile.w as u32,
+                height: tile.h as u32,
+                data: tile.data.clone(),
+                version: gpu_id(k),
+            },
+            view_min: [b[0], b[1]],
+            view_max: [b[2], b[3]],
+            clip_max: [
+                ((nx - tile.x0) as f64 / f) as f32,
+                ((ny - tile.y0) as f64 / f) as f32,
+            ],
+            origin: [tile.x0 as f32, tile.y0 as f32],
+            factor: f as f32,
+        })
+    };
     let mut draws = Vec::new();
     let mut planes = vec![];
-    if !overview_done && let Some(prev) = m.shown_plane.clone().filter(|p| *p != plane) {
+    if !view_done && let Some(prev) = m.shown_plane.clone().filter(|p| *p != plane) {
         planes.push(prev);
     }
     planes.push(plane.clone());
@@ -233,10 +261,12 @@ pub fn show(
     let mut total = 0;
     for p in &planes {
         for l in (level..=overview).rev() {
-            let tiles: Vec<(usize, usize)> = if l == overview {
+            let tiles = if l == overview {
                 overview_tiles.clone()
-            } else {
+            } else if l == level {
                 visible.clone()
+            } else {
+                tiles_at(l)
             };
             for t in tiles {
                 let k = key(p, l, t);
@@ -244,25 +274,7 @@ pub fn show(
                     total += 1;
                 }
                 match ctx.store.get(&k) {
-                    Some(tile) => {
-                        let f = tile.factor as f64;
-                        draws.push(TileDraw {
-                            grid: Grid2D {
-                                width: tile.w as u32,
-                                height: tile.h as u32,
-                                data: tile.data.clone(),
-                                version: gpu_id(&k),
-                            },
-                            view_min: [0.0; 2],
-                            view_max: [0.0; 2],
-                            clip_max: [
-                                ((nx - tile.x0) as f64 / f) as f32,
-                                ((ny - tile.y0) as f64 / f) as f32,
-                            ],
-                            origin: [tile.x0 as f32, tile.y0 as f32],
-                            factor: f as f32,
-                        });
-                    }
+                    Some(tile) => draws.extend(place(&tile, &k)),
                     None if l == level && p == &plane => missing += 1,
                     None => {}
                 }
@@ -271,15 +283,10 @@ pub fn show(
     }
     m.tiles_missing = missing;
     m.tiles_total = total;
-    m.overview_ready = (
-        overview_tiles
-            .iter()
-            .filter(|t| ctx.store.has(&key(&plane, overview, **t)))
-            .count(),
-        overview_tiles.len(),
-    );
+    if view_done {
+        m.shown_plane = Some(plane.clone());
+    }
     let painter = ui.painter_at(rect);
-    let (wmin, wmax) = view.window(rect);
     // The globe's disc (or the map's outline) under the data, so missing
     // values and the far side read as "no data", not as the canvas.
     let outline = outline(&params);
@@ -322,32 +329,11 @@ pub fn show(
     }
 
     if !m.overlays.is_empty() {
-        let mk = |tile: &firstlook_core::tiles::Tile, k: &firstlook_core::tiles::TileKey| {
-            let f = tile.factor as f64;
-            TileDraw {
-                grid: Grid2D {
-                    width: tile.w as u32,
-                    height: tile.h as u32,
-                    data: tile.data.clone(),
-                    version: gpu_id(k),
-                },
-                view_min: [0.0; 2],
-                view_max: [0.0; 2],
-                clip_max: [
-                    ((nx - tile.x0) as f64 / f) as f32,
-                    ((ny - tile.y0) as f64 / f) as f32,
-                ],
-                origin: [tile.x0 as f32, tile.y0 as f32],
-                factor: f as f32,
-            }
-        };
-        let ov = overview_tiles.clone();
-        let vis = visible.clone();
-        let tiles_at = move |l: u32| {
+        let at_level = |l: u32| {
             if l == overview {
-                ov.clone()
+                overview_tiles.clone()
             } else {
-                vis.clone()
+                tiles_at(l)
             }
         };
         let geo = GeoDraw {
@@ -362,8 +348,9 @@ pub fn show(
             level,
             overview,
             &overview_tiles,
-            &tiles_at,
-            &mk,
+            &near,
+            &at_level,
+            &place,
             Some(geo),
         ) {
             painter.add(egui_wgpu::Callback::new_paint_callback(rect, p));
@@ -432,13 +419,11 @@ pub fn show(
             let n = (to_screen(params.forward(lon, lat + dl)?) - o) * sign / d as f32;
             (e.is_finite() && n.is_finite()).then_some((e, n))
         };
-        let ov = overview_tiles.clone();
-        let vis = visible.clone();
-        let tiles_at = move |l: u32| {
+        let at_level = |l: u32| {
             if l == overview {
-                ov.clone()
+                overview_tiles.clone()
             } else {
-                vis.clone()
+                tiles_at(l)
             }
         };
         super::vectors::draw(
@@ -449,7 +434,7 @@ pub fn show(
             level,
             overview,
             &overview_tiles,
-            &tiles_at,
+            &at_level,
             &super::vectors::Placement {
                 locate: &locate,
                 basis: &basis,
@@ -709,8 +694,37 @@ pub fn show(
         pointer::crosshair(&painter, rect, p, &label, dark);
     }
     if !ctx.print {
-        status_badge(ui, rect, m, !overview_done);
+        status_badge(ui, rect, m, !view_done);
     }
+}
+
+/// Tiles of `level` under the sampled source cells, with their
+/// neighbours (wrapping in x on a periodic grid).
+pub(crate) fn visible_tiles(
+    samples: &[Option<[f64; 2]>],
+    nx: usize,
+    ny: usize,
+    level: u32,
+    periodic_x: bool,
+) -> Vec<(usize, usize)> {
+    let span = (TILE << level) as f64;
+    let (ntx, nty) = tile_counts(nx, ny, level);
+    let mut visible: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for s in samples.iter().flatten() {
+        let (tx, ty) = ((s[0] / span) as isize, (s[1] / span) as isize);
+        for dy in -1..=1isize {
+            for dx in -1..=1isize {
+                let (mut x, y) = (tx + dx, ty + dy);
+                if periodic_x {
+                    x = x.rem_euclid(ntx as isize);
+                }
+                if x >= 0 && y >= 0 && (x as usize) < ntx && (y as usize) < nty {
+                    visible.insert((x as usize, y as usize));
+                }
+            }
+        }
+    }
+    visible.into_iter().collect()
 }
 
 /// The map's edge in plane coordinates: the globe's horizon, the polar
@@ -769,4 +783,27 @@ pub(crate) fn annotation_runs(
         .into_iter()
         .map(|r| r.into_iter().map(to_screen).collect())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_tiles_use_each_levels_own_indices() {
+        // One sampled cell, far from the origin.
+        let samples = vec![Some([1300.0, 700.0]), None];
+        let (nx, ny) = (4096, 2048);
+        // Level 0: 256-cell tiles, the tile (5, 2) and its neighbours.
+        let l0 = visible_tiles(&samples, nx, ny, 0, false);
+        assert!(l0.contains(&(5, 2)) && l0.len() == 9);
+        // Level 2: 1024-cell tiles: (1, 0) holds the cell, not (5, 2).
+        let l2 = visible_tiles(&samples, nx, ny, 2, false);
+        assert!(l2.contains(&(1, 0)));
+        assert!(!l2.contains(&(5, 2)));
+        assert!(l2.iter().all(|t| t.0 < 4 && t.1 < 2));
+        // Wrapping in longitude at the grid's west edge.
+        let w = visible_tiles(&[Some([10.0, 10.0])], nx, ny, 0, true);
+        assert!(w.contains(&(15, 0)) && w.contains(&(1, 1)));
+    }
 }

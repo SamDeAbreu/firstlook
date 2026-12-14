@@ -11,7 +11,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use web_time::Instant;
 
-/// Decoded tiles kept on the client (in addition to the block cache).
+/// Decoded tiles kept on the client (in addition to the block cache), at
+/// least: the app sizes it from the Cache setting (`set_tile_budget`).
 pub const TILE_CACHE_BYTES: usize = 384 << 20;
 
 pub struct PendingTile {
@@ -125,6 +126,15 @@ impl TileStore {
             },
         );
         (cancel, id)
+    }
+
+    /// Bytes of finished tiles kept (read-ahead is sized from this).
+    pub fn tile_budget(&self) -> usize {
+        self.tiles.budget()
+    }
+
+    pub fn set_tile_budget(&mut self, bytes: usize) {
+        self.tiles.set_budget(bytes);
     }
 
     pub fn free_slots(&self) -> usize {

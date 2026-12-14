@@ -25,28 +25,30 @@ open (worker) ──▶ DataSource::metadata() ──▶ Data tree + default var
                                                                               │
 map pane, every frame (ui/map_view.rs)                                        ▼
   view ──▶ level L (≈1 cell per pixel) and overview level L0 (whole plane fits)
-       ──▶ want: all L0 tiles (priority 0), visible L tiles centre-out (1),
-                 a ring of neighbours (2), the next time step (3–4)
+       ──▶ want: visible L tiles centre-out (0), L0 tiles near the view (1),
+                 a ring of neighbours (2), next steps (4, 6, …), one step
+                 back while paused (5); when zoomed in, the rest of L0 last
        ──▶ TileStore::want: skip cached/pending, mark pending as still wanted
-app, end of frame: pump_tiles ── most urgent first, up to N in flight ──▶ tile workers
+app, end of frame: pump_tiles ── most urgent first, up to N in flight (1–2 kept for
+                                 priority 0–1) ──▶ tile workers
                    end_frame  ── cancel pending tiles no pane wanted this frame
 tile worker: tiles::get_tile ──▶ blocks covering the tile (chunk-aligned)
                                    └─ BlockCache (LRU, byte budget) ── miss ──▶ DataSource::read_f32
                                                                                + Decoder (fill→NaN, unpack)
             ──▶ mean-downsample 2^L × 2^L, full-resolution min/max/sum ──▶ Tile
-map pane draws: previous step underneath while a step loads, then levels L0 → L
+map pane draws: previous step underneath until the visible tiles are in, then L0 → L
                 ──▶ HeatmapPaint { tiles } ──▶ renderer: upload once per tile, ring-buffer
                     uniforms (dynamic offsets), draw coarse to fine, LRU-evict textures
 ```
 
-The UI thread never blocks. Statistics and the automatic color range come from the overview tiles: full-resolution min/max, and a robust range from the overview values. Hover values come from the finest tile loaded under the pointer.
+The UI thread never blocks. Statistics and the automatic color range come from the overview tiles: full-resolution min/max, and a robust range from an even sample of the overview values (read in place, recomputed only when the tiles change). Until the first step is on screen, whatever has arrived (overview and visible tiles) sets the range. After that a new step keeps the last range until its overview is complete, which for a zoomed-in view comes after the step is already drawn; while playing, the range stays put. Hover values come from the finest tile loaded under the pointer.
 
 ## Blocks, tiles and caches
 
 | Cache | Holds | Budget |
 |---|---|---|
 | `tiles::BlockCache` (core) | decoded chunk-aligned blocks (f32, NaN for missing) | 1 GiB default, `--cache-mb`, **Cache** menu; persisted |
-| `TileStore` (app) | finished tiles at every level | 384 MiB |
+| `TileStore` (app) | finished tiles at every level | a third of the **Cache** setting, at least 384 MiB |
 | `HeatmapRenderer` (render) | GPU textures of tiles drawn recently | 512 MiB |
 
 `tiles::block_shape` starts from the storage chunks, merges tiny chunks along the trailing dimensions, and splits huge ones, leading dimensions first. A block that spans several time steps serves all of them, which makes stepping and animation cheap. The block cache deduplicates concurrent loads: two tiles needing the same block wait for one read. The agent uses the same `get_tile`, so remote and local reads share the code. Only tiles cross the network.
@@ -69,7 +71,7 @@ screen pixel ──GeoView──▶ map-plane point ──inverse projection─�
              ──CoordLut (4096×2 lookup texture)──▶ fractional source cell ──▶ tile cell ──▶ value
 ```
 
-- **Drawing.** The fragment shader runs the inverse projection for every pixel (the same formulas as the Rust code, which the tests check round-trip), then looks up the cell in a texture built from the grid's own 1-D coordinates. That makes uneven grids and both longitude conventions exact. Each loaded tile is drawn as a full-pane pass that discards pixels outside the tile.
+- **Drawing.** The fragment shader runs the inverse projection for every pixel (the same formulas as the Rust code, which the tests check round-trip), then looks up the cell in a texture built from the grid's own 1-D coordinates. That makes uneven grids and both longitude conventions exact. Each loaded tile is drawn as a quad over the part of the pane it can reach (`projection::tile_box`: the tile sampled every 2° or so and projected forward, grown by the longest step between samples, the whole width across a world map's seam, nothing when it is all behind the globe's horizon), and the shader discards pixels outside the tile. The shader snaps uv to the pixel centre, so neighbouring quads agree on every pixel and seams are exact.
 - **Which tiles.** The pane samples a 25×25 grid of screen points through the inverse projection. The source cells under them give the visible tiles (with a margin, wrapping in longitude) and the cells-per-pixel density that picks the level.
 - **Overlays.** Coastlines, graticule, markers and area outlines are projected on the CPU with the forward projection. `ProjParams::project_line` splits lines where they leave the visible hemisphere or jump across the antimeridian.
 - **Interaction.** Hover, picks and area selections go through the same screen → (lon, lat) → cell path.
@@ -104,7 +106,7 @@ Hover and picks invert the projection on the CPU and find the cell with `MeshGeo
 
 ## 3-D views
 
-A volume, surface or point-cloud pane (`scene.rs`, `ui/scene_view.rs`) reads its data once per view on a background job. It reads a downsampled hyperslab through `read_display_f32` (exact for local files, half floats from the agent), so derived variables and remote files work unchanged. After the read, `scene::arrange` reorders to (z, y, x) without copying when the file already holds that order, or copies whole rows in parallel when only flips are needed. The finite range and the half-float texels (`Volume3D::with_range`) are computed in parallel on the job, so the UI thread only uploads. Steps go into a shared LRU (`SceneCache`, half the cache limit, at most 1 GB) keyed by dataset, variable, axes and indices. `App::pump_scenes` installs the wanted step from it, else starts a read and cancels that pane's reads for other steps. Once the step is shown, it reads ahead one step at a time along time: 2 ahead and 1 behind, or 8 ahead (24 remote) while playing. When the variable is chunked along time, a read covers the chunk-aligned block of steps (`read_around`, up to 512 MB), because decoding the chunk once gives them all. Mesh panes use the same machinery for their value planes (`mesh_steps`, a quarter of that memory; `pump_meshes`, `mesh_read_ahead`), without read-around or half floats, since their hover readout shows the values. The data is then reordered to east, north and up: depth and pressure axes are flipped, as are descending coordinates. `render::scene::SceneRenderer` draws each pane in `prepare` into its own offscreen color and depth texture, then blits that image into egui's pass, so 3-D content gets depth testing without a depth buffer in egui's render pass.
+A volume, surface or point-cloud pane (`scene.rs`, `ui/scene_view.rs`) reads its data once per view on a background job. It reads a downsampled hyperslab through `read_display_f32` (exact for local files, half floats from the agent), so derived variables and remote files work unchanged. After the read, `scene::arrange` reorders to (z, y, x) without copying when the file already holds that order, or copies whole rows in parallel when only flips are needed. The finite range and the half-float texels (`Volume3D::with_range`) are computed in parallel on the job, so the UI thread only uploads. Steps go into a shared LRU (`SceneCache`, half the cache limit, at most 1 GB) keyed by dataset, variable, axes and indices. `App::pump_scenes` installs the wanted step from it, else starts a read and cancels that pane's reads for other steps. Once the step is shown, it reads ahead one step at a time along time: 2 ahead and 1 behind, or 8 ahead (24 remote) while playing. When the variable is chunked along time, a read covers the chunk-aligned block of steps (`read_around`, up to 512 MB), because decoding the chunk once gives them all. Mesh panes use the same machinery for their value planes (`mesh_steps`, a quarter of that memory; `pump_meshes`, `mesh_read_ahead`), without read-around or half floats, since their hover readout shows the values. The data is then reordered to east, north and up: depth and pressure axes are flipped, as are descending coordinates. `render::scene::SceneRenderer` draws each pane in `prepare` into its own offscreen color and depth texture, then blits that image into egui's pass, so 3-D content gets depth testing without a depth buffer in egui's render pass. A frame whose uniforms, data version and size are those of the image already in the texture is not drawn again (egui repaints for many reasons), so an idle volume costs only the blit.
 
 | View | GPU data | Drawing |
 |---|---|---|
@@ -141,7 +143,7 @@ Annotations (`annotations.rs`) are one list on the app, in data coordinates. Eac
 
 ## Animation
 
-`FirstLookApp::playback_tick` advances the played pane's stepping dimension at the chosen rate, and linked panes follow through `set_index`. While playing, panes prefetch the next steps: `PREFETCH_LOCAL` or `PREFETCH_REMOTE` of them, capped so the buffer fits the tile cache. Requests are prioritised by distance. Each map pane records `ready_ahead`, how many consecutive next steps are fully loaded. The tick only advances when every visible pane that follows has the next step ready, so frames are never half drawn.
+`FirstLookApp::playback_tick` advances the played pane's stepping dimension at the chosen rate, and linked panes follow through `set_index`. While playing, panes prefetch the next steps: `PREFETCH_LOCAL` or `PREFETCH_REMOTE` of them, capped at a third of the tile cache (from the sizes of the current step's tiles). Only the tiles the view draws count: a zoomed-in pane reads ahead its visible window, not the whole overview. Requests are prioritised by distance. Each map pane records `ready_ahead`, how many consecutive next steps have all their visible tiles. The tick only advances when every visible pane that follows has the next step ready, so frames are never half drawn.
 
 ## Views and export
 
