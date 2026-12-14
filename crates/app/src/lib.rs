@@ -2456,13 +2456,23 @@ impl FirstLookApp {
             let Some(var) = meta.variable(&r.key.plane.var).cloned() else {
                 continue;
             };
+            // Merged from finer tiles already here (local or remote).
+            let finer = firstlook_core::tiles::plane_size(&var, &r.key)
+                .ok()
+                .and_then(|(nx, ny)| Some((nx, ny, self.store.finer_cover(&r.key, nx, ny)?)));
             let (cancel, id) = self.store.start(r.key.clone());
             let blocks = self.store.blocks.clone();
             let key = r.key;
             slots -= 1;
             self.tile_jobs.spawn(move || {
                 let t0 = Instant::now();
-                match fetch_tile(source.as_ref(), &blocks, &var, &key, &cancel) {
+                let result = match &finer {
+                    Some((nx, ny, parts)) => {
+                        Ok(firstlook_core::tiles::merge_finer(&key, *nx, *ny, parts))
+                    }
+                    None => fetch_tile(source.as_ref(), &blocks, &var, &key, &cancel),
+                };
+                match result {
                     Err(e) if e.is_cancelled() => None,
                     result => Some(Msg::Tile {
                         key: key.clone(),
