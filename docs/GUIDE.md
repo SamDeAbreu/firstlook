@@ -40,7 +40,7 @@ Everything FirstLook does, and how. For installing it see [INSTALL.md](INSTALL.m
   | Cell bounds | 1-D longitude/latitude with 2-D `bounds` | ICON, CF cell-bounds files |
 
   - **Drawing:** every cell is drawn as its own polygon on the GPU, through any projection or the globe. Missing cells are transparent, cells crossing the antimeridian or covering a pole are handled, and cubed-sphere tiles meet without seams.
-  - **Large grids:** curvilinear grids above 2 million cells are thinned for display only.
+  - **Large grids:** curvilinear grids above 2 million cells are thinned for display only. Zoomed out on a mesh of 200 000 cells or more, where cells are smaller than a pixel, the map shows their means over small longitude/latitude bins; zoom in and the cells come back. Hover, picks and the area and line tools always use the cells.
   - **Interaction:** hover shows the value, position and cell indices, and outlines the cell. With the **Point** tool (the pin in the pane's tool strip), a click plots the cell's time series. The **Box** and **Polygon** tools (or Shift-drag) plot the mean over the cells whose centres are inside, weighted by cell area. The **Line** tool takes the values in the cells along the great circle between its ends, against distance in km (planet radius setting): a vertical section when the field has levels, else a line plot. Stepping, linking and animation work as on regular maps.
 
   ![RASM's curvilinear Arctic grid on a north polar stereographic map](screenshots/m7-rasm-polar.png)

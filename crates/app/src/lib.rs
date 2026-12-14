@@ -1490,6 +1490,7 @@ impl FirstLookApp {
             }
             if let Some(step) = self.mesh_steps.get(&key) {
                 m.values = Some(step.values);
+                m.lod_values = Some(step.lod);
                 m.stats = step.stats;
                 m.robust = step.robust;
                 m.values_key = Some(key);
@@ -1552,8 +1553,7 @@ impl FirstLookApp {
         });
         self.jobs.spawn(move || {
             let t0 = Instant::now();
-            let result =
-                mesh_pane::load_values(src.as_ref(), &var, &spec, &g.geometry, &indices, &cancel);
+            let result = mesh_pane::load_values(src.as_ref(), &var, &spec, &g, &indices, &cancel);
             if result.is_ok() {
                 log::info!(
                     "mesh read of {} at {:?} in {:.2} s",

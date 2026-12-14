@@ -58,6 +58,22 @@ What follows:
 - **Every other layout** costs about the bytes of one step, and nothing can make a cold read cheaper than reading the data. FirstLook hides that time by reading the next steps in the background while one is shown. Stepping forward then shows a step at once, and playback runs at the read speed instead of stopping at every step.
 - **Remote volumes** are sent as half floats over their own range. The values of a typical volume step then take 1.9–2.7× fewer bytes on the wire than lossless floats: 2.2× for the idealized hurricane, 2.7× for ERA-Interim winds, 2.2× for ERSST, 1.9× for turbulence, and 2.0× for the noisy synthetic field above.
 
+## Mesh geometry
+
+`mesh::load` on 2 million hexagons (`scripts/gen_hex_mesh.py DIR 2000 1000`), and on a 4000 × 4000 curvilinear grid thinned to 1.8 million cells, on the 4-core VM with other builds running (best and worst of several runs). To time a file of your own:
+
+```bash
+cargo run --release -p firstlook-core --example mesh_load FILE VAR [MAX_CELLS]
+```
+
+| Grid | Before | After | Peak memory before | After |
+|---|---|---|---|---|
+| Cell bounds (6 corners per cell) | 6.4–8.0 s | 1.3–2.3 s | 1165 MB | 602 MB |
+| UGRID (4 million nodes, connectivity) | 5.1–10.9 s | 0.9–1.5 s | 1104 MB | 490 MB |
+| Curvilinear 4000 × 4000, thinned | 1.3–1.7 s | 0.4–0.7 s | 496 MB | 322 MB |
+
+The geometry is the same as before (cell-bounds corners to single precision; neighbour order is now deterministic). Levels of detail add 0.15–0.25 s to the load, and 25 ms to each value read. On the GPU, the hexagons take 144 MB instead of a 384 MB vertex buffer, which was above wgpu's default 256 MiB buffer limit.
+
 ## Results (milestone 3)
 
 Same machine and settings as below (4 cores, virtual disk, 1920×1080, 4 tile workers, 1 GiB block cache). Milestone 3 decodes compressed NetCDF-4/HDF5 chunks in parallel outside netCDF-C's lock (see [ARCHITECTURE.md](ARCHITECTURE.md#thread-safety)). The "netCDF-C" column is the same build with `FIRSTLOOK_NO_FAST_CHUNKS=1`, measured in the same session.

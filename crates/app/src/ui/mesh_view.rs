@@ -131,12 +131,22 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MeshPane, ui: &mut Ui) {
     }
     let (wmin, wmax) = view.window(rect);
     if let (Some(g), Some(v)) = (&m.geom, &m.values) {
+        // Cells under a pixel: their means over coarser bins (hover and
+        // the tools still use the cells).
+        let px = view.scale / ui.ctx().pixels_per_point() as f64;
+        let (mesh, values) = match g
+            .lod_at(px)
+            .and_then(|l| Some((g.lod_triangles.get(l)?, m.lod_values.as_ref()?.get(l)?)))
+        {
+            Some((t, lv)) => (t.clone(), lv.clone()),
+            None => (g.triangles.clone(), v.clone()),
+        };
         painter.add(egui_wgpu::Callback::new_paint_callback(
             rect,
             MeshPaint {
                 paint_id: paint_id(ctx.id, 14),
-                mesh: g.triangles.clone(),
-                values: v.clone(),
+                mesh,
+                values,
                 params,
                 plane_min: wmin,
                 plane_max: wmax,
