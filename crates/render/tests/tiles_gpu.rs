@@ -372,9 +372,34 @@ fn projected_tiles_in_boxes_draw_like_full_passes() {
             let a = g.draw(&mk(full, 1));
             let b = g.draw(&mk(boxed, 1));
             let diff = (0..a.len()).filter(|&i| a[i] != b[i]).count();
-            assert_eq!(
-                diff, 0,
-                "{proj:?} lon0 {lon0} lat0 {lat0} zoom {zoom}: {diff} pixels differ"
+            // Identical on lavapipe. Other GPUs run the inverse projection
+            // with looser f32 math: a full pass then paints a one-pixel ring
+            // of the tiles just past a projection's edge (the polar views'
+            // equator), which their boxes leave out. Allow such a ring, not
+            // a missing tile.
+            let (w, h) = (W as usize, H as usize);
+            let px = a.len() / (w * h);
+            let differs = |x: usize, y: usize| {
+                let i = (y * w + x) * px;
+                a[i..i + px] != b[i..i + px]
+            };
+            let mut thick = 0;
+            for y in 1..h - 1 {
+                for x in 1..w - 1 {
+                    if differs(x, y)
+                        && differs(x - 1, y)
+                        && differs(x + 1, y)
+                        && differs(x, y - 1)
+                        && differs(x, y + 1)
+                    {
+                        thick += 1;
+                    }
+                }
+            }
+            assert!(
+                diff <= (W + H) as usize && thick == 0,
+                "{proj:?} lon0 {lon0} lat0 {lat0} zoom {zoom}: {diff} pixels differ \
+                 ({thick} inside a patch)"
             );
         }
     }

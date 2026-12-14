@@ -115,4 +115,13 @@ fn large_replies_fail_alone_and_large_reads_come_in_pieces() {
     // Still one connection, still answering.
     assert!(!s.is_closed());
     s.ping().unwrap();
+
+    // Close the files before the test returns. Dropping a RemoteSource
+    // closes its file from a background thread, and this agent runs in the
+    // test process: that close could race HDF5's own clean-up at exit (a
+    // crash after the test passed). Handles count up from 0.
+    std::mem::forget(remote);
+    for h in 0..=handle {
+        let _ = s.call(Request::Close { handle: h }, &cancel);
+    }
 }
