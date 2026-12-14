@@ -241,6 +241,11 @@ pub trait ServerOps: Send + Sync {
         cancel: &CancelToken,
         progress: &dyn Fn(f32),
     ) -> Result<Vec<f32>>;
+
+    /// Requests the server can work on at once (its CPUs), if known.
+    fn parallelism(&self) -> Option<usize> {
+        None
+    }
 }
 
 pub type SharedSource = Arc<dyn DataSource>;

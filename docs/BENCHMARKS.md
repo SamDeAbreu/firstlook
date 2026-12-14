@@ -127,7 +127,26 @@ A derivative costs one to two overviews: decoding plus the stencil arithmetic, s
 | Point time series / area mean | 171 / 118 ms | 63 / 59 ms | 48 / 46 ms |
 | *Milestone 2 emulation (uncompressed, 4 in flight): overview* | *1.83 s* | *1.87 s* | *0.30 s* |
 
-The first tile arrives one round trip after the agent has it. A full overview is now bound by bandwidth: 14.4 MB at 100 Mbit/s takes 1.15 s of the 1.29 s. Tile compression (LZ4 after byte-shuffling the floats) halves the bytes. The 10.8 GB file through the agent gives the same overview (1.11 s, first tile 183 ms) and a 32-step point series in 170 ms. A series costs about one round trip plus the agent's read, since only the values travel. The app keeps 6 more tile requests in flight while a remote file is open, to hide latency.
+The first tile arrives one round trip after the agent has it. A full overview is now bound by bandwidth: 14.4 MB at 100 Mbit/s takes 1.15 s of the 1.29 s. Tile compression (LZ4 after byte-shuffling the floats) halves the bytes. The 10.8 GB file through the agent gives the same overview (1.11 s, first tile 183 ms) and a 32-step point series in 170 ms. A series costs about one round trip plus the agent's read, since only the values travel. With remote files open the app keeps max(its tile workers, the agent's CPUs) + 6 tile requests in flight (at most 48), and the agent runs CPUs + 4 workers (4–48), so those requests run at once there.
+
+#### Smaller tiles (protocol 14)
+
+Tiles are zstd-compressed (level 1, native zstd on the agent; the client decodes with pure-Rust `ruzstd`, also in the browser). Level 0 stays lossless (byte-shuffled `f32`). Coarser levels, means for display, go as 16-bit codes over each tile's own range, row-wise differences, byte-shuffled; values come back within 1/131068 of the tile's range and `TileStats` stay exact. Frames whose arrays are compressed already are not LZ4-compressed again, and the agent's workers encode the replies, not its single writer thread. Measured on 24 tiles per level of the synthetic files (`--scale 0.1`), bytes relative to raw `f32`:
+
+| | shuffle + LZ4 (before) | shuffle + zstd-1 | 16-bit + zstd-1 | f16 + zstd-1 | 16-bit, pure-Rust zstd |
+|---|---|---|---|---|---|
+| global 0.1°, level 0 / 1 / 3 | 1.77× / 1.78× / 1.66× | 2.18× / 2.10× / 1.92× | – / 2.85× / 3.16× | – / 3.18× / 3.23× | – / 2.59× / 2.76× |
+| huge plane, level 0 / 2 / 4 | 1.76× / 1.84× / 1.76× | 2.27× / 2.14× / 1.90× | – / 2.67× / 3.45× | – / 3.09× / 3.37× | – / 2.50× / 2.74× |
+| encode speed (one core) | ~1.5 GB/s | ~0.8 GB/s | ~0.4 GB/s | ~0.5 GB/s | ~0.1 GB/s |
+
+f16 is a little smaller but keeps only 1/2048 of the range; the pure-Rust encoder is 4× slower and 15–20 % larger, so the agent uses native zstd. The synthetic fields carry noise in every cell, so real, smoother fields gain more. Through the agent (40 ms RTT, 100 Mbit/s, 8 in flight; same busy 4-core machine, before → after):
+
+| | global 0.1° (level 0) | huge plane (level 3) | ocean 3-D (level 0) |
+|---|---|---|---|
+| Bytes for the overview | 14.4 → 11.9 MB | 6.8 → 3.9 MB | 2.4 → 2.0 MB |
+| Overview | 1.39 → 1.12 s | 1.96 → 2.04 s (agent CPU bound here) | 0.25 → 0.21 s |
+
+The SSH client now asks for a 32 MiB channel window (russh's default 2 MiB capped a 100 ms link at about 170 Mbit/s), 128 KiB packets and `TCP_NODELAY`. Replies larger than a frame (256 MiB, e.g. a full-resolution 10000 × 20000 read) used to stop the agent's writer and hang the session; now such a reply is an error for that request only, and the client reads anything over 64 MB in pieces of whole rows, 3 in flight. Remote volume steps are read 3 pieces at a time, so the agent decodes one while another travels.
 
 On a slower link, overview time grows with the bytes. Animation hides latency by prefetching up to 24 steps ahead for remote files (milestone 5). Sending coarser or 16-bit tiles first would help links below about 50 Mbit/s further.
 

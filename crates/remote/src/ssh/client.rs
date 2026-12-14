@@ -145,11 +145,26 @@ impl std::fmt::Debug for SshConnection {
     }
 }
 
+/// Flow-control window per channel. The server may have this many bytes
+/// unacknowledged in flight, so throughput is at most window / round trip:
+/// russh's default 2 MiB caps a 100 ms link at about 170 Mbit/s; 32 MiB
+/// allows about 2.7 Gbit/s there.
+const WINDOW_BYTES: u32 = 32 << 20;
+/// Largest data packet the server may send us (russh accepts up to 256 KiB
+/// packets; OpenSSH sends up to what we advertise). Fewer, larger packets
+/// cost less per byte than the default 32 KiB.
+const MAX_PACKET_BYTES: u32 = 128 << 10;
+
 fn client_config() -> Arc<client::Config> {
     Arc::new(client::Config {
         keepalive_interval: Some(Duration::from_secs(20)),
         keepalive_max: 6,
         inactivity_timeout: None,
+        window_size: WINDOW_BYTES,
+        maximum_packet_size: MAX_PACKET_BYTES,
+        // Requests are small: send them at once rather than waiting on
+        // Nagle's algorithm for an acknowledgement.
+        nodelay: true,
         ..Default::default()
     })
 }

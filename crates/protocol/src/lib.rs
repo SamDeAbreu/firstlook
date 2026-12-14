@@ -10,7 +10,10 @@
 //!   [`Request`] or [`Response`]. Ids let many requests be in flight at once;
 //!   responses may arrive in any order, and [`Request::Cancel`] stops one.
 //! - **Arrays** ([`Floats`]) are byte-shuffled and LZ4-compressed on their
-//!   own, which roughly halves float fields losslessly.
+//!   own, which roughly halves float fields losslessly. Tiles
+//!   ([`PackedTile`]) use zstd, and are 16-bit over their own range above
+//!   full resolution. A frame whose arrays are compressed already is not
+//!   compressed again.
 //!
 //! The first exchange is [`Request::Hello`]; both sides refuse a different
 //! [`PROTOCOL_VERSION`].
@@ -18,10 +21,12 @@
 mod floats;
 mod frame;
 mod messages;
+mod packed;
 
 pub use floats::{Floats, Halves};
-pub use frame::{FrameError, MAX_FRAME, read_frame, write_frame};
+pub use frame::{FrameError, MAX_FRAME, encode_frame, read_frame, write_frame};
 pub use messages::*;
+pub use packed::{Codec, PackedTile, set_compressor};
 
 /// Printed by `firstlook agent --stdio` before the first frame, so a client
 /// can skip anything shell start-up files wrote to stdout.
@@ -58,7 +63,7 @@ pub fn skip_to_marker(r: &mut dyn std::io::Read) -> std::io::Result<String> {
 }
 
 /// Protocol version. Client and agent refuse to talk across versions.
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// What `firstlook --version` prints after the program name: the release,
 /// the protocol and the build (git commit), so the client can tell whether
@@ -68,7 +73,7 @@ pub const PROTOCOL_VERSION: u32 = 13;
 /// number in step with [`PROTOCOL_VERSION`] (a test checks).
 pub const VERSION_STRING: &str = concat!(
     env!("CARGO_PKG_VERSION"),
-    " protocol 13 build ",
+    " protocol 14 build ",
     env!("FIRSTLOOK_BUILD")
 );
 

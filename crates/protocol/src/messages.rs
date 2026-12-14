@@ -1,7 +1,7 @@
 //! Requests and responses.
 
-use crate::frame::{FrameError, read_frame, write_frame};
-use crate::{Floats, Halves};
+use crate::frame::{FrameError, MAX_FRAME, encode_frame, read_frame};
+use crate::{Floats, Halves, PackedTile};
 use firstlook_core::analysis::DerivedSpec;
 use firstlook_core::model::DatasetMeta;
 use firstlook_core::model::Variable;
@@ -146,7 +146,9 @@ pub struct WireTile {
     pub w: usize,
     pub h: usize,
     pub factor: usize,
-    pub data: Floats,
+    /// Exact at level 0, 16-bit means above (see [`PackedTile`]); `stats`
+    /// are of the exact values.
+    pub data: PackedTile,
     pub stats: TileStats,
 }
 
@@ -267,7 +269,30 @@ impl Envelope {
 
     /// Write as one frame; returns bytes written.
     pub fn send(&self, w: &mut dyn Write) -> Result<usize, FrameError> {
-        write_frame(w, &self.encode())
+        let frame = self.frame(MAX_FRAME)?;
+        w.write_all(&frame)?;
+        w.flush()?;
+        Ok(frame.len())
+    }
+
+    /// This message as a whole frame, ready to write; `TooLarge` if its
+    /// body would exceed `limit` bytes.
+    pub fn frame(&self, limit: usize) -> Result<Vec<u8>, FrameError> {
+        encode_frame(&self.encode(), !self.precompressed(), limit)
+    }
+
+    /// Whether the bulk of this message is arrays compressed on their own,
+    /// so compressing the frame again would only cost time.
+    fn precompressed(&self) -> bool {
+        matches!(
+            self.body,
+            Body::Response(
+                Response::F32 { .. }
+                    | Response::F16 { .. }
+                    | Response::Tile(_)
+                    | Response::Series(_)
+            )
+        )
     }
 
     /// Read one envelope; returns it and the bytes read.

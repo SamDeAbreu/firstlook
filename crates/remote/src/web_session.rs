@@ -175,6 +175,31 @@ impl Session {
         Err(Error::Pending)
     }
 
+    /// Every request at once, the responses in order: like [`Session::call`]
+    /// (`Error::Pending` until all have arrived). `_in_flight` is for the
+    /// native session's signature: here nothing waits anyway.
+    pub fn call_all(
+        &self,
+        reqs: Vec<Request>,
+        _in_flight: usize,
+        cancel: &CancelToken,
+    ) -> Result<Vec<Response>> {
+        let mut out = Vec::with_capacity(reqs.len());
+        let mut pending = false;
+        for r in reqs {
+            match self.call(r, cancel) {
+                Ok(x) => out.push(x),
+                Err(Error::Pending) => pending = true,
+                Err(e) => return Err(e),
+            }
+        }
+        if pending {
+            Err(Error::Pending)
+        } else {
+            Ok(out)
+        }
+    }
+
     /// Send without waiting for (or keeping) the answer.
     pub fn send_only(&self, req: Request) {
         let mut g = self.inner.lock();

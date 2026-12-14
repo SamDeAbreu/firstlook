@@ -4,20 +4,29 @@
 use crate::session::Session;
 use firstlook_core::analysis::DerivedSpec;
 use firstlook_core::model::{DatasetMeta, Variable};
-use firstlook_core::selection::Hyperslab;
+use firstlook_core::selection::{DimSlice, Hyperslab};
 use firstlook_core::source::next_uid;
 use firstlook_core::tiles::{Tile, TileKey};
 use firstlook_core::{CancelToken, DataSource, Error, Location, NdArray, Result, ServerOps};
 use firstlook_protocol::{DirEntry, Handle, Request, Response};
 use parking_lot::{Mutex, RwLock};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// Largest read asked for in one request (raw bytes). Larger reads go in
+/// pieces of whole rows, a few in flight at once, so no reply comes near
+/// the protocol's frame limit and the agent reads one piece while the
+/// last travels.
+pub const PIECE_BYTES: usize = 64 << 20;
+/// Pieces of one read in flight at once.
+const PIECES_IN_FLIGHT: usize = 3;
 
 pub struct RemoteHost {
     /// The name the user connected to (an `~/.ssh/config` alias or host).
     pub name: String,
     session: RwLock<Option<Arc<Session>>>,
     generation: AtomicU64,
+    piece_bytes: AtomicUsize,
 }
 
 impl std::fmt::Debug for RemoteHost {
@@ -34,6 +43,7 @@ impl RemoteHost {
             name: name.into(),
             session: RwLock::new(None),
             generation: AtomicU64::new(0),
+            piece_bytes: AtomicUsize::new(PIECE_BYTES),
         })
     }
 
@@ -41,6 +51,12 @@ impl RemoteHost {
     pub fn set_session(&self, s: Arc<Session>) {
         *self.session.write() = Some(s);
         self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Read in pieces of at most this many raw bytes (default
+    /// [`PIECE_BYTES`]; tests make it small).
+    pub fn set_piece_bytes(&self, bytes: usize) {
+        self.piece_bytes.store(bytes.max(1), Ordering::Relaxed);
     }
 
     pub fn generation(&self) -> u64 {
@@ -170,6 +186,73 @@ impl RemoteSource {
     fn call(&self, make: impl Fn(Handle) -> Request, cancel: &CancelToken) -> Result<Response> {
         let (s, h) = self.handle()?;
         s.call(make(h), cancel)
+    }
+
+    /// Read `slab` (`elem_bytes` per value on the wire, uncompressed) in
+    /// one request, or in pieces joined end to end when it is large.
+    fn read_slab<T: Copy>(
+        &self,
+        slab: &Hyperslab,
+        elem_bytes: usize,
+        make: impl Fn(Handle, Hyperslab) -> Request,
+        take: impl Fn(Response) -> Result<NdArray<T>>,
+        cancel: &CancelToken,
+    ) -> Result<NdArray<T>> {
+        let max = (self.host.piece_bytes.load(Ordering::Relaxed) / elem_bytes.max(1)).max(1);
+        let pieces = split_slab(slab, max);
+        let (s, h) = self.handle()?;
+        if pieces.len() == 1 {
+            return take(s.call(make(h, slab.clone()), cancel)?);
+        }
+        let reqs = pieces.into_iter().map(|p| make(h, p)).collect();
+        let mut data = Vec::with_capacity(slab.num_elements().unwrap_or(0));
+        for r in s.call_all(reqs, PIECES_IN_FLIGHT, cancel)? {
+            data.extend_from_slice(&take(r)?.data);
+        }
+        let shape = slab.shape();
+        if shape.iter().product::<usize>() != data.len() {
+            return Err(Error::Other("the pieces of a read do not add up".into()));
+        }
+        Ok(NdArray::new(shape, data))
+    }
+}
+
+/// `slab` cut into pieces of at most `max` elements that, joined in order,
+/// are the whole slab in row-major order: consecutive runs along its
+/// outermost dimension with more than one element (whose outer dimensions
+/// are then single), each row cut further only if one row is too large.
+pub fn split_slab(slab: &Hyperslab, max: usize) -> Vec<Hyperslab> {
+    let mut out = Vec::new();
+    split_into(slab, max.max(1), &mut out);
+    out
+}
+
+fn split_into(slab: &Hyperslab, max: usize, out: &mut Vec<Hyperslab>) {
+    let total: usize = slab.0.iter().map(|s| s.count).product();
+    let Some(d) = slab
+        .0
+        .iter()
+        .position(|s| s.count > 1)
+        .filter(|_| total > max)
+    else {
+        out.push(slab.clone());
+        return;
+    };
+    let s = slab.0[d];
+    let inner: usize = slab.0[d + 1..].iter().map(|s| s.count).product();
+    let per = (max / inner.max(1)).max(1);
+    for k in (0..s.count).step_by(per) {
+        let mut p = slab.clone();
+        p.0[d] = DimSlice {
+            start: s.start + k * s.stride,
+            count: per.min(s.count - k),
+            stride: s.stride,
+        };
+        if inner > max {
+            split_into(&p, max, out);
+        } else {
+            out.push(p);
+        }
     }
 }
 
@@ -324,20 +407,23 @@ impl DataSource for RemoteSource {
     }
 
     fn read_f32(&self, var: &str, slab: &Hyperslab, cancel: &CancelToken) -> Result<NdArray<f32>> {
-        match self.call(
-            |handle| Request::ReadF32 {
+        self.read_slab(
+            slab,
+            4,
+            |handle, slab| Request::ReadF32 {
                 handle,
                 var: var.to_string(),
-                slab: slab.clone(),
+                slab,
+            },
+            |r| match r {
+                Response::F32 { shape, data } => Ok(NdArray {
+                    shape,
+                    data: data.0,
+                }),
+                _ => Err(Error::Other("unexpected reply".into())),
             },
             cancel,
-        )? {
-            Response::F32 { shape, data } => Ok(NdArray {
-                shape,
-                data: data.0,
-            }),
-            _ => Err(Error::Other("unexpected reply".into())),
-        }
+        )
     }
 
     fn read_display(
@@ -346,33 +432,37 @@ impl DataSource for RemoteSource {
         slab: &Hyperslab,
         cancel: &CancelToken,
     ) -> Option<Result<NdArray<f32>>> {
-        let r = self.call(
-            |handle| Request::ReadDisplay {
+        Some(self.read_slab(
+            slab,
+            2,
+            |handle, slab| Request::ReadDisplay {
                 handle,
                 var: var.to_string(),
-                slab: slab.clone(),
+                slab,
+            },
+            |r| match r {
+                Response::F16 { shape, data } => Ok(NdArray::new(shape, data.values())),
+                _ => Err(Error::Other("unexpected reply".into())),
             },
             cancel,
-        );
-        Some(match r {
-            Ok(Response::F16 { shape, data }) => Ok(NdArray::new(shape, data.values())),
-            Ok(_) => Err(Error::Other("unexpected reply".into())),
-            Err(e) => Err(e),
-        })
+        ))
     }
 
     fn read_f64(&self, var: &str, slab: &Hyperslab, cancel: &CancelToken) -> Result<NdArray<f64>> {
-        match self.call(
-            |handle| Request::ReadF64 {
+        self.read_slab(
+            slab,
+            8,
+            |handle, slab| Request::ReadF64 {
                 handle,
                 var: var.to_string(),
-                slab: slab.clone(),
+                slab,
+            },
+            |r| match r {
+                Response::F64 { shape, data } => Ok(NdArray::new(shape, data)),
+                _ => Err(Error::Other("unexpected reply".into())),
             },
             cancel,
-        )? {
-            Response::F64 { shape, data } => Ok(NdArray::new(shape, data)),
-            _ => Err(Error::Other("unexpected reply".into())),
-        }
+        )
     }
 
     fn read_strings(&self, var: &str) -> Result<Vec<String>> {
@@ -398,6 +488,10 @@ impl DataSource for RemoteSource {
 }
 
 impl ServerOps for RemoteSource {
+    fn parallelism(&self) -> Option<usize> {
+        self.host.current().map(|s| s.info.cpus.max(1))
+    }
+
     fn tile(&self, var: &Variable, key: &TileKey, cancel: &CancelToken) -> Result<Tile> {
         match self.call(
             |handle| Request::Tile {
@@ -414,7 +508,7 @@ impl ServerOps for RemoteSource {
                 w: t.w,
                 h: t.h,
                 factor: t.factor,
-                data: t.data.0,
+                data: t.data.values().map_err(Error::Other)?.into(),
                 stats: t.stats,
             }),
             _ => Err(Error::Other("unexpected reply".into())),
@@ -474,5 +568,58 @@ impl ServerOps for RemoteSource {
             Response::Series(f) => Ok(f.0.to_vec()),
             _ => Err(Error::Other("unexpected reply".into())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The flat indices a slab selects from an array of `shape`, in order.
+    fn indices(slab: &Hyperslab, shape: &[usize]) -> Vec<usize> {
+        let mut out = vec![0usize];
+        for (d, s) in slab.0.iter().enumerate() {
+            out = out
+                .iter()
+                .flat_map(|&base| (0..s.count).map(move |i| base * shape[d] + s.source_index(i)))
+                .collect();
+        }
+        out
+    }
+
+    #[test]
+    fn pieces_join_into_the_slab() {
+        let shape = [3, 7, 11, 13];
+        let slabs = [
+            Hyperslab::full(&shape),
+            Hyperslab(vec![
+                DimSlice::index(1),
+                DimSlice::strided(1, 7, 2),
+                DimSlice::range(2, 11),
+                DimSlice::strided(0, 13, 3),
+            ]),
+            Hyperslab(vec![
+                DimSlice::index(2),
+                DimSlice::index(3),
+                DimSlice::index(4),
+                DimSlice::range(0, 13),
+            ]),
+        ];
+        for slab in &slabs {
+            let whole = indices(slab, &shape);
+            for max in [1, 2, 5, 13, 40, 143, 1000, 100_000] {
+                let pieces = split_slab(slab, max);
+                let joined: Vec<usize> = pieces.iter().flat_map(|p| indices(p, &shape)).collect();
+                assert_eq!(joined, whole, "max {max}");
+                for p in &pieces {
+                    assert!(p.num_elements().unwrap() <= max.max(1), "max {max}");
+                }
+                if whole.len() <= max {
+                    assert_eq!(pieces.len(), 1);
+                }
+            }
+        }
+        // Rows fit: whole rows per piece, not a piece per element.
+        assert_eq!(split_slab(&Hyperslab::full(&[100, 1000]), 25_000).len(), 4);
     }
 }
