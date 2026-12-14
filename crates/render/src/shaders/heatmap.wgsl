@@ -84,9 +84,20 @@ struct VsOut {
 fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
     var out: VsOut;
     let span = u.view_max - u.view_min;
+    let corner = array<vec2<f32>, 6>(vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
+                                      vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0));
+    if (u.proj > 0u && span.x > 0.0 && span.y > 0.0) {
+        // Projected with a box: view_min/view_max are the part of the
+        // viewport (0-1, y down) the tile can reach, so the fragment shader
+        // runs the inverse projection there only.
+        let uv = mix(u.view_min, u.view_max, corner[i]);
+        out.pos = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+        out.uv = uv;
+        return out;
+    }
     if (u.proj > 0u || span.x == 0.0 || span.y == 0.0) {
-        // Projected (any tile may reach any pixel): one triangle covering
-        // the viewport; vertices 3 to 5 repeat the last (nothing drawn).
+        // Projected without a box: one triangle covering the viewport;
+        // vertices 3 to 5 repeat the last (nothing drawn).
         let j = min(i, 2u);
         let x = f32((j << 1u) & 2u);
         let y = f32(j & 2u);
@@ -98,8 +109,6 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
     // on the seam between two tiles are never left out; the fragment shader
     // discards what is outside the tile), so each tile shades its pixels
     // and not the whole view.
-    let corner = array<vec2<f32>, 6>(vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
-                                      vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0));
     let ext = min(u.data_size, u.clip_max);
     let idx = mix(vec2<f32>(-1.0), ext + 1.0, corner[i]);
     // Clamped just outside the view, which keeps the positions small when
@@ -178,9 +187,15 @@ fn sample_smooth(idx: vec2<f32>) -> f32 {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    // Pixels across the viewport (the interpolated uv steps by exactly
+    // 1/n per pixel). Projected tiles snap uv to the pixel centre, so every
+    // tile's box sees the same uv for a pixel, whatever quad it came from:
+    // a pixel on the seam between two tiles goes to exactly one of them.
+    let n = round(1.0 / max(abs(vec2<f32>(dpdx(in.uv.x), dpdy(in.uv.y))), vec2<f32>(1.0e-7)));
     var idx = mix(u.view_min, u.view_max, in.uv);
     if (u.proj > 0u) {
-        let src = projected_index(in.uv);
+        let uv = (floor(in.uv * n) + 0.5) / n;
+        let src = projected_index(uv);
         if (src.x < 0.0) {
             discard;
         }

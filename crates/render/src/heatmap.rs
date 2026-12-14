@@ -71,12 +71,15 @@ struct Uniforms {
 #[derive(Debug, Clone)]
 pub struct TileDraw {
     pub grid: Grid2D,
+    /// Unprojected: the window of the tile shown. Projected: the part of
+    /// the callback rect the tile can reach, as fractions (x right, y
+    /// down; see [`crate::projection::tile_box`]), or zeros for all of it.
     pub view_min: [f32; 2],
     pub view_max: [f32; 2],
     /// Plane edge in tile cells; cells beyond it are not drawn.
     pub clip_max: [f32; 2],
     /// For projected paints: the tile's first source cell and its cells per
-    /// tile cell (view_min/view_max are then unused).
+    /// tile cell.
     pub origin: [f32; 2],
     pub factor: f32,
 }

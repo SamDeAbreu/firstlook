@@ -842,6 +842,9 @@ struct Target {
     shared_bind: wgpu::BindGroup,
     blit_bind: wgpu::BindGroup,
     last_used: u64,
+    /// What the color texture holds (see [`frame_key`]): a frame with the
+    /// same key reuses it instead of drawing again.
+    drawn: Option<u64>,
 }
 
 enum DataRes {
@@ -1329,6 +1332,7 @@ impl SceneRenderer {
                 shared_bind,
                 blit_bind,
                 last_used: self.frame,
+                drawn: None,
             },
         ) {
             old.color.destroy();
@@ -1497,6 +1501,19 @@ fn coast_segments() -> Vec<[f32; 2]> {
     out
 }
 
+/// Everything a scene's image depends on: the uniforms (camera, style,
+/// crop, opacity table, isosurface value…), the data, what kind of content
+/// it is and the target size. Coastline and box draws follow from these.
+fn frame_key(u: &Uniforms, c: &SceneContent, size: [u32; 2]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytemuck::bytes_of(u).hash(&mut h);
+    content_key(c).hash(&mut h);
+    std::mem::discriminant(c).hash(&mut h);
+    size.hash(&mut h);
+    h.finish()
+}
+
 fn content_key(c: &SceneContent) -> u64 {
     match c {
         SceneContent::Surface { grid } => grid.version,
@@ -1659,10 +1676,18 @@ impl egui_wgpu::CallbackTrait for ScenePaint {
             zmap,
             iso,
         };
+        let data_ready = r.data.contains_key(&content_key(&self.content));
         let Some(t) = r.targets.get_mut(&self.paint_id) else {
             return vec![];
         };
         t.last_used = frame;
+        // Nothing changed since the last frame drawn (egui repaints for
+        // many reasons): show the same image without marching again.
+        let key = frame_key(&u, &self.content, size);
+        if data_ready && t.drawn == Some(key) {
+            return vec![];
+        }
+        t.drawn = data_ready.then_some(key);
         queue.write_buffer(&t.uniforms, 0, bytemuck::bytes_of(&u));
         let t = &r.targets[&self.paint_id];
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1804,6 +1829,27 @@ pub fn f32_to_f16(v: f32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frames_are_drawn_again_only_when_something_changes() {
+        let grid = Grid2D {
+            width: 2,
+            height: 2,
+            data: Arc::from(vec![0.0f32; 4]),
+            version: 5,
+        };
+        let c = SceneContent::Surface { grid: grid.clone() };
+        let mut u = Uniforms::zeroed();
+        let k = frame_key(&u, &c, [100, 80]);
+        assert_eq!(k, frame_key(&u, &c, [100, 80]));
+        assert_ne!(k, frame_key(&u, &c, [101, 80]));
+        let c2 = SceneContent::Surface {
+            grid: Grid2D { version: 6, ..grid },
+        };
+        assert_ne!(k, frame_key(&u, &c2, [100, 80]));
+        u.eye[0] = 1.0;
+        assert_ne!(k, frame_key(&u, &c, [100, 80]));
+    }
 
     #[test]
     fn uniform_size() {

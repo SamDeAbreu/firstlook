@@ -550,6 +550,252 @@ impl CoordLut {
     pub fn lat_index(&self, lat: f64) -> Option<f64> {
         self.lookup(1, (lat - self.lat_start) / self.lat_span)
     }
+
+    /// The longitude (degrees, from `lon_start` on) at fractional source
+    /// cell `i`: the inverse of [`CoordLut::lon_index`], clamped to the
+    /// coordinate's extent.
+    pub fn lon_at(&self, i: f64) -> f64 {
+        self.lon_start + self.unlookup(0, i) * self.lon_span
+    }
+
+    /// The latitude (degrees) at fractional source cell `i`.
+    pub fn lat_at(&self, i: f64) -> f64 {
+        self.lat_start + self.unlookup(1, i) * self.lat_span
+    }
+
+    /// Where (0–1) along row `row` the cell index `i` is (rows are
+    /// monotonic, ascending or descending).
+    fn unlookup(&self, row: usize, i: f64) -> f64 {
+        let r = &self.data[row * LUT_N..(row + 1) * LUT_N];
+        let up = r[LUT_N - 1] >= r[0];
+        let at = |k: usize| if up { r[k] as f64 } else { -(r[k] as f64) };
+        let x = if up { i } else { -i };
+        if x <= at(0) {
+            return 0.0;
+        }
+        if x >= at(LUT_N - 1) {
+            return 1.0;
+        }
+        // Last sample at or below x.
+        let (mut lo, mut hi) = (0, LUT_N - 1);
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if at(mid) <= x {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let (a, b) = (at(lo), at(hi));
+        let f = if b > a { (x - a) / (b - a) } else { 0.0 };
+        (lo as f64 + f) / (LUT_N - 1) as f64
+    }
+}
+
+/// The part of a projected paint's callback rect that a tile can reach:
+/// `[u0, v0, u1, v1]` as fractions of the rect (x right, y down), or `None`
+/// when none of the tile is in view (the far side of a globe, outside the
+/// window, beyond Mercator's cut-off). The tile covers source cells
+/// `x.0..x.1` × `y.0..y.1`; `window` is the plane window shown (min, max,
+/// y up). The box is conservative: the shader still decides each pixel, so
+/// a tile drawn in its box looks exactly as drawn over the whole rect.
+///
+/// The tile is sampled every 2° or so (at least 4 steps a side) and
+/// forward-projected. The box of the shown samples grows by the longest
+/// step between neighbouring samples, so the tile's edges, curved between
+/// samples, stay inside. A tile across the seam of a world map shows on
+/// both sides and gets the whole width. On the globe, samples just behind
+/// the horizon count as on it, and a tile is skipped only when every
+/// sample is further behind than the sampling could miss.
+pub fn tile_box(
+    p: &ProjParams,
+    lut: &CoordLut,
+    window: ([f64; 2], [f64; 2]),
+    x: (f64, f64),
+    y: (f64, f64),
+) -> Option<[f32; 4]> {
+    let (wmin, wmax) = window;
+    if !(wmax[0] > wmin[0] && wmax[1] > wmin[1]) {
+        return Some([0.0, 0.0, 1.0, 1.0]);
+    }
+    // A hair short of the far edges: cells there belong to the next tile.
+    let (x1, y1) = (x.1 - 1e-3, y.1 - 1e-3);
+    let (lon0, lon1) = (lut.lon_at(x.0), lut.lon_at(x1));
+    let (lat0, lat1) = (lut.lat_at(y.0), lut.lat_at(y1));
+    let n_for = |deg: f64| ((deg.abs() / 2.0).ceil() as usize).clamp(4, 96);
+    let (nx, ny) = (n_for(lon1 - lon0), n_for(lat1 - lat0));
+    let ortho = p.proj == Projection::Orthographic;
+    let p0 = p.lat0.to_radians();
+    // Furthest a point of the tile can be from its nearest sample (radians
+    // of arc), from the largest steps in index space mapped to degrees.
+    let mut step_lon: f64 = 0.0;
+    let mut step_lat: f64 = 0.0;
+    let mut lons = Vec::with_capacity(nx + 1);
+    for i in 0..=nx {
+        lons.push(lut.lon_at(x.0 + (x1 - x.0) * i as f64 / nx as f64));
+    }
+    let mut lats = Vec::with_capacity(ny + 1);
+    for j in 0..=ny {
+        lats.push(lut.lat_at(y.0 + (y1 - y.0) * j as f64 / ny as f64));
+    }
+    for w in lons.windows(2) {
+        step_lon = step_lon.max((w[1] - w[0]).abs());
+    }
+    for w in lats.windows(2) {
+        step_lat = step_lat.max((w[1] - w[0]).abs());
+    }
+    let reach = 0.5 * step_lon.hypot(step_lat).to_radians();
+    // Projected samples (None: not shown), and the seam test.
+    let mut pts: Vec<Option<[f64; 2]>> = Vec::with_capacity((nx + 1) * (ny + 1));
+    let (mut lmin, mut lmax) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut any_near = false;
+    for &lat in &lats {
+        for &lon in &lons {
+            let l = wrap_pi((lon - p.lon0).to_radians());
+            lmin = lmin.min(l);
+            lmax = lmax.max(l);
+            let q = if ortho {
+                // On the globe: points a little behind the horizon go onto
+                // it (where the shown part of their neighbourhood is).
+                let ph = lat.clamp(-90.0, 90.0).to_radians();
+                let cosc = p0.sin() * ph.sin() + p0.cos() * ph.cos() * l.cos();
+                if cosc >= -reach - 1e-9 {
+                    any_near = true;
+                    let xy = [
+                        ph.cos() * l.sin(),
+                        p0.cos() * ph.sin() - p0.sin() * ph.cos() * l.cos(),
+                    ];
+                    let r = xy[0].hypot(xy[1]);
+                    if cosc < 0.0 && r > 1e-12 {
+                        Some([xy[0] / r, xy[1] / r])
+                    } else {
+                        Some(xy)
+                    }
+                } else {
+                    None
+                }
+            } else {
+                p.forward(lon, lat)
+            };
+            pts.push(q);
+        }
+    }
+    if ortho && !any_near {
+        return None;
+    }
+    let full_width = p.proj.has_seam() && lmax - lmin > PI;
+    // Boundary points where samples stop being shown (Mercator's cut-off,
+    // the polar views' equator), found by bisection along the grid lines.
+    let at = |i: usize, j: usize| pts[j * (nx + 1) + i];
+    let ll = |fi: f64, fj: f64| -> [f64; 2] {
+        let lon = lons[0] + (lons[nx] - lons[0]) * fi;
+        let lat = lats[0] + (lats[ny] - lats[0]) * fj;
+        [lon, lat]
+    };
+    let mut extra: Vec<[f64; 2]> = Vec::new();
+    let mut edge = |a: (usize, usize), b: (usize, usize)| {
+        let (pa, pb) = (at(a.0, a.1), at(b.0, b.1));
+        if pa.is_some() == pb.is_some() || ortho {
+            return;
+        }
+        // t from the shown end (0) towards the hidden one (1).
+        let (s, h) = if pa.is_some() { (a, b) } else { (b, a) };
+        let (mut lo, mut hi) = (0.0f64, 1.0f64);
+        let mut best = None;
+        for _ in 0..20 {
+            let t = (lo + hi) / 2.0;
+            let fi = (s.0 as f64 + (h.0 as f64 - s.0 as f64) * t) / nx as f64;
+            let fj = (s.1 as f64 + (h.1 as f64 - s.1 as f64) * t) / ny as f64;
+            let [lon, lat] = ll(fi, fj);
+            match p.forward(lon, lat) {
+                Some(q) => {
+                    best = Some(q);
+                    lo = t;
+                }
+                None => hi = t,
+            }
+        }
+        if let Some(q) = best {
+            extra.push(q);
+        }
+    };
+    for j in 0..=ny {
+        for i in 0..=nx {
+            if i < nx {
+                edge((i, j), (i + 1, j));
+            }
+            if j < ny {
+                edge((i, j), (i, j + 1));
+            }
+        }
+    }
+    // Box of the shown samples, and the longest step between neighbours
+    // (leaving out jumps across a world map's seam).
+    let e = p.extent();
+    let jump = 0.5 * (e[2] - e[0]).max(e[3] - e[1]);
+    let seam = p.proj.has_seam();
+    let mut b = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let mut grow = |q: [f64; 2]| {
+        b[0] = b[0].min(q[0]);
+        b[1] = b[1].min(q[1]);
+        b[2] = b[2].max(q[0]);
+        b[3] = b[3].max(q[1]);
+    };
+    let mut step: f64 = 0.0;
+    for j in 0..=ny {
+        for i in 0..=nx {
+            let Some(q) = at(i, j) else { continue };
+            grow(q);
+            for n in [
+                (i < nx).then(|| at(i + 1, j)),
+                (j < ny).then(|| at(i, j + 1)),
+            ]
+            .into_iter()
+            .flatten()
+            .flatten()
+            {
+                let d = (n[0] - q[0]).hypot(n[1] - q[1]);
+                if !seam || d < jump {
+                    step = step.max(d);
+                }
+            }
+        }
+    }
+    for q in extra {
+        grow(q);
+    }
+    if b[0] > b[2] {
+        return None;
+    }
+    // On the globe a step of arc is at most as long on the plane.
+    if ortho {
+        step = step.max(2.0 * reach);
+    }
+    let m = step * 1.5 + 1e-9;
+    let (mut x0, mut x1) = (b[0] - m, b[2] + m);
+    let (y0, y1) = (b[1] - m, b[3] + m);
+    if full_width {
+        (x0, x1) = (e[0], e[2]);
+    }
+    let u0 = (x0 - wmin[0]) / (wmax[0] - wmin[0]);
+    let u1 = (x1 - wmin[0]) / (wmax[0] - wmin[0]);
+    let v0 = (wmax[1] - y1) / (wmax[1] - wmin[1]);
+    let v1 = (wmax[1] - y0) / (wmax[1] - wmin[1]);
+    let (u0, v0, u1, v1) = (
+        u0.clamp(0.0, 1.0),
+        v0.clamp(0.0, 1.0),
+        u1.clamp(0.0, 1.0),
+        v1.clamp(0.0, 1.0),
+    );
+    if u1 <= u0 || v1 <= v0 {
+        return None;
+    }
+    Some([u0 as f32, v0 as f32, u1 as f32, v1 as f32])
 }
 
 /// Start, span and samples of cell index over a coordinate's extent.
@@ -620,5 +866,128 @@ mod lut_tests {
         assert!(lut.lon_index(-90.0).is_some());
         assert!(lut.lon_index(10.0).is_none());
         assert!((lut.lon_index(260.0).unwrap() - 0.5).abs() < 0.01); // 260°E is −100°
+    }
+
+    #[test]
+    fn lon_and_lat_at_undo_the_lookup() {
+        let lon: Vec<f64> = (0..360).map(|i| i as f64 + 0.5).collect();
+        let lat: Vec<f64> = (0..180).map(|j| 89.5 - j as f64).collect();
+        let lut = CoordLut::build(1, &lon, &lat).unwrap();
+        for i in [0.0, 0.5, 10.25, 200.0, 359.9, 360.0] {
+            let back = lut.lon_index(lut.lon_at(i)).unwrap_or(360.0);
+            assert!((back - i).abs() < 0.05 || (back - i).abs() > 359.0, "{i}");
+        }
+        for j in [0.0, 0.5, 33.3, 179.5, 180.0] {
+            let back = lut.lat_index(lut.lat_at(j)).unwrap();
+            assert!((back - j).abs() < 0.05, "{j}");
+        }
+        assert!((lut.lat_at(0.0) - 90.0).abs() < 1e-3);
+    }
+
+    /// Every pixel the shader gives to a tile (the same inverse projection
+    /// and lookup, on the CPU) is inside the tile's box, for many
+    /// projections, centres, zooms and tile sizes; and the boxes are small.
+    #[test]
+    fn tile_boxes_hold_every_pixel_of_their_tile() {
+        let (w, h) = (240usize, 160usize);
+        let grids: [(Vec<f64>, Vec<f64>); 2] = [
+            (
+                (0..720).map(|i| i as f64 * 0.5 + 0.25).collect(),
+                (0..360).map(|j| 89.75 - j as f64 * 0.5).collect(),
+            ),
+            // Regional, −180–180 convention, south to north.
+            (
+                (0..300).map(|i| -150.0 + i as f64 * 0.4).collect(),
+                (0..200).map(|j| -30.0 + j as f64 * 0.4).collect(),
+            ),
+        ];
+        let mut drawn_px = 0usize;
+        let mut full_px = 0usize;
+        let mut skipped = 0usize;
+        for (g, (lon, lat)) in grids.iter().enumerate() {
+            let lut = CoordLut::build(g as u64, lon, lat).unwrap();
+            let (nx, ny) = (lon.len(), lat.len());
+            for proj in Projection::ALL {
+                let def = ProjParams::new(proj);
+                for (lon0, lat0, zoom, off) in [
+                    (0.0, def.lat0, 1.0, [0.0, 0.0]),
+                    (
+                        170.0,
+                        if proj.uses_lat0() { -35.0 } else { def.lat0 },
+                        1.0,
+                        [0.0, 0.0],
+                    ),
+                    (
+                        -100.0,
+                        if proj.uses_lat0() { 60.0 } else { def.lat0 },
+                        6.0,
+                        [0.3, 0.2],
+                    ),
+                    (180.0, def.lat0, 12.0, [-0.05, 0.1]),
+                ] {
+                    let p = ProjParams { proj, lon0, lat0 };
+                    let e = p.extent();
+                    let c = [(e[0] + e[2]) / 2.0 + off[0], (e[1] + e[3]) / 2.0 + off[1]];
+                    let half = [(e[2] - e[0]) / 2.0 / zoom, (e[3] - e[1]) / 2.0 / zoom];
+                    let window = (
+                        [c[0] - half[0], c[1] - half[1]],
+                        [c[0] + half[0], c[1] + half[1]],
+                    );
+                    // Source cell under each pixel centre, as the shader finds it.
+                    let mut cell = vec![None; w * h];
+                    for py in 0..h {
+                        for px in 0..w {
+                            let u = (px as f64 + 0.5) / w as f64;
+                            let v = (py as f64 + 0.5) / h as f64;
+                            let x = window.0[0] + (window.1[0] - window.0[0]) * u;
+                            let y = window.1[1] - (window.1[1] - window.0[1]) * v;
+                            cell[py * w + px] = p.inverse(x, y).and_then(|[lo, la]| {
+                                Some([lut.lon_index(lo)?, lut.lat_index(la)?])
+                            });
+                        }
+                    }
+                    for t in [32usize, 128, 512] {
+                        for ty in (0..ny).step_by(t) {
+                            for tx in (0..nx).step_by(t) {
+                                let xr = (tx as f64, (tx + t).min(nx) as f64);
+                                let yr = (ty as f64, (ty + t).min(ny) as f64);
+                                let b = tile_box(&p, &lut, window, xr, yr);
+                                full_px += w * h;
+                                if let Some(b) = b {
+                                    drawn_px +=
+                                        ((b[2] - b[0]) * (b[3] - b[1]) * (w * h) as f32) as usize;
+                                } else {
+                                    skipped += 1;
+                                }
+                                for (k, c) in cell.iter().enumerate() {
+                                    let Some([ix, iy]) = c else { continue };
+                                    if *ix < xr.0 || *ix >= xr.1 || *iy < yr.0 || *iy >= yr.1 {
+                                        continue;
+                                    }
+                                    let u = ((k % w) as f64 + 0.5) / w as f64;
+                                    let v = ((k / w) as f64 + 0.5) / h as f64;
+                                    let inside = b.is_some_and(|b| {
+                                        u >= b[0] as f64
+                                            && u <= b[2] as f64
+                                            && v >= b[1] as f64
+                                            && v <= b[3] as f64
+                                    });
+                                    assert!(
+                                        inside,
+                                        "{proj:?} lon0 {lon0} lat0 {lat0} zoom {zoom} grid {g}: \
+                                         tile {t} at ({tx},{ty}) misses pixel ({},{}) -> {b:?}",
+                                        k % w,
+                                        k / w
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Far less than a whole-view pass per tile.
+        assert!(skipped > 0);
+        assert!(drawn_px * 4 < full_px, "{drawn_px} of {full_px}");
     }
 }

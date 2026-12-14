@@ -264,3 +264,122 @@ fn tiles_draw_like_one_tile() {
         }
     }
 }
+
+/// Projected tiles drawn in their boxes (`projection::tile_box`) give the
+/// same pixels as each tile drawn over the whole view, on world maps, polar
+/// views and the globe, zoomed out and in, and across the antimeridian.
+#[test]
+fn projected_tiles_in_boxes_draw_like_full_passes() {
+    use firstlook_render::projection::tile_box;
+    use firstlook_render::{CoordLut, GeoDraw, ProjParams, Projection};
+    let Some(mut g) = gpu() else {
+        eprintln!("skipped: no GPU adapter");
+        return;
+    };
+    let (nx, ny) = (360usize, 180usize);
+    let lon: Vec<f64> = (0..nx).map(|i| i as f64 + 0.5).collect();
+    let lat: Vec<f64> = (0..ny).map(|j| 89.5 - j as f64).collect();
+    let lut = Arc::new(CoordLut::build(7, &lon, &lat).unwrap());
+    let field: Vec<f32> = (0..nx * ny)
+        .map(|i| {
+            let (x, y) = ((i % nx) as f32, (i / nx) as f32);
+            ((x * 0.37).sin() * (y * 0.23).cos() * 0.5 + 0.5).fract()
+        })
+        .collect();
+    let t = 32usize;
+    let mut id = 10_000;
+    let mut boxed_px = 0f64;
+    let mut tiles_full = 0usize;
+    for proj in Projection::ALL {
+        let def = ProjParams::new(proj);
+        for (lon0, lat0, zoom, off) in [
+            (0.0, def.lat0, 1.0, [0.0, 0.0]),
+            (
+                180.0,
+                if proj.uses_lat0() { -30.0 } else { def.lat0 },
+                1.0,
+                [0.0, 0.0],
+            ),
+            (-120.0, def.lat0, 5.0, [0.2, 0.1]),
+            (175.0, def.lat0, 8.0, [0.0, 0.05]),
+        ] {
+            let params = ProjParams { proj, lon0, lat0 };
+            let e = params.extent();
+            let c = [(e[0] + e[2]) / 2.0 + off[0], (e[1] + e[3]) / 2.0 + off[1]];
+            let aspect = W as f64 / H as f64;
+            let hh = (e[3] - e[1]) / 2.0 / zoom * 1.05;
+            let window = (
+                [c[0] - hh * aspect, c[1] - hh],
+                [c[0] + hh * aspect, c[1] + hh],
+            );
+            let geo = GeoDraw {
+                params,
+                plane_min: window.0,
+                plane_max: window.1,
+                lut: lut.clone(),
+            };
+            let mut full = vec![];
+            let mut boxed = vec![];
+            for ty in (0..ny).step_by(t) {
+                for tx in (0..nx).step_by(t) {
+                    let mut data = vec![f32::NAN; t * t];
+                    for j in 0..t.min(ny - ty) {
+                        for i in 0..t.min(nx - tx) {
+                            data[j * t + i] = field[(ty + j) * nx + tx + i];
+                        }
+                    }
+                    id += 1;
+                    let draw = TileDraw {
+                        grid: Grid2D {
+                            width: t as u32,
+                            height: t as u32,
+                            data: Arc::from(data),
+                            version: id,
+                        },
+                        view_min: [0.0; 2],
+                        view_max: [0.0; 2],
+                        clip_max: [(nx - tx).min(t) as f32, (ny - ty).min(t) as f32],
+                        origin: [tx as f32, ty as f32],
+                        factor: 1.0,
+                    };
+                    full.push(draw.clone());
+                    tiles_full += 1;
+                    let xr = (tx as f64, (tx + t).min(nx) as f64);
+                    let yr = (ty as f64, (ty + t).min(ny) as f64);
+                    if let Some(b) = tile_box(&params, &lut, window, xr, yr) {
+                        boxed_px += ((b[2] - b[0]) * (b[3] - b[1])) as f64;
+                        boxed.push(TileDraw {
+                            view_min: [b[0], b[1]],
+                            view_max: [b[2], b[3]],
+                            ..draw
+                        });
+                    }
+                }
+            }
+            let mk = |tiles: Vec<TileDraw>, paint_id: u64| HeatmapPaint {
+                paint_id,
+                tiles,
+                style: HeatmapStyle {
+                    norm: Norm::linear(0.0, 1.0),
+                    cmap_row: 0,
+                    reversed: false,
+                    smooth: false,
+                    opacity: 1.0,
+                    nan_color: [0.0, 0.0, 0.0, 1.0],
+                },
+                geo: Some(geo.clone()),
+            };
+            let a = g.draw(&mk(full, 1));
+            let b = g.draw(&mk(boxed, 1));
+            let diff = (0..a.len()).filter(|&i| a[i] != b[i]).count();
+            assert_eq!(
+                diff, 0,
+                "{proj:?} lon0 {lon0} lat0 {lat0} zoom {zoom}: {diff} pixels differ"
+            );
+        }
+    }
+    eprintln!(
+        "projected: {:.1} % of the full-view fragments",
+        100.0 * boxed_px / tiles_full as f64
+    );
+}
