@@ -106,6 +106,19 @@ The first tile arrives one round trip after the agent has it. A full overview is
 
 On a slower link, overview time grows with the bytes. Animation hides latency by prefetching up to 24 steps ahead for remote files (milestone 5). Sending coarser or 16-bit tiles first would help links below about 50 Mbit/s further.
 
+## Tile pyramid and overview cache
+
+`cargo run --release -p firstlook-core --example tiletime FILE VAR LEVEL` times one plane with the file in the OS page cache. On `huge_plane.nc` (one 10000 × 20000 step, level-3 overview of 50 tiles; 4-core VM shared with other builds, so ±30%):
+
+| | Before | After |
+|---|---|---|
+| Re-tiling from cached blocks, 1 thread | 2.6–2.7 ns per cell (0.53 s) | 1.3–1.7 ns per cell (0.26–0.35 s) |
+| Level-4 overview after level 3 | re-tiled from blocks, 0.3–0.5 s (or decoded again, 1.1–1.5 s) | 7–10 ms, merged from the level-3 tiles |
+| Overview when the file is opened again | decoded again, 1.1–1.6 s | 13 ms from the disk cache (level 4: 20 ms merged from disk) |
+| Disk used for the overview | – | 6.9 MB for 12.5 MB of tiles (lossless) |
+
+Decoding a block also lost two copies of its data (into the shared array, then back into the block). Writing the overview to disk costs a few milliseconds per tile, within the noise of building it.
+
 ## Results (milestone 2)
 
 Machine: the 4-core cloud container FirstLook is developed in, with a virtual disk. It has no GPU, so the frame times below come from lavapipe, Mesa's CPU rasterizer. A 1920×1080 viewport, 4 tile workers, 1 GiB block cache.
@@ -129,6 +142,6 @@ The 10.8 GB file (32 steps of 800 MB) opens in **8.8 ms cold, 3.0 ms warm**, its
 - **Opening is metadata-only.** Files of any size open in a few milliseconds, well under the 1 s target.
 - **A coarse picture appears at once.** The first overview tile arrives in 11–400 ms, and the rest stream in. The previous step stays on screen while a new one loads.
 - **Zooming is cheap after the overview.** The overview decodes the chunks under the screen, and the block cache keeps them, so full-resolution tiles of the same area build in a few milliseconds.
-- **The one slow case was decompressing a very large plane.** In milestone 2 the 800 MB-per-step plane needed about 3 s for a complete overview: netCDF-C and HDF5 decompress on one core under a global lock. Milestone 3 decodes in parallel outside the lock (1.2 s on 4 cores; see above). An optional on-disk overview cache, keyed by file size and modification time, is still planned so revisiting a huge file is instant.
+- **The one slow case was decompressing a very large plane.** In milestone 2 the 800 MB-per-step plane needed about 3 s for a complete overview: netCDF-C and HDF5 decompress on one core under a global lock. Milestone 3 decodes in parallel outside the lock (1.2 s on 4 cores; see above). Revisiting it is now instant: see "Tile pyramid and overview cache" below.
 - **The remote emulation was pessimistic.** It sent uncompressed tiles over 4 parallel requests. The real agent compresses tiles and the app keeps more requests in flight; see "Through the agent" above.
 - **Frame times here are CPU rasterization.** On any real GPU a frame of tile draws takes well under a millisecond; the per-frame CPU work (building the draw list and uniforms) is shown in the app's status bar ("UI x ms") and is typically 2–4 ms in a debug build.

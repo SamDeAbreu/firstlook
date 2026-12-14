@@ -24,6 +24,12 @@ fn scratch(test: &str) -> PathBuf {
 }
 
 fn app(paths: Vec<PathBuf>) -> Harness<'static, FirstLookApp> {
+    // Overview tiles go to a cache of this run, not the user's.
+    static CACHE: std::sync::Once = std::sync::Once::new();
+    CACHE.call_once(|| {
+        // SAFETY: set once, before any app (and its tile threads) starts.
+        unsafe { std::env::set_var("FIRSTLOOK_CACHE_DIR", scratch("disk-cache")) }
+    });
     Harness::builder()
         .with_size([1600.0, 900.0])
         // Icon buttons are named by their hover text; some sliders and

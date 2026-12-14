@@ -17,6 +17,8 @@ thiserror.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 rustfft = { version = "6.2", default-features = false }
+# The on-disk overview cache (pure Rust; unused in the browser).
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 netcdf-sys = { workspace = true, optional = true }

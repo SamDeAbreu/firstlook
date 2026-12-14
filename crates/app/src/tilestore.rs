@@ -34,6 +34,8 @@ pub struct TileRequest {
 
 pub struct TileStore {
     pub blocks: Arc<BlockCache>,
+    /// Overview tiles of local files kept on disk across runs (native).
+    pub disk: Option<Arc<firstlook_core::diskcache::DiskCache>>,
     tiles: ByteLru<TileKey, Arc<Tile>>,
     pub pending: HashMap<TileKey, PendingTile>,
     frame: u64,
@@ -52,6 +54,7 @@ impl TileStore {
     pub fn new(block_budget: usize) -> Self {
         TileStore {
             blocks: new_block_cache(block_budget),
+            disk: firstlook_core::diskcache::DiskCache::from_env(),
             tiles: ByteLru::new(TILE_CACHE_BYTES),
             pending: HashMap::new(),
             frame: 0,

@@ -11,6 +11,7 @@ pub mod backends;
 pub mod cache;
 pub mod cf;
 pub mod coords;
+pub mod diskcache;
 pub mod error;
 pub mod mesh;
 pub mod model;

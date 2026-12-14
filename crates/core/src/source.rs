@@ -205,6 +205,15 @@ pub trait DataSource: Send + Sync {
         None
     }
 
+    /// The local file `var`'s stored values come from, for caches that
+    /// outlive the process ([`crate::diskcache`]). `None` (the default)
+    /// when that is not one file: derived, remote, in-memory or
+    /// aggregated data.
+    fn cache_file(&self, var: &str) -> Option<std::path::PathBuf> {
+        let _ = var;
+        None
+    }
+
     /// Whether the data lives on another machine (for UI badges).
     fn is_remote(&self) -> bool {
         matches!(self.location(), Location::Remote { .. })

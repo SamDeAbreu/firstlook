@@ -14,6 +14,7 @@
 
 use crate::cache::{CacheStats, LoadingCache};
 use crate::cf::Decoder;
+use crate::diskcache::DiskCache;
 use crate::error::{Error, Result};
 use crate::model::Variable;
 use crate::selection::{DimSlice, Hyperslab};
@@ -671,7 +672,7 @@ pub fn new_tile_cache(bytes: usize) -> Arc<TileCache> {
 }
 
 /// A tile through a [`TileCache`]: cached, else merged from cached finer
-/// tiles, else built from blocks.
+/// tiles, else [`build_tile`].
 pub fn get_tile_cached(
     src: &dyn DataSource,
     blocks: &BlockCache,
@@ -679,16 +680,52 @@ pub fn get_tile_cached(
     var: &Variable,
     key: &TileKey,
     cancel: &CancelToken,
+    disk: Option<&DiskCache>,
 ) -> Result<Arc<Tile>> {
     let (nx, ny) = plane_size(var, key)?;
     tiles.get_or_load(key, || {
         let t = match finer_cover(key, nx, ny, PYRAMID_DEPTH, &mut |k| tiles.get(k)) {
             Some(parts) => merge_finer(key, nx, ny, &parts),
-            None => get_tile(src, blocks, var, key, cancel)?,
+            None => build_tile(src, blocks, var, key, cancel, disk)?,
         };
         let bytes = t.bytes();
         Ok((Arc::new(t), bytes))
     })
+}
+
+/// Finer levels looked for in the on-disk cache when a tile is not there.
+const DISK_PYRAMID_DEPTH: u32 = 2;
+
+/// A tile from the on-disk overview cache (itself, or merged from finer
+/// tiles there), else built from blocks ([`get_tile`]) and kept there.
+/// Full-resolution tiles never go to disk.
+pub fn build_tile(
+    src: &dyn DataSource,
+    blocks: &BlockCache,
+    var: &Variable,
+    key: &TileKey,
+    cancel: &CancelToken,
+    disk: Option<&DiskCache>,
+) -> Result<Tile> {
+    let disk = disk.filter(|_| key.level > 0);
+    let id = disk.and_then(|d| Some((d, d.identity(src, var)?)));
+    if let Some((d, id)) = &id {
+        if let Some(t) = d.load(id, key) {
+            return Ok(t);
+        }
+        let (nx, ny) = plane_size(var, key)?;
+        let mut get = |k: &TileKey| d.load(id, k).map(Arc::new);
+        if let Some(parts) = finer_cover(key, nx, ny, DISK_PYRAMID_DEPTH, &mut get) {
+            let t = merge_finer(key, nx, ny, &parts);
+            d.store(id, &t);
+            return Ok(t);
+        }
+    }
+    let t = get_tile(src, blocks, var, key, cancel)?;
+    if let Some((d, id)) = &id {
+        d.store(id, &t);
+    }
+    Ok(t)
 }
 
 /// Cache statistics in a form the UI shows.
@@ -899,7 +936,7 @@ mod tests {
         for ty in 0..nty {
             for tx in 0..ntx {
                 let k = key(&src, 0, false, 1, tx, ty);
-                get_tile_cached(&src, &blocks, &tiles, var, &k, &cancel).unwrap();
+                get_tile_cached(&src, &blocks, &tiles, var, &k, &cancel, None).unwrap();
             }
         }
         get_tile_cached(
@@ -909,6 +946,7 @@ mod tests {
             var,
             &key(&src, 0, false, 2, 1, 0),
             &cancel,
+            None,
         )
         .unwrap();
         let reads = blocks.stats().misses + blocks.stats().hits;
@@ -940,7 +978,7 @@ mod tests {
         // Merging read no blocks; the cache returns merged tiles.
         let before = blocks.stats().misses + blocks.stats().hits;
         let k = key(&src, 0, false, 3, 0, 0);
-        get_tile_cached(&src, &blocks, &tiles, var, &k, &cancel).unwrap();
+        get_tile_cached(&src, &blocks, &tiles, var, &k, &cancel, None).unwrap();
         assert_eq!(blocks.stats().misses + blocks.stats().hits, before);
         let _ = reads;
         // A part with missing values and no counts cannot be merged.

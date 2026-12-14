@@ -30,7 +30,7 @@ pub mod web_server;
 use egui_tiles::LinearDir;
 use firstlook_core::cf::{AxisKind, CfTime, VarCf};
 use firstlook_core::coords::{Coord, read_coord};
-use firstlook_core::tiles::{Tile, TileKey, get_tile};
+use firstlook_core::tiles::{Tile, TileKey};
 use firstlook_core::{CancelToken, DataSource, DatasetMeta, SharedSource, Variable};
 use firstlook_render::{ColormapRegistry, HeatmapRenderer};
 use jobs::Jobs;
@@ -2462,6 +2462,7 @@ impl FirstLookApp {
                 .and_then(|(nx, ny)| Some((nx, ny, self.store.finer_cover(&r.key, nx, ny)?)));
             let (cancel, id) = self.store.start(r.key.clone());
             let blocks = self.store.blocks.clone();
+            let disk = self.store.disk.clone();
             let key = r.key;
             slots -= 1;
             self.tile_jobs.spawn(move || {
@@ -2470,7 +2471,14 @@ impl FirstLookApp {
                     Some((nx, ny, parts)) => {
                         Ok(firstlook_core::tiles::merge_finer(&key, *nx, *ny, parts))
                     }
-                    None => fetch_tile(source.as_ref(), &blocks, &var, &key, &cancel),
+                    None => fetch_tile(
+                        source.as_ref(),
+                        &blocks,
+                        &var,
+                        &key,
+                        &cancel,
+                        disk.as_deref(),
+                    ),
                 };
                 match result {
                     Err(e) if e.is_cancelled() => None,
@@ -4505,17 +4513,19 @@ fn empty_cf() -> VarCf {
 /// keep a 40 ms link busy (see docs/BENCHMARKS.md).
 const REMOTE_EXTRA_TILES: usize = 6;
 
-/// A tile: computed by the server for remote data, from local blocks otherwise.
+/// A tile: computed by the server for remote data, from the on-disk
+/// overview cache or local blocks otherwise.
 fn fetch_tile(
     src: &dyn DataSource,
     blocks: &firstlook_core::tiles::BlockCache,
     var: &Variable,
     key: &TileKey,
     cancel: &CancelToken,
+    disk: Option<&firstlook_core::diskcache::DiskCache>,
 ) -> firstlook_core::Result<Tile> {
     match src.server_ops() {
         Some(ops) => ops.tile(var, key, cancel),
-        None => get_tile(src, blocks, var, key, cancel),
+        None => firstlook_core::tiles::build_tile(src, blocks, var, key, cancel, disk),
     }
 }
 

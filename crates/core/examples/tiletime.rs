@@ -1,11 +1,12 @@
 //! Time the overview of one plane, with the file in the OS page cache:
 //! building it from blocks (decoding + reduction), re-tiling from cached
 //! blocks on one thread (the reduction alone), and the next level coarser
-//! from the cached tiles (the pyramid).
+//! from the cached tiles (the pyramid), and the on-disk overview cache
+//! (in a temporary directory) when the file is opened again.
 //! Usage: cargo run --release -p firstlook-core --example tiletime FILE VAR LEVEL [WORKERS]
 use firstlook_core::tiles::{
-    PlaneKey, Tile, TileKey, get_tile, get_tile_cached, new_block_cache, new_tile_cache,
-    tile_counts,
+    PlaneKey, Tile, TileKey, build_tile, get_tile, get_tile_cached, new_block_cache,
+    new_tile_cache, tile_counts,
 };
 use firstlook_core::{CancelToken, DataSource, Variable, open::open_path};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -127,11 +128,11 @@ fn main() {
     // The pyramid: level + 1 from the cached level's tiles.
     let tiles = new_tile_cache(1 << 30);
     par(&ks, workers, &|k| {
-        (*get_tile_cached(src.as_ref(), &blocks, &tiles, &var, k, &cancel).unwrap()).clone()
+        (*get_tile_cached(src.as_ref(), &blocks, &tiles, &var, k, &cancel, None).unwrap()).clone()
     });
     let up = keys(src.as_ref(), &var, level + 1);
     let merged = par(&up, 1, &|k| {
-        (*get_tile_cached(src.as_ref(), &blocks, &tiles, &var, k, &cancel).unwrap()).clone()
+        (*get_tile_cached(src.as_ref(), &blocks, &tiles, &var, k, &cancel, None).unwrap()).clone()
     });
     let direct = par(&up, 1, &|k| {
         get_tile(src.as_ref(), &blocks, &var, k, &cancel).unwrap()
@@ -141,4 +142,48 @@ fn main() {
         level + 1,
         up.len()
     );
+
+    // The on-disk cache: write while building, then "reopen" and read.
+    let dir = std::env::temp_dir().join(format!("fl-tiletime-{}", std::process::id()));
+    let disk = firstlook_core::diskcache::DiskCache::new(&dir, 4 << 30);
+    let b = new_block_cache(2 << 30);
+    let write = par(&ks, workers, &|k| {
+        build_tile(src.as_ref(), &b, &var, k, &cancel, Some(&disk)).unwrap()
+    });
+    let bytes: u64 = walk(&dir);
+    let src2 = open_path(path).unwrap();
+    let mut var2 = var.clone();
+    var2.path = var.path.clone();
+    let b2 = new_block_cache(2 << 30);
+    let read = par(&ks, workers, &|k| {
+        let mut k = k.clone();
+        k.plane.source = src2.uid();
+        build_tile(src2.as_ref(), &b2, &var2, &k, &cancel, Some(&disk)).unwrap()
+    });
+    let b3 = new_block_cache(2 << 30);
+    let read_up = par(&up, workers, &|k| {
+        build_tile(src2.as_ref(), &b3, &var2, k, &cancel, Some(&disk)).unwrap()
+    });
+    println!(
+        "disk cache: {write:.0} ms building and writing ({:.1} MB on disk for {:.1} MB of tiles), reopened: {read:.1} ms from disk, level {} {read_up:.1} ms merged from disk (blocks read: {})",
+        bytes as f64 / 1e6,
+        cells / (1u64 << (2 * level)) as f64 * 4.0 / 1e6,
+        level + 1,
+        b2.stats().misses + b3.stats().misses
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn walk(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| match e.metadata() {
+                    Ok(m) if m.is_dir() => walk(&e.path()),
+                    Ok(m) => m.len(),
+                    _ => 0,
+                })
+                .sum()
+        })
+        .unwrap_or(0)
 }

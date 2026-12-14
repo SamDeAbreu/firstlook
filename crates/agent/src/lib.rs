@@ -9,6 +9,7 @@ pub mod web;
 
 use firstlook_core::analysis::{DerivedSource, Resolver};
 use firstlook_core::coords::read_decoded_f32;
+use firstlook_core::diskcache::DiskCache;
 use firstlook_core::open::open_path;
 use firstlook_core::series::{area_mean_series, point_series};
 use firstlook_core::tiles::{
@@ -157,6 +158,8 @@ struct State {
     cache: Arc<BlockCache>,
     /// Tiles built here: coarser levels are merged from them.
     tiles: Arc<TileCache>,
+    /// Overview tiles kept on disk across runs.
+    disk: Option<Arc<DiskCache>>,
     running: Mutex<HashMap<u64, CancelToken>>,
 }
 
@@ -325,8 +328,16 @@ impl State {
                 let src = self.source(handle)?;
                 let v = self.var(&src, &var)?;
                 key.plane.source = src.uid();
-                let t = get_tile_cached(src.as_ref(), &self.cache, &self.tiles, &v, &key, cancel)
-                    .map_err(from_core)?;
+                let t = get_tile_cached(
+                    src.as_ref(),
+                    &self.cache,
+                    &self.tiles,
+                    &v,
+                    &key,
+                    cancel,
+                    self.disk.as_deref(),
+                )
+                .map_err(from_core)?;
                 Response::Tile(WireTile {
                     x0: t.x0,
                     y0: t.y0,
@@ -542,6 +553,7 @@ pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(
             .clone()
             .unwrap_or_else(|| new_block_cache(cfg.cache_bytes)),
         tiles: new_tile_cache(TILE_CACHE_BYTES),
+        disk: DiskCache::from_env(),
         running: Mutex::new(HashMap::new()),
     });
 
@@ -741,6 +753,7 @@ mod tests {
             next: Mutex::new(0),
             cache: new_block_cache(64 << 20),
             tiles: new_tile_cache(64 << 20),
+            disk: None,
             running: Mutex::new(HashMap::new()),
         };
         let cancel = CancelToken::new();

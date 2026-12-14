@@ -424,6 +424,13 @@ impl DataSource for NetcdfSource {
         &self.location
     }
 
+    fn cache_file(&self, _var: &str) -> Option<std::path::PathBuf> {
+        match &self.location {
+            Location::Local(p) => Some(p.clone()),
+            Location::Remote { .. } => None,
+        }
+    }
+
     fn uid(&self) -> u64 {
         self.uid
     }
