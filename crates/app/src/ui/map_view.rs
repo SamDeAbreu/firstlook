@@ -157,9 +157,16 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
     let span = |l: u32| (TILE << l) as f64;
 
     let overview_tiles = tiles_in(nx, ny, overview, (0.0, nx as f64), (0.0, ny as f64));
-    for t in &overview_tiles {
-        want(ctx, m.dataset, key(&plane, overview, *t), 0);
-    }
+    // The overview near the view (a quarter of it beyond each side): the
+    // fallback under the detail and for short pans.
+    let (mx, my) = ((vx.1 - vx.0) / 4.0, (vy.1 - vy.0) / 4.0);
+    let near = tiles_in(
+        nx,
+        ny,
+        overview,
+        (vx.0 - mx, vx.1 + mx),
+        (vy.0 - my, vy.1 + my),
+    );
     let mut visible = tiles_in(nx, ny, level, vx, vy);
     visible.sort_by(|a, b| {
         let d = |t: &(usize, usize)| {
@@ -169,28 +176,32 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
         };
         d(a).total_cmp(&d(b))
     });
+    let mut ring = Vec::new();
     if level < overview {
-        for t in &visible {
-            want(ctx, m.dataset, key(&plane, level, *t), 1);
-        }
         // One ring of neighbours, so short pans find their tiles ready.
         let pad = span(level);
-        for t in tiles_in(
+        ring = tiles_in(
             nx,
             ny,
             level,
             (vx.0 - pad, vx.1 + pad),
             (vy.0 - pad, vy.1 + pad),
-        ) {
-            if !visible.contains(&t) {
-                want(ctx, m.dataset, key(&plane, level, t), 2);
-            }
-        }
+        );
+        ring.retain(|t| !visible.contains(t));
     }
-    let overview_done = overview_tiles
-        .iter()
-        .all(|t| ctx.store.has(&key(&plane, overview, *t)));
-    prefetch_next(
+    let (view_done, overview_done) = request_plane(
+        ctx,
+        m.dataset,
+        &plane,
+        overview,
+        &overview_tiles,
+        &near,
+        level,
+        &visible,
+        &ring,
+    );
+    prefetch_next(ctx, m, &plane, level, &visible, view_done);
+    update_stats(
         ctx,
         m,
         &plane,
@@ -200,13 +211,12 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
         level,
         &visible,
     );
-    update_stats(ctx, m, &plane, overview, &overview_tiles, overview_done);
 
     // ---- Draw: the previous step underneath while this one loads, then
     // coarse to fine. ----
     let mut draws: Vec<TileDraw> = Vec::new();
     let mut planes = vec![];
-    if !overview_done && let Some(prev) = m.shown_plane.clone().filter(|p| *p != plane) {
+    if !view_done && let Some(prev) = m.shown_plane.clone().filter(|p| *p != plane) {
         planes.push(prev);
     }
     planes.push(plane.clone());
@@ -248,6 +258,9 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
     }
     m.tiles_missing = missing;
     m.tiles_total = total;
+    if view_done {
+        m.shown_plane = Some(plane.clone());
+    }
     m.overview_ready = (
         overview_tiles
             .iter()
@@ -279,7 +292,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
         let mk = |tile: &firstlook_core::tiles::Tile, k: &TileKey| {
             let f = tile.factor as f64;
             let g = |v: f64, o: usize| ((v - o as f64) / f) as f32;
-            TileDraw {
+            Some(TileDraw {
                 grid: Grid2D {
                     width: tile.w as u32,
                     height: tile.h as u32,
@@ -294,7 +307,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
                 ],
                 origin: [tile.x0 as f32, tile.y0 as f32],
                 factor: f as f32,
-            }
+            })
         };
         let tiles_at = |l: u32| tiles_in(nx, ny, l, vx, vy);
         for p in overlay_paints(
@@ -303,6 +316,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
             level,
             overview,
             &overview_tiles,
+            &near,
             &tiles_at,
             &mk,
             None,
@@ -649,7 +663,7 @@ pub fn show(ctx: &mut PaneCtx, m: &mut MapPane, ui: &mut Ui) {
         );
     }
     if !ctx.print {
-        status_badge(ui, rect, m, !overview_done);
+        status_badge(ui, rect, m, !view_done);
     }
 }
 
@@ -766,8 +780,9 @@ pub(crate) fn overlay_paints(
     level: u32,
     overview: u32,
     overview_tiles: &[(usize, usize)],
+    near: &[(usize, usize)],
     tiles_at: &dyn Fn(u32) -> Vec<(usize, usize)>,
-    mk: &dyn Fn(&firstlook_core::tiles::Tile, &TileKey) -> TileDraw,
+    mk: &dyn Fn(&firstlook_core::tiles::Tile, &TileKey) -> Option<TileDraw>,
     geo: Option<firstlook_render::GeoDraw>,
 ) -> Vec<HeatmapPaint> {
     let mut paints = Vec::new();
@@ -778,7 +793,7 @@ pub(crate) fn overlay_paints(
         let Some(plane) = m.overlay_plane(&m.overlays[k]) else {
             continue;
         };
-        for t in overview_tiles {
+        for t in near {
             want(ctx, m.dataset, key(&plane, overview, *t), 1);
         }
         if level < overview {
@@ -786,18 +801,41 @@ pub(crate) fn overlay_paints(
                 want(ctx, m.dataset, key(&plane, level, t), 2);
             }
         }
-        let mut st = TileStats::default();
-        let mut sample: Vec<f32> = Vec::new();
+        let rest = if near.len() < overview_tiles.len() {
+            LAZY
+        } else {
+            1
+        };
+        let mut loaded = Vec::new();
         for t in overview_tiles {
-            if let Some(tile) = ctx.store.get(&key(&plane, overview, *t)) {
-                st.merge(&tile.stats);
-                sample.extend_from_slice(&tile.data);
+            let kk = key(&plane, overview, *t);
+            match ctx.store.get(&kk) {
+                Some(tile) => loaded.push(tile),
+                None => want(ctx, m.dataset, kk, rest),
             }
         }
+        // Statistics only when the loaded overview grows (a quarter more
+        // tiles) or is complete, from a sample of the values.
+        let generation = crate::tilestore::generation();
         let o = &mut m.overlays[k];
-        if st.valid > 0 {
-            o.stats = Some(st);
-            o.robust = quantile_range(&sample, 0.02, 0.98, 1 << 16);
+        let prev = o
+            .stats_from
+            .as_ref()
+            .filter(|f| f.0 == plane && f.1 == overview && f.3 == generation)
+            .map(|f| f.2);
+        let complete = loaded.len() == overview_tiles.len();
+        let changed = prev != Some(loaded.len());
+        let frozen = ctx.animated && o.stats.is_some();
+        if changed
+            && !frozen
+            && (complete || (o.stats.is_none() && worth_recomputing(prev, loaded.len())))
+        {
+            o.stats_from = Some((plane.clone(), overview, loaded.len(), generation));
+            let (st, sample) = sample_tiles(&loaded, SAMPLE / 4);
+            if st.valid > 0 {
+                o.stats = Some(st);
+                o.robust = quantile_range(&sample, 0.02, 0.98, SAMPLE / 4);
+            }
         }
         if let Some(r) = range_for(&mut o.color, o.stats, o.robust) {
             o.range = r;
@@ -811,8 +849,10 @@ pub(crate) fn overlay_paints(
             };
             for t in tiles {
                 let kk = key(&plane, l, t);
-                if let Some(tile) = ctx.store.get(&kk) {
-                    draws.push(mk(&tile, &kk));
+                if let Some(tile) = ctx.store.get(&kk)
+                    && let Some(d) = mk(&tile, &kk)
+                {
+                    draws.push(d);
                 }
             }
         }
@@ -881,25 +921,21 @@ pub(crate) fn overlay_readout(
     out
 }
 
-pub(crate) fn status_badge(ui: &Ui, rect: Rect, m: &MapPane, loading_overview: bool) {
+pub(crate) fn status_badge(ui: &Ui, rect: Rect, m: &MapPane, loading: bool) {
     let painter = ui.painter_at(rect);
     let dark = ui.visuals().dark_mode;
-    if loading_overview || m.tiles_missing > 0 {
-        let text = if loading_overview && m.shown_plane.is_none() {
+    if loading || m.tiles_missing > 0 {
+        let text = if loading && m.shown_plane.is_none() {
             "Loading overview…".to_string()
-        } else if loading_overview {
+        } else if loading {
             "Loading step…".to_string()
         } else {
             format!("Refining · {} tiles", m.tiles_missing)
         };
         let r = Rect::from_min_size(rect.right_top() + vec2(-170.0, 10.0), vec2(160.0, 30.0));
         painter.rect_filled(r, 6.0, crate::theme::card_fill(dark));
-        // How much is in: the overview's tiles, then the detail's.
-        let (done, all) = if loading_overview {
-            m.overview_ready
-        } else {
-            (m.tiles_total.saturating_sub(m.tiles_missing), m.tiles_total)
-        };
+        // How much of what the view shows is in.
+        let (done, all) = (m.tiles_total.saturating_sub(m.tiles_missing), m.tiles_total);
         let bar = Rect::from_min_size(
             pos2(r.left() + 10.0, r.bottom() - 7.0),
             vec2(r.width() - 20.0, 3.0),
@@ -955,34 +991,92 @@ pub(crate) fn want(ctx: &mut PaneCtx, dataset: crate::state::DatasetId, k: TileK
     }
 }
 
-/// Prefetch the next `ctx.prefetch_ahead` steps of the animation
-/// dimension once this one is in (nearest first), and record how many
-/// consecutive next steps are fully loaded. The buffer is capped so it fits
-/// the tile cache.
+/// Priority of overview tiles away from a zoomed-in view: after what the
+/// view and the read-ahead need (they serve the colour range and pans).
+pub(crate) const LAZY: u32 = 1000;
+
+/// Ask for one plane's tiles, most urgent first: the visible tiles at
+/// `level` (sorted centre-out), the overview tiles `near` the view (the
+/// fallback under them), the `ring` around the view, and the rest of the
+/// overview. When the view shows only part of the plane, the rest of the
+/// overview waits until nothing else is wanted ([`LAZY`]), so a zoomed-in
+/// step costs about the visible window instead of the whole plane.
+/// Returns whether the visible tiles and the whole overview are in.
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn request_plane(
+    ctx: &mut PaneCtx,
+    dataset: crate::state::DatasetId,
+    plane: &PlaneKey,
+    overview: u32,
+    overview_tiles: &[(usize, usize)],
+    near: &[(usize, usize)],
+    level: u32,
+    visible: &[(usize, usize)],
+    ring: &[(usize, usize)],
+) -> (bool, bool) {
+    for t in visible {
+        want(ctx, dataset, key(plane, level, *t), 0);
+    }
+    let near_prio = if level < overview { 1 } else { 0 };
+    for t in near {
+        want(ctx, dataset, key(plane, overview, *t), near_prio);
+    }
+    for t in ring {
+        want(ctx, dataset, key(plane, level, *t), 2);
+    }
+    let rest = if near.len() < overview_tiles.len() {
+        LAZY
+    } else {
+        0
+    };
+    let mut overview_done = true;
+    for t in overview_tiles {
+        let k = key(plane, overview, *t);
+        if !ctx.store.has(&k) {
+            overview_done = false;
+            want(ctx, dataset, k, rest);
+        }
+    }
+    let view_done = visible
+        .iter()
+        .all(|t| ctx.store.has(&key(plane, level, *t)));
+    (view_done, overview_done)
+}
+
+/// Prefetch the next `ctx.prefetch_ahead` steps of the animation
+/// dimension once this one is shown (nearest first), and one step back
+/// while paused; record how many consecutive next steps are fully loaded.
+/// Only the tiles the view draws count (`needed`, at `level`), and the
+/// read-ahead is capped at a third of the tile cache, from the sizes of
+/// this step's tiles.
 pub(crate) fn prefetch_next(
     ctx: &mut PaneCtx,
     m: &mut MapPane,
     plane: &PlaneKey,
-    overview: u32,
-    overview_tiles: &[(usize, usize)],
-    overview_done: bool,
     level: u32,
-    visible: &[(usize, usize)],
+    needed: &[(usize, usize)],
+    view_done: bool,
 ) {
     m.ready_ahead = 0;
-    if !overview_done {
+    if !view_done {
         return;
     }
     let Some(d) = m.animation_dim() else { return };
     let n = m.var.dims[d].len;
-    let detail = level < overview;
-    let per_step = overview_tiles.len() + if detail { visible.len() } else { 0 };
-    let fits = (crate::tilestore::TILE_CACHE_BYTES / 3) / (per_step.max(1) * TILE * TILE * 4);
+    let per_step: usize = needed
+        .iter()
+        .map(|t| {
+            ctx.store
+                .get(&key(plane, level, *t))
+                .map_or(TILE * TILE * 4, |t| t.bytes())
+        })
+        .sum();
+    let fits = (ctx.store.tile_budget() / 3) / per_step.max(1);
     let ahead = ctx.prefetch_ahead.min(fits.max(1)).min(n.saturating_sub(1));
+    let here = m.indices[d];
     let mut ready = true;
     for k in 1..=ahead {
-        let mut next = m.indices[d] + k;
+        let mut next = here + k;
         if next >= n {
             if !ctx.looping || ctx.prefetch_ahead <= 1 {
                 break;
@@ -993,28 +1087,66 @@ pub(crate) fn prefetch_next(
         p2.fixed[d] = next;
         let prio = 2 + k as u32 * 2;
         let mut step_ready = true;
-        for t in overview_tiles {
-            let key = key(&p2, overview, *t);
+        for t in needed {
+            let key = key(&p2, level, *t);
             step_ready &= ctx.store.has(&key);
             want(ctx, m.dataset, key, prio);
-        }
-        if detail {
-            for t in visible {
-                let key = key(&p2, level, *t);
-                step_ready &= ctx.store.has(&key);
-                want(ctx, m.dataset, key, prio + 1);
-            }
         }
         ready &= step_ready;
         if ready {
             m.ready_ahead = k;
         }
     }
+    for k in 1..=ctx.prefetch_behind.min(n.saturating_sub(1)) {
+        let prev = if here >= k {
+            here - k
+        } else if ctx.looping {
+            here + n - k
+        } else {
+            break;
+        };
+        let mut p2 = plane.clone();
+        p2.fixed[d] = prev;
+        for t in needed {
+            want(ctx, m.dataset, key(&p2, level, *t), 5);
+        }
+    }
 }
 
-/// Statistics and color range from the overview. Until the first plane is
-/// complete, use whatever part of the overview has arrived, so early tiles
-/// are not colored against a placeholder range.
+/// Values sampled for the robust range.
+const SAMPLE: usize = 1 << 18;
+
+/// Merged statistics of `tiles` and an even sample of their values (about
+/// `budget` of them), read in place: nothing is copied whole.
+pub(crate) fn sample_tiles(
+    tiles: &[std::sync::Arc<firstlook_core::tiles::Tile>],
+    budget: usize,
+) -> (TileStats, Vec<f32>) {
+    let total: usize = tiles.iter().map(|t| t.data.len()).sum();
+    let stride = total.div_ceil(budget.max(1)).max(1);
+    let mut st = TileStats::default();
+    let mut sample = Vec::with_capacity(total / stride + tiles.len());
+    for t in tiles {
+        st.merge(&t.stats);
+        sample.extend(t.data.iter().step_by(stride).copied());
+    }
+    (st, sample)
+}
+
+/// Whether statistics from `n` tiles should replace ones from `prev`
+/// (none, or a quarter more tiles): while a plane arrives tile by tile,
+/// the range is recomputed a few times, not on every tile.
+pub(crate) fn worth_recomputing(prev: Option<usize>, n: usize) -> bool {
+    n > 0 && prev.is_none_or(|p| n > p + p / 4)
+}
+
+/// Statistics and color range. They come from the whole overview of the
+/// plane once it is in. Until the first plane is shown, whatever has
+/// arrived (overview and visible detail tiles) is used, so early tiles are
+/// not colored against a placeholder range. While a new step loads, the
+/// last range stays (a zoomed-in view shows its step long before the rest
+/// of the overview arrives), and while playing it stays put altogether.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn update_stats(
     ctx: &mut PaneCtx,
     m: &mut MapPane,
@@ -1022,39 +1154,51 @@ pub(crate) fn update_stats(
     overview: u32,
     overview_tiles: &[(usize, usize)],
     overview_done: bool,
+    level: u32,
+    visible: &[(usize, usize)],
 ) {
-    // Only when the overview tiles change: copying them and finding the
-    // robust range of millions of values every frame is slow.
-    let loaded = overview_tiles
-        .iter()
-        .filter(|t| ctx.store.has(&key(plane, overview, **t)))
-        .count();
-    let from = Some((
-        plane.clone(),
-        overview,
-        loaded,
-        crate::tilestore::generation(),
-    ));
-    let same = m.stats_from == from && m.shown_plane.is_some();
-    if !same && (overview_done || m.shown_plane.is_none()) {
-        m.stats_from = from;
-        let mut st = TileStats::default();
-        let mut sample: Vec<f32> = Vec::new();
-        for t in overview_tiles {
-            if let Some(tile) = ctx.store.get(&key(plane, overview, *t)) {
-                st.merge(&tile.stats);
-                sample.extend_from_slice(&tile.data);
-            }
+    let frozen = ctx.animated && m.stats.is_some();
+    let generation = crate::tilestore::generation();
+    let whole = Some((plane.clone(), overview, overview_tiles.len(), generation));
+    if overview_done && !frozen && m.stats_from != whole {
+        m.stats_from = whole.clone();
+        let tiles: Vec<_> = overview_tiles
+            .iter()
+            .filter_map(|t| ctx.store.get(&key(plane, overview, *t)))
+            .collect();
+        set_stats(m, &tiles);
+    } else if !overview_done && !frozen && m.shown_plane.is_none() {
+        let mut tiles: Vec<_> = overview_tiles
+            .iter()
+            .filter_map(|t| ctx.store.get(&key(plane, overview, *t)))
+            .collect();
+        if level < overview {
+            tiles.extend(
+                visible
+                    .iter()
+                    .filter_map(|t| ctx.store.get(&key(plane, level, *t))),
+            );
         }
-        if st.valid > 0 {
-            m.stats = Some(st);
-            m.robust = quantile_range(&sample, 0.02, 0.98, 1 << 18);
-        }
-        if overview_done {
-            m.shown_plane = Some(plane.clone());
+        let prev = m
+            .stats_from
+            .as_ref()
+            .filter(|f| f.0 == *plane && f.1 == u32::MAX && f.3 == generation)
+            .map(|f| f.2);
+        if worth_recomputing(prev, tiles.len()) {
+            m.stats_from = Some((plane.clone(), u32::MAX, tiles.len(), generation));
+            set_stats(m, &tiles);
         }
     }
+    m.stats_current = overview_done && m.stats_from == whole;
     resolve_range(m);
+}
+
+fn set_stats(m: &mut MapPane, tiles: &[std::sync::Arc<firstlook_core::tiles::Tile>]) {
+    let (st, sample) = sample_tiles(tiles, SAMPLE);
+    if st.valid > 0 {
+        m.stats = Some(st);
+        m.robust = quantile_range(&sample, 0.02, 0.98, SAMPLE);
+    }
 }
 
 /// Right-click menu on a map cell: values along each dimension through it.
@@ -1185,6 +1329,56 @@ mod tests {
         assert_eq!(view_level([0.2, 5.0], 2.0), 0);
         // Very stretched: at most 3 levels finer than the coarse axis needs.
         assert_eq!(view_level([64.0, 0.5], 1.0), 3);
+    }
+
+    #[test]
+    fn stats_sample_every_tile_without_copying_them_all() {
+        use firstlook_core::tiles::Tile;
+        use std::sync::Arc;
+        let plane = PlaneKey {
+            source: 1,
+            var: "v".into(),
+            fixed: vec![],
+            x_dim: 1,
+            y_dim: 0,
+        };
+        let tile = |k: usize, v: f32| {
+            let data: Vec<f32> = vec![v; TILE * TILE];
+            Arc::new(Tile {
+                key: key(&plane, 0, (k, 0)),
+                x0: k * TILE,
+                y0: 0,
+                w: TILE,
+                h: TILE,
+                factor: 1,
+                stats: TileStats {
+                    min: v,
+                    max: v,
+                    sum: v as f64 * (TILE * TILE) as f64,
+                    valid: (TILE * TILE) as u64,
+                    total: (TILE * TILE) as u64,
+                },
+                data: data.into(),
+            })
+        };
+        let tiles: Vec<_> = (0..8).map(|k| tile(k, k as f32)).collect();
+        let (st, sample) = sample_tiles(&tiles, 1000);
+        assert_eq!((st.min, st.max), (0.0, 7.0));
+        assert!(sample.len() <= 1000 + tiles.len());
+        for k in 0..8 {
+            assert!(sample.contains(&(k as f32)), "tile {k} sampled");
+        }
+        // Recomputed a few times while a plane arrives, not per tile.
+        let mut prev = None;
+        let mut times = 0;
+        for n in 1..=200 {
+            if worth_recomputing(prev, n) {
+                prev = Some(n);
+                times += 1;
+            }
+        }
+        assert!(times < 25, "{times}");
+        assert!(!worth_recomputing(None, 0));
     }
 
     #[test]

@@ -26,6 +26,11 @@ pub struct PaneCtx<'a> {
     /// Steps of the animation dimension to prefetch ahead (1 unless this
     /// pane is playing or linked to the one that is).
     pub prefetch_ahead: usize,
+    /// Steps to prefetch behind (1 while paused, for stepping back).
+    pub prefetch_behind: usize,
+    /// This pane is playing (or follows the one that is): colour limits
+    /// stay put so frames do not flicker.
+    pub animated: bool,
     pub looping: bool,
     /// Shapes to draw over maps and 3-D views.
     pub annotations: &'a [crate::annotations::Annotation],
@@ -152,6 +157,8 @@ impl Behavior<PaneId> for Shell<'_> {
             picker_open: *self.picker == Some(id),
             focused: self.focused == Some(id) || single,
             prefetch_ahead,
+            prefetch_behind: usize::from(!animated),
+            animated,
             looping,
             annotations: self.annotations,
             exporting: self.exporting,

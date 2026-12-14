@@ -133,9 +133,12 @@ pub struct MapPane {
     pub level: u32,
     pub overview_level: u32,
     /// What the colour statistics were last computed from: plane, overview
-    /// level, overview tiles loaded and tile generation (they are computed
-    /// again only when it changes).
+    /// level (`u32::MAX` while only part of the first plane was in), tiles
+    /// used and tile generation (they are computed again only when it
+    /// changes).
     pub stats_from: Option<(PlaneKey, u32, usize, u64)>,
+    /// The statistics are those of the current plane's whole overview.
+    pub stats_current: bool,
     pub tiles_missing: usize,
     /// Tiles the view needs at its detail level, and the overview's tiles
     /// in and wanted (for the loading bar).
@@ -175,6 +178,8 @@ pub struct Overlay {
     pub stats: Option<TileStats>,
     pub robust: Option<(f64, f64)>,
     pub visible: bool,
+    /// Plane, overview level, tiles and generation the statistics came from.
+    pub stats_from: Option<(PlaneKey, u32, usize, u64)>,
 }
 
 /// Arrows drawn from two variables on the map's grid: the eastward (`u`)
@@ -360,6 +365,7 @@ impl MapPane {
             level: 0,
             overview_level: 0,
             stats_from: None,
+            stats_current: false,
             tiles_missing: 0,
             tiles_total: 0,
             overview_ready: (0, 0),
@@ -406,6 +412,7 @@ impl MapPane {
             stats: None,
             robust: None,
             visible: true,
+            stats_from: None,
         });
         true
     }

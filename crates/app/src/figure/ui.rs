@@ -523,6 +523,8 @@ pub fn draw_page(app: &mut FirstLookApp, ui: &mut Ui, map: PageMap, editing: boo
             picker_open: false,
             focused: editing && selected_pane == Some(panel.pane),
             prefetch_ahead: 1,
+            prefetch_behind: 0,
+            animated: false,
             looping: false,
             annotations,
             exporting: true,

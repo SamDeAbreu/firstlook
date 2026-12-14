@@ -611,7 +611,8 @@ impl FirstLookApp {
         #[cfg(not(target_arch = "wasm32"))]
         let (browse_tx, browse_rx) = std::sync::mpsc::channel();
         let (save_tx, save_rx) = std::sync::mpsc::channel();
-        let store = TileStore::new(settings.cache_mb << 20);
+        let mut store = TileStore::new(settings.cache_mb << 20);
+        store.set_tile_budget(tile_cache_bytes(settings.cache_mb));
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
@@ -2441,8 +2442,16 @@ impl FirstLookApp {
         let mut reqs = std::mem::take(&mut self.requests);
         reqs.sort_by_key(|r| r.priority);
         let mut slots = self.store.free_slots();
+        // Keep a slot or two for what the views show now (priority 0–1):
+        // reads ahead for later steps never take them all.
+        let reserve = (self.store.max_in_flight / 4).clamp(1, 2);
+        let reserve = if self.store.max_in_flight > reserve {
+            reserve
+        } else {
+            0
+        };
         for r in reqs {
-            if slots == 0 {
+            if slots == 0 || (r.priority > 1 && slots <= reserve) {
                 break;
             }
             if self.store.pending.contains_key(&r.key) {
@@ -4046,6 +4055,7 @@ impl FirstLookApp {
                 m.tiles_missing == 0
                     && m.shown_plane.as_ref() == Some(&m.plane())
                     && m.stats.is_some()
+                    && (m.stats_current || m.color.limits == state::LimitsMode::Manual)
             }
             Pane::Scene(s) => {
                 s.loading.is_none() && s.data_key.as_deref() == Some(s.wanted_key().as_str())
@@ -4468,9 +4478,17 @@ impl FirstLookApp {
     pub(crate) fn set_cache_budget(&mut self, mb: usize) {
         self.settings.cache_mb = mb.clamp(64, 1 << 20);
         self.store.blocks.set_budget(self.settings.cache_mb << 20);
+        self.store
+            .set_tile_budget(tile_cache_bytes(self.settings.cache_mb));
         self.scene_cache
             .set_cap(scene_cache_bytes(self.settings.cache_mb));
     }
+}
+
+/// Memory for finished map tiles: a third of the cache limit, at least
+/// the old fixed 384 MB (playback reads ahead as far as a third of it).
+fn tile_cache_bytes(cache_mb: usize) -> usize {
+    ((cache_mb << 20) / 3).max(tilestore::TILE_CACHE_BYTES)
 }
 
 /// Memory for 3-D steps: half the cache limit, between 256 MB and the most
