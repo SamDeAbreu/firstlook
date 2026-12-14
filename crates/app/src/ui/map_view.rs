@@ -1359,6 +1359,7 @@ mod tests {
                     total: (TILE * TILE) as u64,
                 },
                 data: data.into(),
+                counts: None,
             })
         };
         let tiles: Vec<_> = (0..8).map(|k| tile(k, k as f32)).collect();

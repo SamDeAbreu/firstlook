@@ -838,8 +838,11 @@ mod tests {
         assert_eq!(state.cache.stats().hits, blocks.hits);
         assert_eq!(state.cache.stats().misses, blocks.misses);
         assert_eq!((coarse.w, coarse.h, coarse.factor), (18, 9, 2));
-        let want = (fine.data.0[0] + fine.data.0[1] + fine.data.0[36] + fine.data.0[37]) / 4.0;
-        assert!((coarse.data.0[0] - want).abs() < 1e-4);
+        let (f, c) = (fine.data.values().unwrap(), coarse.data.values().unwrap());
+        let want = (f[0] + f[1] + f[36] + f[37]) / 4.0;
+        // Level 1 travels as 16-bit codes over the tile's range.
+        let range = coarse.stats.max - coarse.stats.min;
+        assert!((c[0] - want).abs() <= range / 65534.0 + 1e-4);
         assert_eq!(coarse.stats.total, fine.stats.total);
         assert_eq!(state.tiles.stats().entries, 2);
         // New values (another radius): the dataset's tiles are dropped.
