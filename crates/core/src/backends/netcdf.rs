@@ -179,8 +179,10 @@ impl NetcdfSource {
         }
         let ds = h5.dataset(var, shape)?;
         let total = slab.num_elements()?;
-        let mut out = vec![T::default(); total];
-        match h5.read(&ds, slab, cancel, &mut out) {
+        // Read straight into the array's shared buffer: no second copy.
+        let mut out: Arc<[T]> = std::iter::repeat_n(T::default(), total).collect();
+        let buf = Arc::get_mut(&mut out).expect("a fresh buffer is unshared");
+        match h5.read(&ds, slab, cancel, buf) {
             Ok(true) => {
                 self.fast_reads
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -460,6 +462,13 @@ impl NetcdfSource {
 impl DataSource for NetcdfSource {
     fn location(&self) -> &Location {
         &self.location
+    }
+
+    fn cache_file(&self, _var: &str) -> Option<std::path::PathBuf> {
+        match &self.location {
+            Location::Local(p) => Some(p.clone()),
+            Location::Remote { .. } => None,
+        }
     }
 
     fn uid(&self) -> u64 {

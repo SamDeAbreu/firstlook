@@ -510,6 +510,8 @@ impl ServerOps for RemoteSource {
                 factor: t.factor,
                 data: t.data.values().map_err(Error::Other)?.into(),
                 stats: t.stats,
+                // Not sent: known anyway when no value is missing.
+                counts: None,
             }),
             _ => Err(Error::Other("unexpected reply".into())),
         }

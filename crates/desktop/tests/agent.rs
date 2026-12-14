@@ -31,6 +31,13 @@ fn connect(delay: bool) -> (Arc<Session>, Agent) {
 }
 
 fn connect_with(one_way: Option<Duration>) -> (Arc<Session>, Agent) {
+    // The agent keeps overview tiles in a cache of this run, not the user's.
+    static CACHE: std::sync::Once = std::sync::Once::new();
+    CACHE.call_once(|| {
+        let dir = std::env::temp_dir().join(format!("fl-agent-cache-{}", std::process::id()));
+        // SAFETY: set once, before the first agent is spawned.
+        unsafe { std::env::set_var("FIRSTLOOK_CACHE_DIR", dir) }
+    });
     let t = ChildTransport::spawn(
         env!("CARGO_BIN_EXE_firstlook"),
         &["agent".into(), "--stdio".into()],

@@ -49,9 +49,17 @@ The UI thread never blocks. Statistics and the automatic color range come from t
 |---|---|---|
 | `tiles::BlockCache` (core) | decoded chunk-aligned blocks (f32, NaN for missing) | 1 GiB default, `--cache-mb`, **Cache** menu; persisted |
 | `TileStore` (app) | finished tiles at every level | a third of the **Cache** setting, at least 384 MiB |
+| `tiles::TileCache` (agent) | tiles the agent built, for merging coarser ones | 256 MiB |
+| `diskcache::DiskCache` (native) | overview tiles (level ≥ 1) of local files, across runs | 2 GB, `FIRSTLOOK_DISK_CACHE_MB` |
 | `HeatmapRenderer` (render) | GPU textures of tiles drawn recently | 512 MiB |
 
 `tiles::block_shape` starts from the storage chunks, merges tiny chunks along the trailing dimensions, and splits huge ones, leading dimensions first. A block that spans several time steps serves all of them, which makes stepping and animation cheap. The block cache deduplicates concurrent loads: two tiles needing the same block wait for one read. The agent uses the same `get_tile`, so remote and local reads share the code. Only tiles cross the network.
+
+Blocks share the buffer the reader decoded into (no copies). A tile adds whole block rows element-wise (sums, valid counts, min/max lanes, branch-free so it vectorizes) and folds them into output cells once per output row.
+
+**Pyramid.** A tile at level L+1 is the NaN-weighted mean of four level-L tiles, so coarser tiles are merged from finer ones when those are cached instead of read again (a smaller pane, the globe, a second pane). Tiles with missing values carry per-cell valid counts (`tiles::Counts`, u16 up to level 7); a tile without any (every cell valid) needs none, since its counts follow from the geometry. `tiles::finer_cover` finds cached tiles covering a tile, up to three levels down, and `tiles::merge_finer` merges them with exact statistics. The app merges from its `TileStore` before starting a read (local or remote), and the agent from its own `TileCache` (`tiles::get_tile_cached`; dropped for a dataset when its derived variables or radius change), which also covers remote data with missing values, whose tiles reach the app without counts.
+
+**On-disk overview cache** (`core::diskcache`, native only). `tiles::build_tile` looks for a level ≥ 1 tile on disk, or merges it from finer tiles there, before building it from blocks, and writes what it builds. Keys: canonical path, size and modification time of the file (`DataSource::cache_file`; derived, remote and aggregated variables have none and are not cached), the variable and a hash of its metadata, the plane, level and tile. Entries are lossless (byte-shuffled LZ4 floats and counts, checksummed), written to a temporary file and renamed, deleted when broken, and pruned least recently used first (modification time, refreshed on use). The directory is `FIRSTLOOK_CACHE_DIR`, else the user's cache directory (`~/.cache/firstlook`, `~/Library/Caches/firstlook`, `%LOCALAPPDATA%\firstlook`); `FIRSTLOOK_NO_DISK_CACHE=1` turns it off. The app and the agent both use it.
 
 ## Panes
 

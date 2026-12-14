@@ -1813,6 +1813,7 @@ dependencies = [
  "libc",
  "libdeflater",
  "log",
+ "lz4_flex",
  "netcdf-sys",
  "parking_lot",
  "rustfft",

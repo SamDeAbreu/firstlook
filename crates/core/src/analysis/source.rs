@@ -2654,6 +2654,15 @@ impl DataSource for DerivedSource {
         self.base.location()
     }
 
+    fn cache_file(&self, var: &str) -> Option<std::path::PathBuf> {
+        // Derived values depend on definitions and settings: not cached.
+        if self.is_derived(var) {
+            None
+        } else {
+            self.base.cache_file(var)
+        }
+    }
+
     fn uid(&self) -> u64 {
         self.base.uid()
     }

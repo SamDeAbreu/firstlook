@@ -5,7 +5,9 @@
 
 use firstlook_core::CancelToken;
 use firstlook_core::cache::ByteLru;
-use firstlook_core::tiles::{BlockCache, Tile, TileKey, new_block_cache};
+use firstlook_core::tiles::{
+    BlockCache, PYRAMID_DEPTH, Tile, TileKey, finer_cover, new_block_cache,
+};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -35,6 +37,8 @@ pub struct TileRequest {
 
 pub struct TileStore {
     pub blocks: Arc<BlockCache>,
+    /// Overview tiles of local files kept on disk across runs (native).
+    pub disk: Option<Arc<firstlook_core::diskcache::DiskCache>>,
     tiles: ByteLru<TileKey, Arc<Tile>>,
     pub pending: HashMap<TileKey, PendingTile>,
     frame: u64,
@@ -53,6 +57,7 @@ impl TileStore {
     pub fn new(block_budget: usize) -> Self {
         TileStore {
             blocks: new_block_cache(block_budget),
+            disk: firstlook_core::diskcache::DiskCache::from_env(),
             tiles: ByteLru::new(TILE_CACHE_BYTES),
             pending: HashMap::new(),
             frame: 0,
@@ -70,6 +75,14 @@ impl TileStore {
 
     pub fn get(&mut self, k: &TileKey) -> Option<Arc<Tile>> {
         self.tiles.get(k)
+    }
+
+    /// Cached finer tiles that cover `k` (of a plane `nx × ny`), so it can
+    /// be merged from them instead of read: a coarser overview after a
+    /// pane shrinks, the globe after the map, a second pane.
+    pub fn finer_cover(&mut self, k: &TileKey, nx: usize, ny: usize) -> Option<Vec<Arc<Tile>>> {
+        let tiles = &mut self.tiles;
+        finer_cover(k, nx, ny, PYRAMID_DEPTH, &mut |c| tiles.get(c))
     }
 
     pub fn has(&self, k: &TileKey) -> bool {
@@ -222,4 +235,55 @@ pub fn gpu_id(k: &TileKey) -> u64 {
         .load(std::sync::atomic::Ordering::Relaxed)
         .hash(&mut h);
     h.finish() | 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use firstlook_core::DataSource;
+    use firstlook_core::source::MemSource;
+    use firstlook_core::tiles::{PlaneKey, get_tile, merge_finer};
+
+    #[test]
+    fn a_coarser_tile_is_merged_from_finer_tiles_here() {
+        let (nx, ny) = (300, 200);
+        let v: Vec<f64> = (0..nx * ny).map(|i| (i % 7) as f64).collect();
+        let src = MemSource::new("m", vec![("v", vec![("y", ny), ("x", nx)], vec![], v)]);
+        let meta = src.metadata();
+        let var = meta.variable("/v").unwrap();
+        let key = |level, tx| TileKey {
+            plane: PlaneKey {
+                source: src.uid(),
+                var: "/v".into(),
+                x_dim: 1,
+                y_dim: 0,
+                fixed: vec![0, 0],
+            },
+            level,
+            tx,
+            ty: 0,
+        };
+        let mut store = TileStore::new(16 << 20);
+        let cancel = CancelToken::new();
+        let blocks = store.blocks.clone();
+        let build = |k: &TileKey| get_tile(&src, &blocks, var, k, &cancel).unwrap();
+        let first = build(&key(0, 0));
+        store.insert(first, 0.0, 0);
+        // One of the two level-0 tiles is missing: nothing to merge yet.
+        assert!(store.finer_cover(&key(1, 0), nx, ny).is_none());
+        let second = build(&key(0, 1));
+        store.insert(second, 0.0, 0);
+        let parts = store.finer_cover(&key(1, 0), nx, ny).expect("covered");
+        let merged = merge_finer(&key(1, 0), nx, ny, &parts);
+        let direct = build(&key(1, 0));
+        assert_eq!(merged.data.len(), direct.data.len());
+        assert!(
+            merged
+                .data
+                .iter()
+                .zip(direct.data.iter())
+                .all(|(a, b)| (a - b).abs() < 1e-6)
+        );
+        assert_eq!(merged.stats, direct.stats);
+    }
 }

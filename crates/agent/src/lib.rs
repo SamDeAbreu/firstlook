@@ -9,9 +9,12 @@ pub mod web;
 
 use firstlook_core::analysis::{DerivedSource, Resolver};
 use firstlook_core::coords::read_decoded_f32;
+use firstlook_core::diskcache::DiskCache;
 use firstlook_core::open::open_path;
 use firstlook_core::series::{area_mean_series, point_series};
-use firstlook_core::tiles::{BlockCache, get_tile, new_block_cache};
+use firstlook_core::tiles::{
+    BlockCache, TileCache, get_tile_cached, new_block_cache, new_tile_cache,
+};
 use firstlook_core::{CancelToken, Error, SharedSource, Stats};
 use firstlook_protocol::{
     Body, DirEntry, Envelope, ErrorKind, FIRSTLOOK_VERSION, Floats, FrameError, Handle, MAX_FRAME,
@@ -169,8 +172,16 @@ struct State {
     sources: Mutex<HashMap<Handle, SharedSource>>,
     next: Mutex<Handle>,
     cache: Arc<BlockCache>,
+    /// Tiles built here: coarser levels are merged from them.
+    tiles: Arc<TileCache>,
+    /// Overview tiles kept on disk across runs.
+    disk: Option<Arc<DiskCache>>,
     running: Mutex<HashMap<u64, CancelToken>>,
 }
+
+/// Tiles the agent keeps, so a coarser overview (a smaller pane, the globe)
+/// is merged from finer tiles instead of decoded again.
+const TILE_CACHE_BYTES: usize = 256 << 20;
 
 fn err(kind: ErrorKind, message: impl Into<String>) -> Response {
     Response::Error {
@@ -222,10 +233,27 @@ impl State {
     }
 
     fn handle(&self, req: Request, cancel: &CancelToken) -> Response {
-        match self.handle_inner(req, cancel) {
+        // Requests that change values: cached tiles of that dataset go,
+        // before (so none is merged from) and after (none built meanwhile).
+        let changes = match &req {
+            Request::Define { handle, .. }
+            | Request::Undefine { handle, .. }
+            | Request::SetRadius { handle, .. }
+            | Request::Redefine { handle, .. } => self.source(*handle).ok().map(|s| s.uid()),
+            _ => None,
+        };
+        let forget = || {
+            if let Some(uid) = changes {
+                self.tiles.retain(|k| k.plane.source != uid);
+            }
+        };
+        forget();
+        let r = match self.handle_inner(req, cancel) {
             Ok(r) => r,
             Err(f) => f.into(),
-        }
+        };
+        forget();
+        r
     }
 
     /// `path` (with `~` expanded) if this agent may read it.
@@ -271,6 +299,7 @@ impl State {
                 if let Some(src) = self.sources.lock().remove(&handle) {
                     let uid = src.uid();
                     self.cache.retain(|k| k.source != uid);
+                    self.tiles.retain(|k| k.plane.source != uid);
                 }
                 Response::Closed
             }
@@ -315,7 +344,16 @@ impl State {
                 let src = self.source(handle)?;
                 let v = self.var(&src, &var)?;
                 key.plane.source = src.uid();
-                let t = get_tile(src.as_ref(), &self.cache, &v, &key, cancel).map_err(from_core)?;
+                let t = get_tile_cached(
+                    src.as_ref(),
+                    &self.cache,
+                    &self.tiles,
+                    &v,
+                    &key,
+                    cancel,
+                    self.disk.as_deref(),
+                )
+                .map_err(from_core)?;
                 // Above full resolution the values are means shown as
                 // colour: 16 bits over the tile's range is plenty. The
                 // stats stay those of the exact values.
@@ -541,6 +579,8 @@ pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(
             .cache
             .clone()
             .unwrap_or_else(|| new_block_cache(cfg.cache_bytes)),
+        tiles: new_tile_cache(TILE_CACHE_BYTES),
+        disk: DiskCache::from_env(),
         running: Mutex::new(HashMap::new()),
     });
 
@@ -748,5 +788,68 @@ mod tests {
         assert!(roots.allow(&outside.join("tas_*.nc")).is_none());
         assert!(roots.allow(&inside.join("../out/*.nc")).is_none());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn coarser_tiles_merge_from_cached_ones_until_values_change() {
+        use firstlook_core::tiles::{PlaneKey, TileKey};
+        let state = State {
+            roots: None,
+            sources: Mutex::new(HashMap::new()),
+            next: Mutex::new(0),
+            cache: new_block_cache(64 << 20),
+            tiles: new_tile_cache(64 << 20),
+            disk: None,
+            running: Mutex::new(HashMap::new()),
+        };
+        let cancel = CancelToken::new();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/cf_basic.nc");
+        let Response::Opened { handle, .. } = state.handle(
+            Request::Open {
+                path: path.to_string_lossy().into_owned(),
+            },
+            &cancel,
+        ) else {
+            panic!("open failed");
+        };
+        let tile = |level| {
+            let key = TileKey {
+                plane: PlaneKey {
+                    source: 0,
+                    var: "/sst".into(),
+                    x_dim: 2,
+                    y_dim: 1,
+                    fixed: vec![1, 0, 0],
+                },
+                level,
+                tx: 0,
+                ty: 0,
+            };
+            let var = "/sst".to_string();
+            match state.handle(Request::Tile { handle, var, key }, &cancel) {
+                Response::Tile(t) => t,
+                _ => panic!("no tile"),
+            }
+        };
+        let fine = tile(0);
+        let blocks = state.cache.stats();
+        let coarse = tile(1);
+        // Merged from the cached level-0 tile: no block was asked for.
+        assert_eq!(state.cache.stats().hits, blocks.hits);
+        assert_eq!(state.cache.stats().misses, blocks.misses);
+        assert_eq!((coarse.w, coarse.h, coarse.factor), (18, 9, 2));
+        let want = (fine.data.0[0] + fine.data.0[1] + fine.data.0[36] + fine.data.0[37]) / 4.0;
+        assert!((coarse.data.0[0] - want).abs() < 1e-4);
+        assert_eq!(coarse.stats.total, fine.stats.total);
+        assert_eq!(state.tiles.stats().entries, 2);
+        // New values (another radius): the dataset's tiles are dropped.
+        state.handle(
+            Request::SetRadius {
+                handle,
+                radius: 6.0e6,
+            },
+            &cancel,
+        );
+        assert_eq!(state.tiles.stats().entries, 0);
     }
 }
