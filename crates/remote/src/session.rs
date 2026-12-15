@@ -195,8 +195,19 @@ impl Session {
     /// Send a request and wait for its response. Cancelling `cancel` sends
     /// a Cancel to the agent and returns `Error::Cancelled` at once.
     pub fn call(&self, req: Request, cancel: &CancelToken) -> Result<Response> {
+        self.call_progress(req, cancel, &|_| {})
+    }
+
+    /// Like [`Session::call`], for a request the agent reports progress on
+    /// (`Response::Progress` replies before the answer).
+    pub fn call_progress(
+        &self,
+        req: Request,
+        cancel: &CancelToken,
+        progress: &dyn Fn(f32),
+    ) -> Result<Response> {
         let (id, rx) = self.start_call(req)?;
-        self.wait(id, &rx, cancel)
+        self.wait_progress(id, &rx, cancel, progress)
     }
 
     /// Send every request, keeping at most `in_flight` waiting at a time
@@ -266,8 +277,19 @@ impl Session {
         rx: &Receiver<std::result::Result<Response, String>>,
         cancel: &CancelToken,
     ) -> Result<Response> {
+        self.wait_progress(id, rx, cancel, &|_| {})
+    }
+
+    fn wait_progress(
+        &self,
+        id: u64,
+        rx: &Receiver<std::result::Result<Response, String>>,
+        cancel: &CancelToken,
+        progress: &dyn Fn(f32),
+    ) -> Result<Response> {
         loop {
             match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(Ok(Response::Progress(f))) => progress(f),
                 Ok(Ok(Response::Error { kind, message })) => {
                     return Err(remote_error(kind, message));
                 }
@@ -328,10 +350,18 @@ fn reader_loop(mut reader: Box<dyn Read + Send>, session: std::sync::Weak<Sessio
             }
             Ok((Ok(env), n)) => {
                 s.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
-                if let Body::Response(resp) = env.body
-                    && let Some(w) = s.pending.lock().remove(&env.id)
-                {
-                    let _ = w.send(Ok(resp));
+                if let Body::Response(resp) = env.body {
+                    // Progress leaves the request waiting for its answer.
+                    let mut pending = s.pending.lock();
+                    let w = if matches!(resp, Response::Progress(_)) {
+                        pending.get(&env.id).cloned()
+                    } else {
+                        pending.remove(&env.id)
+                    };
+                    drop(pending);
+                    if let Some(w) = w {
+                        let _ = w.send(Ok(resp));
+                    }
                 }
             }
             Err(e) => {
