@@ -151,6 +151,30 @@ impl Decoder {
         let hi = self.valid_max.map(|x| x as f32);
         let big = (NC_FILL_FLOAT * 0.999_999) as f32;
         let unsigned = self.unsigned_bits.map(|b| 2f64.powi(b as i32) as f32);
+        if unsigned.is_none() && scale == 1.0 && offset == 0.0 && missing32.len() <= 1 {
+            // Masking only (the common case): one branch-free pass the
+            // compiler vectorizes. NaN fails both range tests.
+            let lo = lo.unwrap_or(f32::NEG_INFINITY);
+            let hi = hi.unwrap_or(f32::INFINITY);
+            let mask_big = self.mask_default_fill;
+            let m = missing32.first().copied();
+            let ok = |r: f32| r >= lo && r <= hi && !(mask_big && r.abs() >= big);
+            match m {
+                Some(m) => {
+                    for x in data.iter_mut() {
+                        let r = *x;
+                        *x = if ok(r) && r != m { r } else { f32::NAN };
+                    }
+                }
+                None => {
+                    for x in data.iter_mut() {
+                        let r = *x;
+                        *x = if ok(r) { r } else { f32::NAN };
+                    }
+                }
+            }
+            return;
+        }
         for x in data.iter_mut() {
             let mut r = *x;
             if let Some(wrap) = unsigned
@@ -196,6 +220,54 @@ fn to_unsigned(raw: f64, bits: u32) -> f64 {
 mod tests {
     use super::*;
     use crate::model::{Attribute, Dimension, Storage};
+
+    #[test]
+    fn masking_fast_path_matches_the_general_one() {
+        let vals: Vec<f32> = vec![
+            1.0,
+            -3.0,
+            f32::NAN,
+            -999.0,
+            1e30,
+            -1e37,
+            9.97e36,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            50.0,
+            0.0,
+            -0.0,
+        ];
+        for missing in [vec![], vec![-999.0]] {
+            for (lo, hi) in [(None, None), (Some(-5.0), Some(40.0)), (Some(0.0), None)] {
+                for mask_default_fill in [false, true] {
+                    let d = Decoder {
+                        scale: None,
+                        offset: None,
+                        missing: missing.clone(),
+                        valid_min: lo,
+                        valid_max: hi,
+                        unsigned_bits: None,
+                        mask_default_fill,
+                    };
+                    let mut fast = vals.clone();
+                    d.apply_f32(&mut fast);
+                    let big = (NC_FILL_FLOAT * 0.999_999) as f32;
+                    for (x, &r) in fast.iter().zip(&vals) {
+                        let gone = r.is_nan()
+                            || missing.iter().any(|&m| m as f32 == r)
+                            || lo.is_some_and(|lo| r < lo as f32)
+                            || hi.is_some_and(|hi| r > hi as f32)
+                            || (mask_default_fill && r.abs() >= big);
+                        if gone {
+                            assert!(x.is_nan(), "{r} kept as {x}");
+                        } else {
+                            assert_eq!(x.to_bits(), r.to_bits(), "{r} became {x}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     fn var(dtype: DType, attrs: Vec<(&str, AttrValue)>) -> Variable {
         Variable {

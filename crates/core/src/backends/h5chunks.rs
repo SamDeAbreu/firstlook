@@ -454,6 +454,54 @@ impl Bytes<'_> {
     }
 }
 
+impl Bytes<'_> {
+    /// Elements `i0 .. i0 + dst.len()` into `dst`, with the element type
+    /// and layout decided once for the run.
+    fn run<T: OutElem>(&self, i0: usize, dst: &mut [T], el: Elem) {
+        let n = dst.len();
+        macro_rules! go {
+            ($t:ty, $w:literal, $from:ident, $as:ty) => {{
+                let conv = |b: [u8; $w]| -> T {
+                    let v = if el.big_endian {
+                        <$t>::from_be_bytes(b)
+                    } else {
+                        <$t>::from_le_bytes(b)
+                    };
+                    T::$from(v as $as)
+                };
+                match self.shuffled {
+                    None => {
+                        let src = &self.bytes[i0 * $w..(i0 + n) * $w];
+                        for (d, c) in dst.iter_mut().zip(src.chunks_exact($w)) {
+                            *d = conv(c.try_into().unwrap());
+                        }
+                    }
+                    Some(stride) => {
+                        let planes: [&[u8]; $w] = std::array::from_fn(|k| {
+                            &self.bytes[k * stride + i0..k * stride + i0 + n]
+                        });
+                        for (j, d) in dst.iter_mut().enumerate() {
+                            *d = conv(std::array::from_fn(|k| planes[k][j]));
+                        }
+                    }
+                }
+            }};
+        }
+        match (el.kind, el.size) {
+            (Kind::Float, 4) => go!(f32, 4, from_f32, f32),
+            (Kind::Float, _) => go!(f64, 8, from_f64, f64),
+            (Kind::Int, 1) => go!(i8, 1, from_i64, i64),
+            (Kind::Int, 2) => go!(i16, 2, from_i64, i64),
+            (Kind::Int, 4) => go!(i32, 4, from_i64, i64),
+            (Kind::Int, _) => go!(i64, 8, from_i64, i64),
+            (Kind::UInt, 1) => go!(u8, 1, from_u64, u64),
+            (Kind::UInt, 2) => go!(u16, 2, from_u64, u64),
+            (Kind::UInt, 4) => go!(u32, 4, from_u64, u64),
+            (Kind::UInt, _) => go!(u64, 8, from_u64, u64),
+        }
+    }
+}
+
 /// One chunk to decode.
 struct Job {
     /// Index into each dimension's chunk list.
@@ -500,14 +548,26 @@ fn scatter<T: OutElem>(
             let local = slab.0[d].source_index(k[d]) - ranges[d].0 * ds.chunk[d];
             c += local * chunk_strides[d];
         }
-        for kl in k0_l..k1_l {
-            let local = dl.source_index(kl) - base_l;
-            let v = match &data {
-                Some(b) => b.element(c + local, el),
-                None => fill,
-            };
-            // SAFETY: (o + kl) < out.len(): k is within the slab's counts.
-            unsafe { *out.0.add(o + kl * out_strides[last]) = v };
+        if dl.stride == 1 {
+            // A contiguous run in both the chunk and the output.
+            let l0 = dl.source_index(k0_l) - base_l;
+            // SAFETY: as below; the run [k0_l, k1_l) is within the slab and
+            // the last dimension's output stride is 1.
+            let dst = unsafe { std::slice::from_raw_parts_mut(out.0.add(o + k0_l), k1_l - k0_l) };
+            match &data {
+                Some(b) => b.run(c + l0, dst, el),
+                None => dst.fill(fill),
+            }
+        } else {
+            for kl in k0_l..k1_l {
+                let local = dl.source_index(kl) - base_l;
+                let v = match &data {
+                    Some(b) => b.element(c + local, el),
+                    None => fill,
+                };
+                // SAFETY: (o + kl) < out.len(): k is within the slab's counts.
+                unsafe { *out.0.add(o + kl * out_strides[last]) = v };
+            }
         }
         // Advance the odometer over dims 0..last.
         let mut d = last;

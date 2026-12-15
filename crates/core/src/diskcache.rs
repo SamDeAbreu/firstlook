@@ -104,7 +104,7 @@ impl DiskCache {
     /// The key prefix of `var`'s tiles, if its values come from a local
     /// file that can be identified.
     pub fn identity(&self, src: &dyn DataSource, var: &Variable) -> Option<Identity> {
-        let file = src.cache_file(&var.path)?;
+        let (file, extra) = src.cache_identity(&var.path)?;
         let file = std::fs::canonicalize(file).ok()?;
         let meta = std::fs::metadata(&file).ok()?;
         let mtime = meta
@@ -114,11 +114,16 @@ impl DiskCache {
             .ok()?
             .as_nanos();
         Some(Identity(format!(
-            "{}\n{}\n{mtime}\n{}\n{:016x}",
+            "{}\n{}\n{mtime}\n{}\n{:016x}{}",
             file.display(),
             meta.len(),
             var.path,
-            fnv(format!("{var:?}").as_bytes(), FNV_OFFSET)
+            fnv(format!("{var:?}").as_bytes(), FNV_OFFSET),
+            if extra.is_empty() {
+                String::new()
+            } else {
+                format!("\n{extra}")
+            }
         )))
     }
 
@@ -583,6 +588,53 @@ mod tests {
             crate::source::MemSource::new("m", vec![("v", vec![("x", 2)], vec![], vec![1.0, 2.0])]);
         let mvar = mem.metadata().variable("/v").unwrap().clone();
         assert!(disk.identity(&mem, &mvar).is_none());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn derived_variables_are_cached_under_their_definition() {
+        use crate::analysis::{DerivedSource, DerivedSpec, Op};
+        let (file, dir) = setup("derived");
+        let disk = DiskCache::new(&dir, 1 << 30);
+        let cancel = CancelToken::new();
+        let blocks = new_block_cache(1 << 24);
+        let src = DerivedSource::new(crate::open::open_path(&file).unwrap(), blocks.clone(), None);
+        let expr = |e: &str| DerivedSpec {
+            name: "twice".into(),
+            op: Op::Expr {
+                src: e.into(),
+                units: None,
+                align: vec![],
+                accuracy: 2,
+                axes: Default::default(),
+            },
+        };
+        let v = src.define(&expr("sst * 2")).unwrap();
+        let id = disk.identity(&src, &v).unwrap();
+        // Same definition, same identity; file variables keep theirs.
+        assert_eq!(disk.identity(&src, &v).unwrap(), id);
+        let sst = src.metadata().variable("/sst").unwrap().clone();
+        let plain = disk.identity(&src, &sst).unwrap();
+        assert_ne!(plain, id);
+        assert_eq!(
+            plain,
+            disk.identity(crate::open::open_path(&file).unwrap().as_ref(), &sst)
+                .unwrap()
+        );
+
+        let mut k = key(&src, 1, 1);
+        k.plane.var = v.path.clone();
+        let built = build_tile(&src, &blocks, &v, &k, &cancel, Some(&disk)).unwrap();
+        let loaded = disk.load(&id, &k).unwrap();
+        assert_eq!(loaded.data.len(), built.data.len());
+
+        // Another definition or planet radius: another identity.
+        let (v2, _) = src.redefine(&v.path, &expr("sst * 3")).unwrap();
+        let id2 = disk.identity(&src, &v2).unwrap();
+        assert_ne!(id, id2);
+        assert!(disk.load(&id2, &k).is_none());
+        src.set_radius(1.0e6).unwrap();
+        assert_ne!(disk.identity(&src, &v2).unwrap(), id2);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 

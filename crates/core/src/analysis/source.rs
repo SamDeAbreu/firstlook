@@ -391,6 +391,75 @@ impl DerivedSource {
         meta
     }
 
+    /// The persistent-cache identity of derived variable `path`: the base
+    /// file plus every definition up to and including this one (a
+    /// redefinition re-defines everything after it, so these are all it
+    /// can depend on), the planet radius, and the size and modification
+    /// time of any other file they read. `None` when the base is not one
+    /// local file or another file cannot be checked.
+    fn derived_identity(&self, path: &str) -> Option<(std::path::PathBuf, String)> {
+        let (file, base_extra) = self.base.cache_identity(path)?;
+        let (defs, exprs) = {
+            let st = self.state.read();
+            let seq = st.derived.get(path)?.seq;
+            let mut defs: Vec<(&String, &Arc<Derived>)> =
+                st.derived.iter().filter(|(_, d)| d.seq <= seq).collect();
+            defs.sort_by_key(|(_, d)| d.seq);
+            let exprs: Vec<String> = defs.iter().map(|(n, _)| (*n).clone()).collect();
+            let defs = serde_json::to_string(
+                &defs
+                    .iter()
+                    .map(|(n, d)| (n, &d.spec, d.hidden))
+                    .collect::<Vec<_>>(),
+            )
+            .ok()?;
+            (defs, exprs)
+        };
+        // Other files read: inputs of operators and leaves of expressions.
+        let mut files = std::collections::BTreeSet::new();
+        fn walk(v: &serde_json::Value, out: &mut std::collections::BTreeSet<String>) {
+            match v {
+                serde_json::Value::Object(m) => {
+                    for (k, x) in m {
+                        if let ("file", serde_json::Value::String(f)) = (k.as_str(), x) {
+                            out.insert(f.clone());
+                        }
+                        walk(x, out);
+                    }
+                }
+                serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+                _ => {}
+            }
+        }
+        walk(&serde_json::from_str(&defs).ok()?, &mut files);
+        for n in &exprs {
+            if let Some(p) = self.prepared(n) {
+                files.extend(p.c.leaves.iter().filter_map(|l| l.file.clone()));
+            }
+        }
+        let mut others = String::new();
+        for f in &files {
+            let src = self.other(f).ok()?;
+            let var = src.metadata().all_variables().next()?.path.clone();
+            let (p, _) = src.cache_identity(&var)?;
+            let m = std::fs::metadata(&p).ok()?;
+            let t = m
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos();
+            others.push_str(&format!("\n{f} {} {} {t}", p.display(), m.len()));
+        }
+        Some((
+            file,
+            format!(
+                "derived {:016x}{base_extra}\n{defs}{others}",
+                self.radius().to_bits()
+            ),
+        ))
+    }
+
     fn other(&self, file: &str) -> Result<SharedSource> {
         if let Some(s) = self.others.lock().get(file) {
             return Ok(s.clone());
@@ -2486,7 +2555,7 @@ impl DerivedSource {
         for (l, m) in p.c.leaves.iter().zip(&p.maps) {
             vals.push(self.leaf_values(l, m, &ridx, &shape, cancel)?);
         }
-        Ok(expr::eval(&p.c.ir, &vals, n))
+        Ok(expr::eval(&p.c.ir, vals, n))
     }
 
     /// A leaf's values at every point of the result's region (broadcast,
@@ -2534,6 +2603,15 @@ impl DerivedSource {
                 gather(src.as_ref(), &self.cache, &var, &lists, cancel)?
             }
         };
+        // The leaf on the result's grid, dimension for dimension: as read.
+        if maps.len() == shape.len()
+            && maps
+                .iter()
+                .enumerate()
+                .all(|(j, m)| matches!(m, Map::Direct(r) if *r == j))
+        {
+            return Ok(data);
+        }
         let rank = lists.len();
         let mut lstride = vec![1usize; rank];
         for j in (0..rank.saturating_sub(1)).rev() {
@@ -2660,6 +2738,14 @@ impl DataSource for DerivedSource {
             None
         } else {
             self.base.cache_file(var)
+        }
+    }
+
+    fn cache_identity(&self, var: &str) -> Option<(std::path::PathBuf, String)> {
+        if self.is_derived(var) {
+            self.derived_identity(var)
+        } else {
+            self.base.cache_identity(var)
         }
     }
 
@@ -2974,8 +3060,13 @@ fn real_indices(g: &[AxisGeom], region: &Region) -> Result<Vec<Vec<usize>>> {
 fn scale_along(vals: &mut [f64], shape: &[usize], dim: usize, f: &[f64]) {
     let inner: usize = shape[dim + 1..].iter().product();
     let len = shape[dim];
-    for (k, x) in vals.iter_mut().enumerate() {
-        *x *= f[(k / inner) % len];
+    if vals.is_empty() || inner == 0 || len == 0 {
+        return;
+    }
+    for block in vals.chunks_mut(inner * len) {
+        for (row, s) in block.chunks_mut(inner).zip(f) {
+            row.iter_mut().for_each(|x| *x *= s);
+        }
     }
 }
 
@@ -2985,6 +3076,17 @@ fn select_along(vals: &[f64], shape: &[usize], dim: usize, picks: &[usize]) -> V
     let len = shape[dim];
     let outer: usize = shape[..dim].iter().product();
     let mut out = Vec::with_capacity(outer * picks.len() * inner);
+    if let Some(&p0) = picks.first()
+        && picks.windows(2).all(|w| w[1] == w[0] + 1)
+    {
+        // One run per outer index.
+        let run = picks.len() * inner;
+        for o in 0..outer {
+            let s = (o * len + p0) * inner;
+            out.extend_from_slice(&vals[s..s + run]);
+        }
+        return out;
+    }
     for o in 0..outer {
         for &p in picks {
             let s = (o * len + p) * inner;
@@ -3000,18 +3102,27 @@ fn mean_along(vals: &[f64], shape: &[usize], dim: usize) -> Vec<f64> {
     let len = shape[dim];
     let outer: usize = shape[..dim].iter().product();
     let mut out = vec![f64::NAN; outer * inner];
-    for o in 0..outer {
-        for j in 0..inner {
-            let (mut s, mut n) = (0.0, 0usize);
-            for i in 0..len {
-                let v = vals[(o * len + i) * inner + j];
-                if !v.is_nan() {
-                    s += v;
-                    n += 1;
-                }
+    if inner == 0 {
+        return out;
+    }
+    // Row by row (contiguous), adding in the same order per cell. The sums
+    // start at +0, so adding 0 for a missing value changes nothing.
+    let mut sum = vec![0.0f64; inner];
+    let mut cnt = vec![0u32; inner];
+    for (o, dst) in out.chunks_mut(inner).enumerate() {
+        sum.fill(0.0);
+        cnt.fill(0);
+        for i in 0..len {
+            let row = &vals[(o * len + i) * inner..(o * len + i + 1) * inner];
+            for ((s, c), &v) in sum.iter_mut().zip(cnt.iter_mut()).zip(row) {
+                let ok = !v.is_nan();
+                *s += if ok { v } else { 0.0 };
+                *c += ok as u32;
             }
-            if n > 0 {
-                out[o * inner + j] = s / n as f64;
+        }
+        for ((d, &s), &c) in dst.iter_mut().zip(&sum).zip(&cnt) {
+            if c > 0 {
+                *d = s / c as f64;
             }
         }
     }
@@ -3118,14 +3229,16 @@ impl Accum {
 fn broadcast_sub(vals: &[f64], shape: &[usize], dim: usize, mean: &[f64]) -> Vec<f64> {
     let inner: usize = shape[dim + 1..].iter().product();
     let len = shape[dim];
-    vals.iter()
-        .enumerate()
-        .map(|(k, v)| {
-            let o = k / (len * inner);
-            let j = k % inner;
-            v - mean[o * inner + j]
-        })
-        .collect()
+    let mut out = vals.to_vec();
+    if inner == 0 || len == 0 {
+        return out;
+    }
+    for (blk, m) in out.chunks_mut(len * inner).zip(mean.chunks(inner)) {
+        for row in blk.chunks_mut(inner) {
+            row.iter_mut().zip(m).for_each(|(x, &m)| *x -= m);
+        }
+    }
+    out
 }
 
 /// Per dimension: (block index, [(output position, offset in block)]).
@@ -3169,6 +3282,15 @@ fn gather(
     for d in (0..rank - 1).rev() {
         ostride[d] = ostride[d + 1] * shape[d + 1];
     }
+    // Per block along the last dimension: whether its positions are one
+    // run in both the output and the block (the usual case), to copy as such.
+    let contiguous: Vec<bool> = groups[rank - 1]
+        .iter()
+        .map(|(_, l)| {
+            l.windows(2)
+                .all(|w| w[1].0 == w[0].0 + 1 && w[1].1 == w[0].1 + 1)
+        })
+        .collect();
     let mut gi = vec![0usize; rank];
     loop {
         cancel.check()?;
@@ -3187,8 +3309,18 @@ fn gather(
                 o += op * ostride[d];
                 b += bp * bstride[d];
             }
-            for &(op, bp) in lists[rank - 1] {
-                out[o + op] = block.data[b + bp] as f64;
+            let last = lists[rank - 1];
+            let (op0, bp0) = last[0];
+            let run = last.len();
+            if contiguous[gi[rank - 1]] {
+                out[o + op0..o + op0 + run]
+                    .iter_mut()
+                    .zip(&block.data[b + bp0..b + bp0 + run])
+                    .for_each(|(d, &v)| *d = v as f64);
+            } else {
+                for &(op, bp) in last {
+                    out[o + op] = block.data[b + bp] as f64;
+                }
             }
             let mut d = rank - 1;
             loop {

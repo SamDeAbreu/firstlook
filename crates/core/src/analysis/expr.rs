@@ -999,48 +999,123 @@ enum Val {
 }
 
 /// Evaluate `ir` over `n` elements; `leaves[i]` has all `n` values of leaf
-/// `i` (already broadcast and aligned).
-pub fn eval(ir: &Ir, leaves: &[Vec<f64>], n: usize) -> Vec<f64> {
-    match eval_val(ir, leaves) {
+/// `i`. Leaves used once are consumed, not copied.
+pub fn eval(ir: &Ir, mut leaves: Vec<Vec<f64>>, n: usize) -> Vec<f64> {
+    let mut uses = vec![0usize; leaves.len()];
+    count_uses(ir, &mut uses);
+    match eval_val(ir, &mut leaves, &mut uses) {
         Val::Scalar(x) => vec![x; n],
         Val::Arr(v) => v,
     }
 }
 
-fn eval_val(ir: &Ir, leaves: &[Vec<f64>]) -> Val {
+fn count_uses(ir: &Ir, uses: &mut [usize]) {
+    match ir {
+        Ir::Num(_) => {}
+        Ir::Leaf(i) => uses[*i] += 1,
+        Ir::Call(_, args) => args.iter().for_each(|a| count_uses(a, uses)),
+    }
+}
+
+/// Arithmetic `f` with one array operand and a scalar on the given side,
+/// in place.
+fn binary_scalar(f: F, mut a: Vec<f64>, s: f64, scalar_first: bool) -> Vec<f64> {
+    match (f, scalar_first) {
+        (F::Add, _) => a.iter_mut().for_each(|x| *x += s),
+        (F::Mul, _) => a.iter_mut().for_each(|x| *x *= s),
+        (F::Sub, false) => a.iter_mut().for_each(|x| *x -= s),
+        (F::Sub, true) => a.iter_mut().for_each(|x| *x = s - *x),
+        (F::Div, false) => a.iter_mut().for_each(|x| *x /= s),
+        (F::Div, true) => a.iter_mut().for_each(|x| *x = s / *x),
+        _ => unreachable!("arithmetic only"),
+    }
+    a
+}
+
+fn binary_arrays(f: F, mut a: Vec<f64>, b: &[f64]) -> Vec<f64> {
+    let z = a.iter_mut().zip(b);
+    match f {
+        F::Add => z.for_each(|(x, y)| *x += y),
+        F::Sub => z.for_each(|(x, y)| *x -= y),
+        F::Mul => z.for_each(|(x, y)| *x *= y),
+        F::Div => z.for_each(|(x, y)| *x /= y),
+        _ => unreachable!("arithmetic only"),
+    }
+    a
+}
+
+fn eval_val(ir: &Ir, leaves: &mut [Vec<f64>], uses: &mut [usize]) -> Val {
     match ir {
         Ir::Num(x) => Val::Scalar(*x),
-        Ir::Leaf(i) => Val::Arr(leaves[*i].clone()),
+        Ir::Leaf(i) => {
+            uses[*i] -= 1;
+            Val::Arr(if uses[*i] == 0 {
+                std::mem::take(&mut leaves[*i])
+            } else {
+                leaves[*i].clone()
+            })
+        }
         Ir::Call(f, args) => {
-            let vals: Vec<Val> = args.iter().map(|a| eval_val(a, leaves)).collect();
-            let n = vals.iter().find_map(|v| match v {
-                Val::Arr(a) => Some(a.len()),
-                Val::Scalar(_) => None,
-            });
-            let mut buf = vec![0.0; vals.len()];
-            match n {
-                None => {
-                    for (b, v) in buf.iter_mut().zip(&vals) {
-                        if let Val::Scalar(x) = v {
-                            *b = *x;
-                        }
+            let mut vals: Vec<Val> = args.iter().map(|a| eval_val(a, leaves, uses)).collect();
+            // Whole-array forms of the common operations.
+            if vals.len() == 1
+                && let Val::Arr(a) = &mut vals[0]
+            {
+                let mut a = std::mem::take(a);
+                let mut buf = [0.0];
+                a.iter_mut().for_each(|x| {
+                    buf[0] = *x;
+                    *x = apply(*f, &buf);
+                });
+                return Val::Arr(a);
+            }
+            if vals.len() == 2 && matches!(f, F::Add | F::Sub | F::Mul | F::Div) {
+                let (l, r) = vals.split_at_mut(1);
+                match (&mut l[0], &mut r[0]) {
+                    (Val::Arr(a), Val::Scalar(s)) => {
+                        return Val::Arr(binary_scalar(*f, std::mem::take(a), *s, false));
                     }
-                    Val::Scalar(apply(*f, &buf))
-                }
-                Some(n) => {
-                    let mut out = Vec::with_capacity(n);
-                    for k in 0..n {
-                        for (b, v) in buf.iter_mut().zip(&vals) {
-                            *b = match v {
-                                Val::Scalar(x) => *x,
-                                Val::Arr(a) => a[k],
-                            };
-                        }
-                        out.push(apply(*f, &buf));
+                    (Val::Scalar(s), Val::Arr(a)) => {
+                        return Val::Arr(binary_scalar(*f, std::mem::take(a), *s, true));
                     }
-                    Val::Arr(out)
+                    (Val::Arr(a), Val::Arr(b)) if a.len() == b.len() => {
+                        return Val::Arr(binary_arrays(*f, std::mem::take(a), b));
+                    }
+                    _ => {}
                 }
             }
+            eval_generic(*f, &vals)
+        }
+    }
+}
+
+fn eval_generic(f: F, vals: &[Val]) -> Val {
+    let n = vals.iter().find_map(|v| match v {
+        Val::Arr(a) => Some(a.len()),
+        Val::Scalar(_) => None,
+    });
+    let mut buf = vec![0.0; vals.len()];
+    match n {
+        None => {
+            for (b, v) in buf.iter_mut().zip(vals) {
+                if let Val::Scalar(x) = v {
+                    *b = *x;
+                }
+            }
+            Val::Scalar(apply(f, &buf))
+        }
+        Some(n) => {
+            let mut out = Vec::with_capacity(n);
+            for k in 0..n {
+                for (b, v) in buf.iter_mut().zip(vals) {
+                    *b = match v {
+                        Val::Scalar(x) => *x,
+                        Val::Arr(a) => a[k],
+                    };
+                }
+                out.push(apply(f, &buf));
+            }
+            Val::Arr(out)
         }
     }
 }
@@ -2511,7 +2586,7 @@ mod tests {
         let mut env = MetaEnv::new(&m, &|_| None);
         let c = compile("where(u > 0, -u**2, 2**-1) % 3", &mut env, &[]).unwrap();
         let u = vec![1.0, -2.0, f64::NAN];
-        let out = eval(&c.ir, &[u], 3);
+        let out = eval(&c.ir, vec![u], 3);
         assert_eq!(out[0], (-1.0f64).rem_euclid(3.0));
         assert_eq!(out[1], 0.5);
         assert!(out[2].is_nan());

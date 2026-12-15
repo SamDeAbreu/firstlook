@@ -16,6 +16,8 @@ serde.workspace = true
 thiserror.workspace = true
 log.workspace = true
 parking_lot.workspace = true
+# Fingerprints of derived-variable definitions for the disk cache.
+serde_json.workspace = true
 rustfft = { version = "6.2", default-features = false }
 # The on-disk overview cache (pure Rust; unused in the browser).
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
@@ -33,5 +35,3 @@ ruzstd = { version = "0.9", optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-[dev-dependencies]
-serde_json.workspace = true

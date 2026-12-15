@@ -214,6 +214,14 @@ pub trait DataSource: Send + Sync {
         None
     }
 
+    /// What a persistent cache keys `var`'s values on: a local file whose
+    /// size and modification time are checked, plus text describing
+    /// anything else the values depend on (a derived variable's
+    /// definition). `None` means the values must not be cached.
+    fn cache_identity(&self, var: &str) -> Option<(std::path::PathBuf, String)> {
+        self.cache_file(var).map(|f| (f, String::new()))
+    }
+
     /// Whether the data lives on another machine (for UI badges).
     fn is_remote(&self) -> bool {
         matches!(self.location(), Location::Remote { .. })

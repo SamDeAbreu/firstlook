@@ -163,6 +163,32 @@ On a slower link, overview time grows with the bytes. Animation hides latency by
 
 Decoding a block also lost two copies of its data (into the shared array, then back into the block). Writing the overview to disk costs a few milliseconds per tile, within the noise of building it.
 
+## Derived variables and decoding
+
+`cargo run --release -p firstlook-core --example derivtime FILE VAR LEVEL` times the overview of a variable and of several derived variables from it. The file is in the OS page cache, and each run starts with a fresh block cache (best of 3, 4 workers). The file is a global 0.1° field (3600 × 1801, 600 × 600 chunks, deflate level 1), on the 4-core container (±10%):
+
+| Level 0 (full resolution, 120 tiles) | Before | After |
+|---|---|---|
+| The variable | 50.7 ms | 21.6–26.4 ms |
+| ∂/∂x (operator) | 157 ms | 62–69 ms |
+| `ddx(sst)` (expression) | 210 ms | 80 ms |
+| `sst * 2 + 1` (expression) | 157 ms | 39–41 ms |
+| Anomaly over time (reads both steps) | 235 ms | 114–123 ms |
+
+| Level 2 (30 tiles) | Before | After |
+|---|---|---|
+| The variable | 22.5 ms | 8.3–9.1 ms |
+| ∂/∂x (operator) | 64.7 ms | 23–24 ms |
+| `ddx(sst)` (expression) | 92.6 ms | 34–35 ms |
+| `sst * 2 + 1` (expression) | 70.5 ms | 16–18 ms |
+| Anomaly over time | 115 ms | 57–60 ms |
+
+A profile (callgrind) showed where the time went:
+- Two loops every read passes through cost about 60 instructions per value each. Copying values out of a decoded chunk now copies whole runs, with the element type decided once per run. Masking missing values now runs as one vectorized pass when there is no scaling. Plain variables get faster too.
+- On the derived side, the costs were the finite-difference loop (about 280 instructions per value along x), the expression interpreter (one element at a time, with copies of every input), per-element copies in `select_along`, and divisions in `scale_along`. All of these now work on whole rows (see ARCHITECTURE.md, Derived variables).
+
+A derivative now costs about three plain overviews. Derived overviews also go to the on-disk overview cache now, keyed by their definition, so revisiting one is as fast as revisiting a stored variable.
+
 ## Results (milestone 2)
 
 Machine: the 4-core cloud container FirstLook is developed in, with a virtual disk. It has no GPU, so the frame times below come from lavapipe, Mesa's CPU rasterizer. A 1920×1080 viewport, 4 tile workers, 1 GiB block cache.

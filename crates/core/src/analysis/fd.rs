@@ -115,20 +115,57 @@ pub fn derivative(
         }
     };
 
+    // Centred stencils wherever they fit (a loop the compiler vectorizes).
+    // A missing input makes the sum NaN, so only non-finite results and the
+    // edges need the careful pass below.
+    let (lo_i, hi_i) = (r, len + r + 1 - m);
+    let wts: Vec<Option<(usize, &[f64])>> = (0..len)
+        .map(|i| {
+            weights_at(i).map(|(s, w)| match w {
+                std::borrow::Cow::Borrowed(w) => (s, w),
+                std::borrow::Cow::Owned(_) => unreachable!("weights are borrowed"),
+            })
+        })
+        .collect();
     for o in 0..outer {
         let base = o * len * inner;
-        for i in 0..len {
-            let centre = weights_at(i);
+        let src = &data[base..base + len * inner];
+        let dst = &mut out[base..base + len * inner];
+        if inner == 1 && uniform && hi_i > lo_i {
+            // Along the contiguous axis: one pass per weight over the row.
+            let w = wts[lo_i].expect("centred weights").1;
+            let n = hi_i - lo_i;
+            let d = &mut dst[lo_i..hi_i];
+            d.iter_mut().zip(&src[..n]).for_each(|(a, b)| *a = w[0] * b);
+            for (k, wk) in w.iter().enumerate().skip(1) {
+                d.iter_mut()
+                    .zip(&src[k..k + n])
+                    .for_each(|(a, b)| *a += wk * b);
+            }
+        } else {
+            for (i, wi) in wts.iter().enumerate().take(hi_i).skip(lo_i) {
+                let Some((s, w)) = wi else {
+                    continue;
+                };
+                let d = &mut dst[i * inner..(i + 1) * inner];
+                let x0 = &src[s * inner..(s + 1) * inner];
+                d.iter_mut().zip(x0).for_each(|(a, b)| *a = w[0] * b);
+                for (k, wk) in w.iter().enumerate().skip(1) {
+                    let xk = &src[(s + k) * inner..(s + k + 1) * inner];
+                    d.iter_mut().zip(xk).for_each(|(a, b)| *a += wk * b);
+                }
+            }
+        }
+        for (i, wi) in wts.iter().enumerate() {
             for j in 0..inner {
-                let at = |k: usize| data[base + k * inner + j];
-                let dst = base + i * inner + j;
-                if let Some((s, w)) = &centre
-                    && (0..m).all(|k| !at(s + k).is_nan())
+                let dst_i = i * inner + j;
+                let at = |k: usize| src[k * inner + j];
+                if let Some((s, _)) = wi
+                    && (dst[dst_i].is_finite() || (0..m).all(|k| !at(s + k).is_nan()))
                 {
-                    out[dst] = (0..m).map(|k| w[k] * at(s + k)).sum();
                     continue;
                 }
-                out[dst] = slid(&at, pos, i, len, m, order)
+                dst[dst_i] = slid(&at, pos, i, len, m, order)
                     .or_else(|| slid(&at, pos, i, len, order + 1, order))
                     .unwrap_or(f64::NAN);
             }
@@ -189,6 +226,75 @@ mod tests {
 
     fn close(a: f64, b: f64, tol: f64) -> bool {
         (a - b).abs() <= tol * (1.0 + b.abs())
+    }
+
+    /// The straightforward per-element form of [`derivative`].
+    fn reference(
+        data: &[f64],
+        shape: &[usize],
+        axis: usize,
+        pos: &[f64],
+        order: usize,
+        acc: usize,
+    ) -> Vec<f64> {
+        let len = shape[axis];
+        let inner: usize = shape[axis + 1..].iter().product();
+        let outer: usize = shape[..axis].iter().product();
+        let m = stencil_size(order, acc).min(len);
+        let r = (m - 1) / 2;
+        let mut out = vec![f64::NAN; data.len()];
+        if m < order + 1 {
+            return out;
+        }
+        for o in 0..outer {
+            let base = o * len * inner;
+            for i in 0..len {
+                for j in 0..inner {
+                    let at = |k: usize| data[base + k * inner + j];
+                    let dst = base + i * inner + j;
+                    if i >= r && i + m - r <= len {
+                        let s = i - r;
+                        let w = &fornberg(pos[i], &pos[s..s + m], order)[order];
+                        if (0..m).all(|k| !at(s + k).is_nan()) {
+                            out[dst] = (0..m).map(|k| w[k] * at(s + k)).sum();
+                            continue;
+                        }
+                    }
+                    out[dst] = slid(&at, pos, i, len, m, order)
+                        .or_else(|| slid(&at, pos, i, len, order + 1, order))
+                        .unwrap_or(f64::NAN);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn fast_paths_match_the_per_element_form() {
+        let shape = [3usize, 17, 23];
+        let n: usize = shape.iter().product();
+        // Smooth values with gaps (single cells and a run).
+        let mut data: Vec<f64> = (0..n).map(|k| ((k as f64) * 0.37).sin() * 5.0).collect();
+        for k in [5, 40, 41, 42, 43, 300, 301, 700, 1000, n - 1] {
+            data[k] = f64::NAN;
+        }
+        for axis in 0..3 {
+            let len = shape[axis];
+            let uniform: Vec<f64> = (0..len).map(|i| 0.5 * i as f64).collect();
+            let stretched: Vec<f64> = (0..len).map(|i| (i as f64).powf(1.3)).collect();
+            for pos in [&uniform, &stretched] {
+                for (order, acc) in [(1, 2), (1, 4), (2, 2), (3, 2)] {
+                    let a = derivative(&data, &shape, axis, pos, order, acc);
+                    let b = reference(&data, &shape, axis, pos, order, acc);
+                    for (k, (x, y)) in a.iter().zip(&b).enumerate() {
+                        assert!(
+                            (x.is_nan() && y.is_nan()) || close(*x, *y, 1e-12),
+                            "axis {axis} order {order} acc {acc} at {k}: {x} vs {y}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
