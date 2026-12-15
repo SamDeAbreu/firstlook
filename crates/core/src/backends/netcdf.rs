@@ -13,10 +13,11 @@ use crate::model::{
 use crate::selection::{DimSlice, Hyperslab};
 use crate::source::{CancelToken, DataSource, Location, NdArray};
 use netcdf_sys as nc;
+use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 
 const BACKEND: &str = "netCDF";
 /// Elements per block read; between blocks the reader checks cancellation.
@@ -66,18 +67,39 @@ struct VarHandle {
     xtype: c_int,
 }
 
-/// An open netCDF/HDF5 file.
-pub struct NetcdfSource {
-    location: Location,
-    uid: u64,
+/// What one opening of the file holds: netCDF-C's id, the metadata read
+/// then, and per variable its ids and shape. Replaced as a whole when the
+/// file is written to (see [`NetcdfSource::append`]).
+struct Inner {
+    /// -1 while the file is closed (it could not be opened again).
     ncid: c_int,
     meta: Arc<DatasetMeta>,
     handles: HashMap<String, VarHandle>,
     shapes: HashMap<String, Vec<usize>>,
     /// HDF5 handle for parallel chunk decoding (NetCDF-4/HDF5 files only).
     h5: Option<H5File>,
+}
+
+/// An open netCDF/HDF5 file.
+pub struct NetcdfSource {
+    location: Location,
+    uid: u64,
+    /// Reads hold it shared; writing into the file holds it exclusively,
+    /// so reads wait while the file is closed and open for writing.
+    inner: RwLock<Inner>,
     /// Reads served by parallel chunk decoding.
     fast_reads: std::sync::atomic::AtomicU64,
+    /// Key in [`OPEN_FILES`].
+    registered: PathBuf,
+}
+
+/// How many times each file is open in this process (by canonical path):
+/// writing into a file open more than once would leave the other
+/// openings reading a changed file through stale handles.
+static OPEN_FILES: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
+
+fn file_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 impl std::fmt::Debug for NetcdfSource {
@@ -90,14 +112,22 @@ impl std::fmt::Debug for NetcdfSource {
 
 impl Drop for NetcdfSource {
     fn drop(&mut self) {
-        let _g = nc_lock!();
-        // SAFETY: ncid came from nc_open and is closed once.
-        unsafe { nc::nc_close(self.ncid) };
+        {
+            let mut open = OPEN_FILES.lock();
+            if let Some(n) = open.get_mut(&self.registered) {
+                *n -= 1;
+                if *n == 0 {
+                    open.remove(&self.registered);
+                }
+            }
+        }
+        // `Inner` closes the file when it drops.
     }
 }
 
-impl NetcdfSource {
-    pub fn open(path: &Path) -> Result<NetcdfSource> {
+impl Inner {
+    /// Open `path` read-only and read its metadata.
+    fn open(path: &Path, title: String) -> Result<Inner> {
         let cpath = path_to_cstring(path)?;
         let mut ncid = 0;
         {
@@ -112,9 +142,7 @@ impl NetcdfSource {
                 reason: e.to_string(),
             })?;
         }
-        let mut src = NetcdfSource {
-            location: Location::Local(path.to_path_buf()),
-            uid: crate::source::next_uid(),
+        let mut inner = Inner {
             ncid,
             meta: Arc::new(DatasetMeta {
                 title: String::new(),
@@ -124,26 +152,59 @@ impl NetcdfSource {
             handles: HashMap::new(),
             shapes: HashMap::new(),
             h5: None,
-            fast_reads: Default::default(),
         };
         let _g = nc_lock!();
-        let format = src.format_name();
-        if src.is_hdf5_based() && std::env::var_os("FIRSTLOOK_NO_FAST_CHUNKS").is_none() {
-            src.h5 = H5File::open(path, &cpath);
+        let format = inner.format_name();
+        if inner.is_hdf5_based() && std::env::var_os("FIRSTLOOK_NO_FAST_CHUNKS").is_none() {
+            inner.h5 = H5File::open(path, &cpath);
         }
-        let root = src.read_group(ncid, "/", "/", &HashMap::new())?;
-        let title = src.location.file_name();
-        src.meta = Arc::new(DatasetMeta {
+        // On failure `inner` drops, which closes the file.
+        let root = inner.read_group(ncid, "/", "/", &HashMap::new())?;
+        inner.meta = Arc::new(DatasetMeta {
             title,
             format,
             root,
         });
-        Ok(src)
+        Ok(inner)
+    }
+
+    /// Close the file (HDF5's handle first); reads fail until it is open
+    /// again. The caller holds the netCDF lock.
+    fn close(&mut self) {
+        self.h5 = None;
+        if self.ncid >= 0 {
+            // SAFETY: ncid came from nc_open and is closed once.
+            unsafe { nc::nc_close(self.ncid) };
+            self.ncid = -1;
+        }
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let _g = nc_lock!();
+        self.close();
+    }
+}
+
+impl NetcdfSource {
+    pub fn open(path: &Path) -> Result<NetcdfSource> {
+        let location = Location::Local(path.to_path_buf());
+        let inner = Inner::open(path, location.file_name())?;
+        let registered = file_key(path);
+        *OPEN_FILES.lock().entry(registered.clone()).or_insert(0) += 1;
+        Ok(NetcdfSource {
+            location,
+            uid: crate::source::next_uid(),
+            inner: RwLock::new(inner),
+            fast_reads: Default::default(),
+            registered,
+        })
     }
 
     /// Whether reads may use parallel chunk decoding.
     pub fn fast_chunks(&self) -> bool {
-        self.h5.is_some()
+        self.inner.read_recursive().h5.is_some()
     }
 
     /// How many reads parallel chunk decoding has served.
@@ -154,26 +215,20 @@ impl NetcdfSource {
     /// Read everything through netCDF-C (for tests and comparisons).
     #[doc(hidden)]
     pub fn disable_fast_chunks(&mut self) {
-        self.h5 = None;
-    }
-
-    fn is_hdf5_based(&self) -> bool {
-        let (mut fmt, mut mode) = (0, 0);
-        // SAFETY: out-pointers are valid.
-        let code = unsafe { nc::nc_inq_format_extended(self.ncid, &mut fmt, &mut mode) };
-        code == nc::NC_NOERR && (fmt == nc::NC_FORMATX_NC4 || fmt == nc::NC_FORMATX_NC_HDF5)
+        self.inner.get_mut().h5 = None;
     }
 
     /// Read through [`super::h5chunks`] when the variable allows it. `None` means
     /// use netCDF-C.
     fn read_fast<T: OutElem + Default>(
         &self,
+        inner: &Inner,
         var: &str,
         slab: &Hyperslab,
         cancel: &CancelToken,
     ) -> Option<Result<NdArray<T>>> {
-        let h5 = self.h5.as_ref()?;
-        let (h, shape) = self.handle(var).ok()?;
+        let h5 = inner.h5.as_ref()?;
+        let (h, shape) = inner.handle(var).ok()?;
         if !map_type(h.xtype).is_numeric() || slab.validate(shape).is_err() {
             return None;
         }
@@ -195,6 +250,15 @@ impl NetcdfSource {
                 None
             }
         }
+    }
+}
+
+impl Inner {
+    fn is_hdf5_based(&self) -> bool {
+        let (mut fmt, mut mode) = (0, 0);
+        // SAFETY: out-pointers are valid.
+        let code = unsafe { nc::nc_inq_format_extended(self.ncid, &mut fmt, &mut mode) };
+        code == nc::NC_NOERR && (fmt == nc::NC_FORMATX_NC4 || fmt == nc::NC_FORMATX_NC_HDF5)
     }
 
     fn format_name(&self) -> String {
@@ -476,14 +540,15 @@ impl DataSource for NetcdfSource {
     }
 
     fn metadata(&self) -> Arc<DatasetMeta> {
-        self.meta.clone()
+        self.inner.read_recursive().meta.clone()
     }
 
     fn read_f32(&self, var: &str, slab: &Hyperslab, cancel: &CancelToken) -> Result<NdArray<f32>> {
-        if let Some(r) = self.read_fast(var, slab, cancel) {
+        let inner = self.inner.read_recursive();
+        if let Some(r) = self.read_fast(&inner, var, slab, cancel) {
             return r;
         }
-        self.read_blocked(
+        inner.read_blocked(
             var,
             slab,
             cancel,
@@ -504,10 +569,11 @@ impl DataSource for NetcdfSource {
     }
 
     fn read_f64(&self, var: &str, slab: &Hyperslab, cancel: &CancelToken) -> Result<NdArray<f64>> {
-        if let Some(r) = self.read_fast(var, slab, cancel) {
+        let inner = self.inner.read_recursive();
+        if let Some(r) = self.read_fast(&inner, var, slab, cancel) {
             return r;
         }
-        self.read_blocked(
+        inner.read_blocked(
             var,
             slab,
             cancel,
@@ -527,8 +593,75 @@ impl DataSource for NetcdfSource {
         )
     }
 
+    fn save_target(&self) -> std::result::Result<crate::save::SaveTarget, String> {
+        let Location::Local(path) = &self.location else {
+            return Err("only local files can be written here".into());
+        };
+        let format = self.metadata().format.clone();
+        if !format.starts_with("NetCDF") {
+            return Err(format!(
+                "{} is {}, not NetCDF: FirstLook adds variables only to NetCDF files",
+                self.location.file_name(),
+                if format == "HDF5" {
+                    "a plain HDF5 file"
+                } else {
+                    format.as_str()
+                }
+            ));
+        }
+        Ok(crate::save::SaveTarget {
+            file: path.display().to_string(),
+            classic: format.starts_with("NetCDF-3"),
+        })
+    }
+
+    fn append_to_file(
+        &self,
+        plan: &crate::save::AppendPlan,
+        data: &mut crate::save::PieceFn<'_>,
+        cancel: &CancelToken,
+        progress: &dyn Fn(f32),
+    ) -> Result<()> {
+        self.save_target().map_err(Error::Other)?;
+        let Location::Local(path) = &self.location else {
+            unreachable!("checked by save_target")
+        };
+        if OPEN_FILES
+            .lock()
+            .get(&self.registered)
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            return Err(Error::Other(format!(
+                "{} is open more than once in FirstLook (as another dataset, or for a difference against it): close the others first",
+                self.location.file_name()
+            )));
+        }
+        // Reads wait from here until the file is open again.
+        let mut inner = self.inner.write();
+        {
+            let _g = nc_lock!();
+            inner.close();
+        }
+        let written = write_into(path, plan, data, cancel, progress);
+        match Inner::open(path, self.location.file_name()) {
+            Ok(fresh) => *inner = fresh,
+            Err(e) => {
+                return Err(Error::Other(match written {
+                    Ok(()) => format!(
+                        "the variable was saved, but the file could not be opened again: {e}"
+                    ),
+                    Err(w) => format!("{w}; and the file could not be opened again: {e}"),
+                }));
+            }
+        }
+        written
+    }
+
     fn read_strings(&self, var: &str) -> Result<Vec<String>> {
-        let (h, shape) = self.handle(var)?;
+        let inner = self.inner.read_recursive();
+        let (h, shape) = inner.handle(var)?;
         let _g = nc_lock!();
         let n: usize = shape.iter().product();
         let start = vec![0usize; shape.len()];
@@ -837,6 +970,183 @@ pub fn library_version() -> String {
     unsafe { CStr::from_ptr(nc::nc_inq_libvers()) }
         .to_string_lossy()
         .into_owned()
+}
+
+// ---- adding variables to an existing file ----
+
+/// Open `path` for writing and add `plan`'s dimensions and variables, with
+/// values from `data`. The last variable is defined as `plan.temp_name` and
+/// renamed once complete, so a save stopped part-way leaves a variable that
+/// says so.
+fn write_into(
+    path: &Path,
+    plan: &crate::save::AppendPlan,
+    data: &mut crate::save::PieceFn<'_>,
+    cancel: &CancelToken,
+    progress: &dyn Fn(f32),
+) -> Result<()> {
+    let file = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let cstr = |s: &str| CString::new(s).map_err(|_| Error::Other(format!("bad name {s:?}")));
+    let cpath = path_to_cstring(path)?;
+    let mut ncid = 0;
+    {
+        let _g = nc_lock!();
+        // SAFETY: valid C string and out-pointer.
+        check(unsafe { nc::nc_open(cpath.as_ptr(), nc::NC_WRITE, &mut ncid) }).map_err(|e| {
+            Error::Other(format!(
+                "{file} could not be opened for writing ({e}); another program may have it open"
+            ))
+        })?;
+    }
+    let last = plan.vars.len().saturating_sub(1);
+    // Define, under the lock; on failure nothing is added.
+    let defined = (|| -> Result<(c_int, Vec<c_int>)> {
+        let _g = nc_lock!();
+        // SAFETY: plain netCDF-C calls with valid pointers, under the lock.
+        unsafe {
+            let mut gid = ncid;
+            if plan.group != "/" {
+                let g = cstr(&plan.group)?;
+                check(nc::nc_inq_grp_full_ncid(ncid, g.as_ptr(), &mut gid))?;
+            }
+            let mut fmt = 0;
+            check(nc::nc_inq_format(ncid, &mut fmt))?;
+            let nc4 = fmt == nc::NC_FORMAT_NETCDF4 || fmt == nc::NC_FORMAT_NETCDF4_CLASSIC;
+            let code = nc::nc_redef(ncid);
+            if code != nc::NC_EINDEFINE {
+                check(code)?;
+            }
+            for (name, len) in &plan.new_dims {
+                let mut id = 0;
+                check(nc::nc_def_dim(gid, cstr(name)?.as_ptr(), *len, &mut id))?;
+            }
+            let mut ids = vec![];
+            for (i, v) in plan.vars.iter().enumerate() {
+                let name = if i == last { &plan.temp_name } else { &v.name };
+                let dims = v
+                    .dims
+                    .iter()
+                    .map(|d| {
+                        let mut id = 0;
+                        check(nc::nc_inq_dimid(gid, cstr(d)?.as_ptr(), &mut id))
+                            .map_err(|_| Error::Other(format!("no dimension {d} in the file")))?;
+                        Ok(id)
+                    })
+                    .collect::<Result<Vec<c_int>>>()?;
+                let mut id = 0;
+                check(nc::nc_def_var(
+                    gid,
+                    cstr(name)?.as_ptr(),
+                    nc::NC_FLOAT,
+                    dims.len() as c_int,
+                    dims.as_ptr(),
+                    &mut id,
+                ))?;
+                if nc4 && !dims.is_empty() {
+                    if let Some(ch) = &v.chunks
+                        && ch.len() == dims.len()
+                    {
+                        let ch: Vec<usize> = ch
+                            .iter()
+                            .zip(&v.shape)
+                            .map(|(&c, &n)| c.clamp(1, n.max(1)))
+                            .collect();
+                        check(nc::nc_def_var_chunking(
+                            gid,
+                            id,
+                            nc::NC_CHUNKED,
+                            ch.as_ptr(),
+                        ))?;
+                    }
+                    check(nc::nc_def_var_deflate(gid, id, 1, 1, 1))?;
+                }
+                put_attrs(gid, id, &v.attrs, Some(nc::NC_FLOAT))?;
+                ids.push(id);
+            }
+            // NetCDF-3 files may be rewritten here, to make room.
+            check(nc::nc_enddef(ncid))?;
+            Ok((gid, ids))
+        }
+    })();
+    let (gid, ids) = match defined {
+        Ok(x) => x,
+        Err(e) => {
+            let _g = nc_lock!();
+            // SAFETY: ncid is open; nc_abort undoes the definitions of
+            // NetCDF-3 files and closes it.
+            unsafe { nc::nc_abort(ncid) };
+            return Err(Error::Other(format!(
+                "could not add the variable to {file}: {e}"
+            )));
+        }
+    };
+    // Write piece by piece, taking the lock for each.
+    let total: usize = plan.vars.iter().map(|v| v.pieces).sum::<usize>().max(1);
+    let mut done = 0;
+    let written = (|| -> Result<()> {
+        for (i, v) in plan.vars.iter().enumerate() {
+            for p in 0..v.pieces {
+                if i == last {
+                    cancel.check()?;
+                }
+                let (slab, vals) = data(i, p)?;
+                if slab.num_elements() != Some(vals.len()) || slab.0.len() != v.dims.len() {
+                    return Err(Error::Other("a piece does not fit its variable".into()));
+                }
+                let start: Vec<usize> = slab.0.iter().map(|d| d.start).collect();
+                let count: Vec<usize> = slab.0.iter().map(|d| d.count).collect();
+                let _g = nc_lock!();
+                // SAFETY: vals holds product(count) values; start and count
+                // have one entry per dimension.
+                check(unsafe {
+                    if count.is_empty() {
+                        nc::nc_put_var_float(gid, ids[i], vals.as_ptr())
+                    } else {
+                        nc::nc_put_vara_float(
+                            gid,
+                            ids[i],
+                            start.as_ptr(),
+                            count.as_ptr(),
+                            vals.as_ptr(),
+                        )
+                    }
+                })?;
+                done += 1;
+                progress(done as f32 / total as f32);
+            }
+        }
+        cancel.check()?;
+        let name = cstr(&plan.vars[last].name)?;
+        let _g = nc_lock!();
+        // SAFETY: valid ids and name; the new name is shorter, which
+        // NetCDF-3 allows outside define mode.
+        check(unsafe { nc::nc_rename_var(gid, ids[last], name.as_ptr()) })
+    })();
+    let closed = {
+        let _g = nc_lock!();
+        // SAFETY: ncid is open and closed once.
+        check(unsafe { nc::nc_close(ncid) })
+    };
+    match (written, closed) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(e)) => Err(Error::Other(format!(
+            "{file} could not be closed after writing: {e}"
+        ))),
+        (Err(e), _) => {
+            let why = if e.is_cancelled() {
+                "Saving was cancelled".to_string()
+            } else {
+                format!("Saving failed ({e})")
+            };
+            Err(Error::Other(format!(
+                "{why}: {file} now holds {}, partly written (values not written are missing). NetCDF cannot delete a variable; `ncks -x -v {} in.nc out.nc` copies the file without it",
+                plan.temp_name, plan.temp_name
+            )))
+        }
+    }
 }
 
 // ---- writing (exports) ----
