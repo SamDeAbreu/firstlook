@@ -51,7 +51,8 @@ impl ChildTransport {
             // No console window flashing up for ssh.exe.
             cmd.creation_flags(0x0800_0000);
         }
-        let mut child = cmd.spawn()?;
+        // Open data files stay with this process (see fdlimit::spawning).
+        let mut child = firstlook_core::fdlimit::spawning(|| cmd.spawn())?;
         let (Some(stdout), Some(stdin), Some(stderr)) =
             (child.stdout.take(), child.stdin.take(), child.stderr.take())
         else {

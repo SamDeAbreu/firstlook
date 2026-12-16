@@ -89,7 +89,41 @@ fn save_and_compare(src: &DerivedSource, path: &Path, var: &str, name: &str) -> 
     assert!(how.contains("computed by FirstLook"), "{how}");
     assert!(v.attr("firstlook_derived").is_none());
     assert!(v.attr("_FillValue").is_some());
+    assert!(v.attr(firstlook_core::save::INCOMPLETE_ATTR).is_none());
+    drop(fresh);
+    other_library_reads(path, &saved.path);
     v
+}
+
+/// Where Python's netCDF4 is installed (its own netCDF-C and HDF5, often
+/// newer than FirstLook's), it opens the file and reads the variable.
+/// Renaming a variable after writing it once left files that newer HDF5
+/// versions refuse ("NetCDF: HDF error").
+fn other_library_reads(path: &Path, var: &str) {
+    // Started like the app starts programs: see `fdlimit::spawning`.
+    let run = |args: &[&std::ffi::OsStr]| {
+        let mut cmd = std::process::Command::new("python3");
+        cmd.args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        firstlook_core::fdlimit::spawning(|| cmd.spawn()).and_then(|c| c.wait_with_output())
+    };
+    let has = run(&["-c".as_ref(), "import netCDF4".as_ref()]).is_ok_and(|o| o.status.success());
+    if !has {
+        return;
+    }
+    let out = run(&[
+        "-c".as_ref(),
+        "import sys, netCDF4\nd = netCDF4.Dataset(sys.argv[1])\nd[sys.argv[2]][:]".as_ref(),
+        path.as_os_str(),
+        var.as_ref(),
+    ])
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "Python's netCDF4 cannot read {var}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
@@ -306,14 +340,35 @@ fn cancelling_leaves_the_file_readable() {
         }
     });
     let msg = r.unwrap_err().to_string();
-    assert!(msg.contains("x3_saved__incomplete"), "{msg}");
+    assert!(
+        msg.contains("x3_saved") && msg.contains("firstlook_incomplete"),
+        "{msg}"
+    );
+    let incomplete = |m: &firstlook_core::DatasetMeta| {
+        m.variable("/x3_saved")
+            .and_then(|v| v.attr_str(firstlook_core::save::INCOMPLETE_ATTR))
+            .is_some()
+    };
     let fresh = open_path(&path).unwrap();
-    assert!(fresh.metadata().variable("/x3_saved").is_none());
-    assert!(fresh.metadata().variable("/x3_saved__incomplete").is_some());
-    // The source reads on, and a second try works.
-    assert!(src.metadata().variable("/x3_saved__incomplete").is_some());
+    assert!(incomplete(&fresh.metadata()));
+    // The source reads on, and a second try under the name completes it.
+    assert!(incomplete(&src.metadata()));
     drop(fresh);
+    // Not under another shape, nor over a complete variable.
+    let other = src.define(&expr("y3", "mean(sst, time) * 3")).unwrap();
+    let err = src
+        .save_derived(&other.path, "x3_saved", &CancelToken::new(), &|_| {})
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("other dimensions"), "{err}");
     save_and_compare(&src, &path, &e.path, "x3_saved");
+    assert!(!incomplete(&src.metadata()));
+    assert!(!incomplete(&open_path(&path).unwrap().metadata()));
+    let err = src
+        .save_derived(&e.path, "x3_saved", &CancelToken::new(), &|_| {})
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("already has a variable"), "{err}");
     assert!(firstlook_core::save::temp_files_next_to(&path).is_empty());
     drop(src);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());

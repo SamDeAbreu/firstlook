@@ -15,10 +15,11 @@
 //! 2. **Write.** [`DataSource::append_to_file`] closes the source's handles
 //!    (reads wait), opens the file for writing, defines the dimensions and
 //!    variables, copies the pieces in, closes it and opens it read-only
-//!    again with fresh metadata. The variable is written under a temporary
-//!    name and renamed at the end, so a save stopped half-way leaves a
-//!    variable that says so (`<name>__incomplete`) rather than one that looks
-//!    complete.
+//!    again with fresh metadata. The variable carries [`INCOMPLETE_ATTR`]
+//!    until its last value is written, so a save stopped half-way leaves a
+//!    variable that says so; saving again under that name completes it.
+//!    (It is not written under a temporary name and renamed: netCDF-C's
+//!    rename leaves dimension scales that newer HDF5 versions refuse.)
 //!
 //! The derived definition stays. If the stored variable takes the derived
 //! variable's own name, the derived one is renamed (`<name>_derived`).
@@ -36,6 +37,10 @@ pub const COMPUTE_SHARE: f32 = 0.8;
 
 /// Attribute describing how a saved variable was computed.
 pub const DERIVATION_ATTR: &str = "firstlook_derivation";
+
+/// Attribute of a saved variable whose values are still being written (or
+/// were never all written: the save stopped). Removed once complete.
+pub const INCOMPLETE_ATTR: &str = "firstlook_incomplete";
 
 /// The file a dataset's derived variables can be saved into.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,14 +85,16 @@ pub struct AppendVar {
 }
 
 /// Variables to add to the group `group` of a file, with the dimensions
-/// they need. The last variable is the one saved: it is defined as
-/// `temp_name` and renamed to its name once every piece is written.
+/// they need. The last variable is the one saved: it carries
+/// [`INCOMPLETE_ATTR`] until every piece is written.
 #[derive(Debug, Clone)]
 pub struct AppendPlan {
     pub group: String,
     pub new_dims: Vec<(String, usize)>,
     pub vars: Vec<AppendVar>,
-    pub temp_name: String,
+    /// The last variable is in the file already, left incomplete by a save
+    /// that stopped: its values are written again instead of defining it.
+    pub reuse: bool,
 }
 
 /// Supplies piece `p` of variable `v` of a plan: where it goes (in the
@@ -283,6 +290,8 @@ mod native {
         let main = append.vars.len() - 1;
         append.vars[main].pieces = slabs.len();
         let total: usize = derived.dims.iter().map(|d| d.len).product::<usize>().max(1);
+        // What the values depend on, to check nothing changed meanwhile.
+        let defined = (src.specs(), src.radius().to_bits());
         let mut temp = TempPieces::create(base.location())?;
         let mut done = 0usize;
         progress(0.0);
@@ -299,6 +308,12 @@ mod native {
             coord_values.push(a.data.to_vec());
         }
         cancel.check()?;
+        if (src.specs(), src.radius().to_bits()) != defined {
+            return Err(Error::Other(format!(
+                "{} or a variable it reads was changed while it was computed: nothing was written, save it again",
+                derived.name
+            )));
+        }
 
         // 2. Write into the file.
         let keep: Vec<bool> = derived
@@ -377,10 +392,14 @@ mod native {
         valid_name(name).map_err(Error::Other)?;
         let group = parent_path(var);
         let path = join_path(&group, name);
-        if base_meta.variable(&path).is_some() {
-            return fail(format!("the file already has a variable {name}"));
-        }
-        if path != var && meta.variable(&path).is_some() {
+        // A variable left by a save that stopped is completed; any other
+        // stored variable keeps its name.
+        let unfinished = match base_meta.variable(&path) {
+            Some(v) if v.attr_str(INCOMPLETE_ATTR).is_some() => Some(v.clone()),
+            Some(_) => return fail(format!("the file already has a variable {name}")),
+            None => None,
+        };
+        if path != var && src.is_derived(&path) {
             return fail(format!(
                 "{name} is the name of another derived variable: choose another name"
             ));
@@ -429,6 +448,18 @@ mod native {
                 }
             }
         }
+        if let Some(u) = &unfinished {
+            let same = u.dims.len() == saved_dims.len()
+                && u.dims
+                    .iter()
+                    .zip(&saved_dims)
+                    .all(|(a, b)| a.name == b.name && a.len == b.len);
+            if !same {
+                return fail(format!(
+                    "the file has an incomplete {name} from a save that stopped, with other dimensions: choose another name (`ncks -x -v {name} in.nc out.nc` copies the file without it)"
+                ));
+            }
+        }
         // Coordinates of new dimensions (a section's distance), when the
         // derived source has them and the file does not use the name.
         let mut coords = vec![];
@@ -472,19 +503,6 @@ mod native {
             }
             renamed.push((var.to_string(), new));
         }
-        let taken = |n: &str| {
-            let p = join_path(&group, n);
-            base_meta.variable(&p).is_some()
-                || meta.variable(&p).is_some()
-                || find_dim(n).is_some()
-                || new_dims.iter().any(|(d, _)| d == n)
-        };
-        let mut temp_name = format!("{name}__incomplete");
-        let mut i = 2;
-        while taken(&temp_name) {
-            temp_name = format!("{name}__incomplete_{i}");
-            i += 1;
-        }
         let mut vars: Vec<AppendVar> = coords
             .iter()
             .map(|c| AppendVar {
@@ -518,7 +536,7 @@ mod native {
                 group,
                 new_dims,
                 vars,
-                temp_name,
+                reuse: unfinished.is_some(),
             },
             derived,
             coords,

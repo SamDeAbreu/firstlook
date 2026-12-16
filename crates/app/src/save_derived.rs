@@ -100,6 +100,8 @@ impl FirstLookApp {
                     d.name
                 ))
             }
+            // Left by a save that stopped: saving again completes it.
+            Some(v) if v.attr_str(firstlook_core::save::INCOMPLETE_ATTR).is_some() => None,
             Some(_) => Some(format!("The file already has a variable {}", d.name)),
             None => None,
         }
@@ -248,6 +250,11 @@ pub(crate) fn show(app: &mut FirstLookApp, ctx: &egui::Context) {
         return;
     };
     let problem = d.unwritable.clone().or_else(|| app.save_name_problem(&d));
+    let completing = app.dataset(d.dataset).is_some_and(|ds| {
+        ds.meta
+            .variable(&firstlook_core::model::join_path(&d.group, &d.name))
+            .is_some_and(|v| v.attr_str(firstlook_core::save::INCOMPLETE_ATTR).is_some())
+    });
     #[cfg(not(target_arch = "wasm32"))]
     let busy = app.save_job.is_some();
     #[cfg(target_arch = "wasm32")]
@@ -310,9 +317,18 @@ pub(crate) fn show(app: &mut FirstLookApp, ctx: &egui::Context) {
                     .weak(),
                 );
             }
+            if completing {
+                ui.label(
+                    RichText::new(format!(
+                        "The file has a {} left incomplete by a save that stopped: saving writes all its values.",
+                        d.name
+                    ))
+                    .color(WARN),
+                );
+            }
             ui.label(
                 RichText::new(
-                    "If saving stops part-way, the file keeps a variable named …__incomplete (NetCDF cannot delete variables).",
+                    "If saving stops part-way, the file keeps the variable, marked firstlook_incomplete; saving again under its name completes it (NetCDF cannot delete variables).",
                 )
                 .weak()
                 .small(),

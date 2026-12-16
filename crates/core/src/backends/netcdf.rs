@@ -128,6 +128,12 @@ impl Drop for NetcdfSource {
 impl Inner {
     /// Open `path` read-only and read its metadata.
     fn open(path: &Path, title: String) -> Result<Inner> {
+        // Programs started meanwhile must not hold the file (and HDF5's
+        // lock on it): see `fdlimit::opening`.
+        crate::fdlimit::opening(|| Self::open_inner(path, title))
+    }
+
+    fn open_inner(path: &Path, title: String) -> Result<Inner> {
         let cpath = path_to_cstring(path)?;
         let mut ncid = 0;
         {
@@ -975,9 +981,10 @@ pub fn library_version() -> String {
 // ---- adding variables to an existing file ----
 
 /// Open `path` for writing and add `plan`'s dimensions and variables, with
-/// values from `data`. The last variable is defined as `plan.temp_name` and
-/// renamed once complete, so a save stopped part-way leaves a variable that
-/// says so.
+/// values from `data`. The last variable carries
+/// [`crate::save::INCOMPLETE_ATTR`] until complete, so a save stopped
+/// part-way leaves a variable that says so (renaming it at the end instead
+/// would leave dimension scales newer HDF5 versions refuse to open).
 fn write_into(
     path: &Path,
     plan: &crate::save::AppendPlan,
@@ -995,13 +1002,22 @@ fn write_into(
     {
         let _g = nc_lock!();
         // SAFETY: valid C string and out-pointer.
-        check(unsafe { nc::nc_open(cpath.as_ptr(), nc::NC_WRITE, &mut ncid) }).map_err(|e| {
+        crate::fdlimit::opening(|| {
+            check(unsafe { nc::nc_open(cpath.as_ptr(), nc::NC_WRITE, &mut ncid) })
+        })
+        .map_err(|e| {
             Error::Other(format!(
                 "{file} could not be opened for writing ({e}); another program may have it open"
             ))
         })?;
     }
     let last = plan.vars.len().saturating_sub(1);
+    let incomplete = [crate::model::Attribute {
+        name: crate::save::INCOMPLETE_ATTR.into(),
+        value: crate::model::AttrValue::Str(
+            "values still being written by FirstLook, or never all written".into(),
+        ),
+    }];
     // Define, under the lock; on failure nothing is added.
     let defined = (|| -> Result<(c_int, Vec<c_int>)> {
         let _g = nc_lock!();
@@ -1025,7 +1041,17 @@ fn write_into(
             }
             let mut ids = vec![];
             for (i, v) in plan.vars.iter().enumerate() {
-                let name = if i == last { &plan.temp_name } else { &v.name };
+                let name = &v.name;
+                if i == last && plan.reuse {
+                    // Left incomplete by an earlier save: write it again.
+                    let mut id = 0;
+                    check(nc::nc_inq_varid(gid, cstr(name)?.as_ptr(), &mut id))?;
+                    // Its NaN fill value is set already (and cannot change).
+                    put_attrs(gid, id, &v.attrs, None)?;
+                    put_attrs(gid, id, &incomplete, None)?;
+                    ids.push(id);
+                    continue;
+                }
                 let dims = v
                     .dims
                     .iter()
@@ -1064,6 +1090,9 @@ fn write_into(
                     check(nc::nc_def_var_deflate(gid, id, 1, 1, 1))?;
                 }
                 put_attrs(gid, id, &v.attrs, Some(nc::NC_FLOAT))?;
+                if i == last {
+                    put_attrs(gid, id, &incomplete, None)?;
+                }
                 ids.push(id);
             }
             // NetCDF-3 files may be rewritten here, to make room.
@@ -1119,11 +1148,19 @@ fn write_into(
             }
         }
         cancel.check()?;
-        let name = cstr(&plan.vars[last].name)?;
+        let att = cstr(crate::save::INCOMPLETE_ATTR)?;
         let _g = nc_lock!();
-        // SAFETY: valid ids and name; the new name is shorter, which
-        // NetCDF-3 allows outside define mode.
-        check(unsafe { nc::nc_rename_var(gid, ids[last], name.as_ptr()) })
+        // SAFETY: valid ids and name. Deleting an attribute needs define
+        // mode in NetCDF-3 and classic-model files; it only shrinks the
+        // header, so no data moves.
+        unsafe {
+            let code = nc::nc_redef(ncid);
+            if code != nc::NC_EINDEFINE {
+                check(code)?;
+            }
+            check(nc::nc_del_att(gid, ids[last], att.as_ptr()))?;
+            check(nc::nc_enddef(ncid))
+        }
     })();
     let closed = {
         let _g = nc_lock!();
@@ -1141,9 +1178,10 @@ fn write_into(
             } else {
                 format!("Saving failed ({e})")
             };
+            let name = &plan.vars[last].name;
             Err(Error::Other(format!(
-                "{why}: {file} now holds {}, partly written (values not written are missing). NetCDF cannot delete a variable; `ncks -x -v {} in.nc out.nc` copies the file without it",
-                plan.temp_name, plan.temp_name
+                "{why}: {file} now holds {name}, partly written and marked {} (values not written are missing). Saving it again under that name completes it; NetCDF cannot delete a variable, but `ncks -x -v {name} in.nc out.nc` copies the file without it",
+                crate::save::INCOMPLETE_ATTR
             )))
         }
     }
