@@ -709,10 +709,11 @@ fn row_starting(h: &Harness<'_, FirstLookApp>, start: &str) -> bool {
 }
 
 #[test]
-fn a_derived_variable_is_saved_into_its_file_from_the_data_panel() {
+fn a_derived_variable_is_saved_to_a_new_file_from_the_data_panel() {
     let dir = scratch("save-derived");
     let path = dir.join("cf_basic.nc");
     std::fs::copy(data("cf_basic.nc"), &path).unwrap();
+    let before = std::fs::read(&path).unwrap();
     let mut h = app(vec![path.clone()]);
     wait(&mut h, "the map", |h| h.state().focused_id().is_some());
     let p = h.state_mut().define_formula("doubled = sst * 2").unwrap();
@@ -720,38 +721,43 @@ fn a_derived_variable_is_saved_into_its_file_from_the_data_panel() {
     wait(&mut h, "the derived variable in the tree", |h| {
         row_starting(h, "∂ doubled")
     });
-    // Right-click it: the menu offers to save it into the file.
+    // Right-click it: the menu offers to save it to a new file.
     h.get_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("∂ doubled")))
         .click_secondary();
     // (The details below the tree have the same button: the menu's is last.)
     wait(&mut h, "the context menu", |h| {
-        h.query_all_by_label("Save into file…").count() == 2
+        h.query_all_by_label("Save to new file…").count() == 2
     });
-    h.query_all_by_label("Save into file…")
+    h.query_all_by_label("Save to new file…")
         .last()
         .unwrap()
         .click();
     wait(&mut h, "the dialog", |h| {
-        has(h, "Save into file") && has(h, "Save")
+        has(h, "Save to new file") && has(h, "Save")
     });
-    // It names the file and warns that it changes it.
-    assert!(has(&h, &path.display().to_string()));
+    // It proposes a file next to the data, and opens it afterwards if asked.
+    let dest = dir.join("cf_basic_doubled.nc");
     assert!(
-        h.query_all_by(|n| n
-            .value()
-            .is_some_and(|l| l.starts_with("This changes the original file")))
+        h.query_all_by(|n| n.value().as_deref() == Some(&*dest.display().to_string()))
             .next()
-            .is_some()
+            .is_some(),
+        "the proposed file"
     );
+    h.get_by_label("Open the new file when saved").click();
+    h.run();
     h.get_by_label("Save").click();
-    // The stored variable takes the name; the derived one is renamed.
-    wait(&mut h, "the stored variable", |h| {
-        row_starting(h, "doubled  (") && row_starting(h, "∂ doubled_derived")
+    wait(&mut h, "the new file, opened", |h| {
+        dest.exists()
+            && h.query_by(|n| n.label().is_some_and(|l| l.contains("cf_basic_doubled.nc")))
+                .is_some()
     });
     drop(h);
-    let src = firstlook_core::open::open_path(&path).unwrap();
+    // The data file is unchanged; the new one holds the values.
+    assert!(std::fs::read(&path).unwrap() == before);
+    let src = firstlook_core::open::open_path(&dest).unwrap();
     let v = src.metadata().variable("/doubled").unwrap().clone();
     assert!(v.attr_str("firstlook_derivation").is_some());
+    assert!(src.metadata().variable("/lat").is_some());
     drop(src);
     let _ = std::fs::remove_dir_all(dir);
 }

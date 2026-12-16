@@ -222,41 +222,35 @@ pub trait DataSource: Send + Sync {
         self.cache_file(var).map(|f| (f, String::new()))
     }
 
-    /// The file derived variables of this dataset can be saved into, or
-    /// why there is none (several files, memory, not NetCDF). Cheap: does
+    /// Where derived variables of this dataset are saved by default (new
+    /// files next to its data), or why they cannot be saved. Cheap: does
     /// not check permissions (saving does).
     fn save_target(&self) -> std::result::Result<crate::save::SaveTarget, String> {
-        Err("only a dataset read from one NetCDF file can take new variables".into())
+        match self.location() {
+            Location::Local(p) if !cfg!(target_arch = "wasm32") => Ok(crate::save::SaveTarget {
+                file: p.display().to_string(),
+            }),
+            _ => Err("this dataset cannot save files".into()),
+        }
     }
 
-    /// Compute all of derived variable `var` and add it to the file this
-    /// dataset reads, as `name` in the same group (see [`crate::save`]).
-    /// Afterwards `metadata()` lists it as a stored variable.
+    /// Compute all of derived variable `var` and write it, as `name`, with
+    /// its coordinates, to the new NetCDF file `dest` on the machine that
+    /// holds the data (see [`crate::save`]). The data file is not changed.
+    #[allow(clippy::too_many_arguments)]
     fn save_derived(
         &self,
         var: &str,
         name: &str,
+        dest: &str,
+        replace: bool,
         cancel: &CancelToken,
         progress: &dyn Fn(f32),
-    ) -> Result<crate::save::SavedVar> {
-        let _ = (var, name, cancel, progress);
+    ) -> Result<crate::save::SavedFile> {
+        let _ = (var, name, dest, replace, cancel, progress);
         Err(Error::Other(
-            "this dataset cannot save derived variables into its file".into(),
+            "this dataset cannot save derived variables".into(),
         ))
-    }
-
-    /// Add the variables of `plan` to the file, with values from `data`;
-    /// the file's metadata is read again afterwards. Only sources reading
-    /// one local NetCDF file can.
-    fn append_to_file(
-        &self,
-        plan: &crate::save::AppendPlan,
-        data: &mut crate::save::PieceFn<'_>,
-        cancel: &CancelToken,
-        progress: &dyn Fn(f32),
-    ) -> Result<()> {
-        let _ = (plan, data, cancel, progress);
-        Err(Error::Other("this dataset cannot be written to".into()))
     }
 
     /// Whether the data lives on another machine (for UI badges).

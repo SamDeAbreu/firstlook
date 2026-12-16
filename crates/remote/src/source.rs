@@ -346,40 +346,33 @@ impl DataSource for RemoteSource {
 
     fn save_target(&self) -> std::result::Result<firstlook_core::save::SaveTarget, String> {
         if cfg!(target_arch = "wasm32") {
-            return Err("saving into a file is not available in the browser".into());
-        }
-        if firstlook_core::multi::is_pattern(std::path::Path::new(&self.path)) {
-            return Err("a dataset made of several files cannot take new variables".into());
-        }
-        let format = self.metadata().format.clone();
-        if !format.starts_with("NetCDF") {
-            return Err(format!(
-                "{} is {format}, not NetCDF: FirstLook adds variables only to NetCDF files",
-                self.location.file_name()
-            ));
+            return Err("saving files is not available in the browser".into());
         }
         Ok(firstlook_core::save::SaveTarget {
-            file: self.location.display(),
-            classic: format.starts_with("NetCDF-3"),
+            file: self.path.clone(),
         })
     }
 
-    /// Saved by the agent, next to the data.
+    /// Saved by the agent, on the machine that holds the data.
     #[cfg(not(target_arch = "wasm32"))]
     fn save_derived(
         &self,
         var: &str,
         name: &str,
+        dest: &str,
+        replace: bool,
         cancel: &CancelToken,
         progress: &dyn Fn(f32),
-    ) -> Result<firstlook_core::save::SavedVar> {
+    ) -> Result<firstlook_core::save::SavedFile> {
         self.save_target().map_err(Error::Other)?;
         let (s, handle) = self.handle()?;
-        let Response::Saved { saved, meta, specs } = s.call_progress(
+        let Response::Saved { saved } = s.call_progress(
             Request::SaveDerived {
                 handle,
                 var: var.to_string(),
                 name: name.to_string(),
+                dest: dest.to_string(),
+                replace,
             },
             cancel,
             progress,
@@ -387,9 +380,6 @@ impl DataSource for RemoteSource {
         else {
             return Err(Error::Other("unexpected reply".into()));
         };
-        let title = self.meta.read().title.clone();
-        *self.meta.write() = Arc::new(DatasetMeta { title, ..meta });
-        *self.defined.lock() = specs;
         Ok(saved)
     }
 

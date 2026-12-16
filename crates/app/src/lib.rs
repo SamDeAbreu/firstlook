@@ -513,9 +513,9 @@ pub struct FirstLookApp {
     pub(crate) show_about: bool,
     /// The Derive dialog, when open.
     pub(crate) derive: Option<derive::DeriveForm>,
-    /// The "Save into file" dialog, when open.
+    /// The "Save to new file" dialog, when open.
     pub(crate) save_dialog: Option<save_derived::SaveDialog>,
-    /// A derived variable being saved into its file.
+    /// A derived variable being saved to a new file.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) save_job: Option<save_derived::SaveJob>,
     pub(crate) picker: Option<PaneId>,

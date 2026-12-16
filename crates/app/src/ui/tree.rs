@@ -447,9 +447,9 @@ fn variable_row(
         }
         if derived && !firstlook_core::save::is_companion(v) {
             let r = ui
-                .add_enabled(save.is_ok(), egui::Button::new("Save into file…"))
+                .add_enabled(save.is_ok(), egui::Button::new("Save to new file…"))
                 .on_hover_text(
-                    "Compute all of it and add it to the file as a stored variable (this changes the file)",
+                    "Compute all of it and write it, with its coordinates, to a new NetCDF file (the data file is not changed)",
                 );
             if let Err(why) = save {
                 r.clone().on_disabled_hover_text(why);
@@ -556,8 +556,8 @@ fn details(app: &mut FirstLookApp, ui: &mut Ui) {
                     && !firstlook_core::save::is_companion(v)
                 {
                     let r = ui
-                        .add_enabled(can_save.is_ok(), egui::Button::new("Save into file…").small())
-                        .on_hover_text("Compute all of it and add it to the file as a stored variable (this changes the file)");
+                        .add_enabled(can_save.is_ok(), egui::Button::new("Save to new file…").small())
+                        .on_hover_text("Compute all of it and write it, with its coordinates, to a new NetCDF file (the data file is not changed)");
                     if let Err(why) = &can_save {
                         r.clone().on_disabled_hover_text(why);
                     }

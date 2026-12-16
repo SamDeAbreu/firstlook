@@ -251,7 +251,6 @@ impl State {
             Request::Define { handle, .. }
             | Request::Undefine { handle, .. }
             | Request::SetRadius { handle, .. }
-            | Request::SaveDerived { handle, .. }
             | Request::Redefine { handle, .. } => self.source(*handle).ok().map(|s| s.uid()),
             _ => None,
         };
@@ -499,23 +498,25 @@ impl State {
                     specs: src.derived_specs(),
                 }
             }
-            Request::SaveDerived { handle, var, name } => {
+            Request::SaveDerived {
+                handle,
+                var,
+                name,
+                dest,
+                replace,
+            } => {
                 // `firstlook serve` shares files for viewing only.
                 if self.roots.is_some() {
                     return Err(fail(
                         ErrorKind::BadRequest,
-                        "this server shares its files for reading only: saving into them is turned off",
+                        "this server shares its files for reading only: saving files is turned off",
                     ));
                 }
                 let src = self.source(handle)?;
                 let saved = src
-                    .save_derived(&var, &name, cancel, progress)
+                    .save_derived(&var, &name, &dest, replace, cancel, progress)
                     .map_err(from_core)?;
-                Response::Saved {
-                    saved,
-                    meta: (*src.metadata()).clone(),
-                    specs: src.derived_specs(),
-                }
+                Response::Saved { saved }
             }
             Request::SetCache { bytes } => {
                 self.cache.set_budget(bytes as usize);

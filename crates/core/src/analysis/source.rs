@@ -335,71 +335,6 @@ impl DerivedSource {
         out
     }
 
-    /// Take the base's metadata again, after variables were added to its
-    /// file. The derived variables in `renames` (path, new name) are
-    /// renamed first, keeping their definitions, so the file's new
-    /// variables can take their paths; variables reading them read the
-    /// stored values from then on. A derived variable whose path the file
-    /// now uses as well hides the stored one. Returns (old path, new path).
-    pub fn rebase(&self, renames: &[(String, String)]) -> Vec<(String, String)> {
-        let mut done = vec![];
-        let mut st = self.state.write();
-        for (old, name) in renames {
-            let Some(d) = st.derived.remove(old) else {
-                continue;
-            };
-            let path = join_path(&parent_path(old), name);
-            let mut var = d.var.clone();
-            var.name = name.clone();
-            var.path = path.clone();
-            let mut spec = d.spec.clone();
-            spec.name = name.clone();
-            st.derived.insert(
-                path.clone(),
-                Arc::new(Derived {
-                    seq: d.seq,
-                    spec,
-                    var,
-                    hidden: d.hidden,
-                    helpers: d.helpers.clone(),
-                }),
-            );
-            let mut exprs = self.exprs.lock();
-            if let Some(e) = exprs.remove(old) {
-                exprs.insert(path.clone(), e);
-            }
-            drop(exprs);
-            let mut geoms = self.geoms.lock();
-            if let Some(g) = geoms.remove(old) {
-                geoms.insert(path.clone(), g);
-            }
-            drop(geoms);
-            let mut specs = self.mesh_specs.lock();
-            if let Some(m) = specs.remove(old) {
-                specs.insert(path.clone(), m);
-            }
-            drop(specs);
-            done.push((old.clone(), path));
-        }
-        let mut meta = (*self.base.metadata()).clone();
-        let mut visible: Vec<&Arc<Derived>> = st.derived.values().filter(|d| !d.hidden).collect();
-        visible.sort_by_key(|d| d.seq);
-        for d in visible {
-            insert_var(&mut meta, d.var.clone());
-        }
-        st.meta = Arc::new(meta);
-        drop(st);
-        // Values cached under the old paths are now the file's.
-        let uid = self.uid();
-        self.cache
-            .retain(|k| !(k.source == uid && done.iter().any(|(o, _)| **o == *k.var)));
-        // The file's variables are found from the new metadata.
-        self.geoms
-            .lock()
-            .retain(|p, _| !done.iter().any(|(o, _)| o == p));
-        done
-    }
-
     // ---- for the Python export ----
 
     /// A derived variable's spec and metadata (hidden helpers too).
@@ -2907,10 +2842,12 @@ impl DataSource for DerivedSource {
         &self,
         var: &str,
         name: &str,
+        dest: &str,
+        replace: bool,
         cancel: &CancelToken,
         progress: &dyn Fn(f32),
-    ) -> Result<crate::save::SavedVar> {
-        crate::save::save_derived(self, var, name, cancel, progress)
+    ) -> Result<crate::save::SavedFile> {
+        crate::save::save_derived(self, var, name, dest, replace, cancel, progress)
     }
 }
 

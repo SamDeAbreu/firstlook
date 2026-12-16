@@ -1,53 +1,70 @@
-//! "Save into file…": a derived variable computed in full and added to the
-//! file it comes from (see `firstlook_core::save`), with a dialog, a
-//! progress window and Cancel. Local files are written here, remote ones
-//! by the agent. Not in the browser.
+//! "Save to new file…": a derived variable computed in full and written,
+//! with its coordinates, to a new NetCDF file (see `firstlook_core::save`;
+//! the data file is never changed), with a dialog, a progress window and
+//! Cancel. Local datasets save here, remote ones on their machine through
+//! the agent. Not in the browser.
 
 use crate::FirstLookApp;
 use crate::state::DatasetId;
 use egui::{Color32, RichText};
-use firstlook_core::save::{SaveTarget, SavedVar};
+use firstlook_core::save::SaveTarget;
+#[cfg(not(target_arch = "wasm32"))]
+use firstlook_core::save::SavedFile;
 
 const WARN: Color32 = Color32::from_rgb(0xE6, 0xB4, 0x50);
 const BAD: Color32 = Color32::from_rgb(0xE0, 0x6C, 0x6C);
 
-/// The dialog asking for a name before saving.
+/// The dialog asking for a name and a file before saving.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct SaveDialog {
     dataset: DatasetId,
     /// The derived variable.
     var: String,
     var_name: String,
-    /// Its group (for the name check).
-    group: String,
+    /// Its name in the new file.
     name: String,
+    /// The new file (a path on the machine holding the data).
+    dest: String,
+    /// Whether `dest` was typed (else it follows the name).
+    dest_edited: bool,
+    /// Replace a file already at `dest`.
+    replace: bool,
+    /// Open the new file once saved.
+    open_after: bool,
     target: SaveTarget,
-    /// Why the file cannot be written, found when the dialog opened.
-    unwritable: Option<String>,
+    /// `ssh://host` for remote datasets.
+    remote: Option<String>,
     bytes: u64,
 }
 
 /// A save in progress.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct SaveJob {
-    dataset: DatasetId,
     name: String,
     file: String,
+    remote: Option<String>,
+    open_after: bool,
     cancel: firstlook_core::CancelToken,
     progress: std::sync::Arc<std::sync::atomic::AtomicU32>,
-    rx: std::sync::mpsc::Receiver<Result<SavedVar, String>>,
+    rx: std::sync::mpsc::Receiver<Result<SavedFile, String>>,
 }
 
-/// Whether derived variables of this dataset can be saved into its file
-/// (the menu item is disabled with the reason otherwise).
+/// Whether derived variables of this dataset can be saved (the menu item
+/// is disabled with the reason otherwise).
 pub(crate) fn can_save(source: &dyn firstlook_core::DataSource) -> Result<SaveTarget, String> {
     if cfg!(target_arch = "wasm32") {
-        return Err("Saving into a file is only available in the desktop app".into());
+        return Err("Saving files is only available in the desktop app".into());
     }
     source.save_target()
 }
 
+/// The last part of a path.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
 impl FirstLookApp {
-    /// Open the "Save into file" dialog for derived variable `path`.
+    /// Open the "Save to new file" dialog for derived variable `path`.
     pub(crate) fn open_save_derived(&mut self, dataset: DatasetId, path: &str) {
         let Some(ds) = self.dataset(dataset) else {
             return;
@@ -62,49 +79,23 @@ impl FirstLookApp {
                 return;
             }
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        let unwritable = match ds.source.location() {
-            firstlook_core::Location::Local(p) => firstlook_core::save::check_writable(p)
-                .err()
-                .map(|e| e.to_string()),
-            // The agent checks when saving.
-            firstlook_core::Location::Remote { .. } => None,
+        let remote = match ds.source.location() {
+            firstlook_core::Location::Remote { host, .. } => Some(format!("ssh://{host}")),
+            firstlook_core::Location::Local(_) => None,
         };
-        #[cfg(target_arch = "wasm32")]
-        let unwritable = None;
         self.save_dialog = Some(SaveDialog {
             dataset,
             var: path.to_string(),
             var_name: v.name.clone(),
-            group: firstlook_core::model::parent_path(path),
             name: v.name.clone(),
+            dest: target.default_dest(&v.name),
+            dest_edited: false,
+            replace: false,
+            open_after: false,
             target,
-            unwritable,
+            remote,
             bytes: firstlook_core::save::estimated_bytes(&v),
         });
-    }
-
-    /// Why `name` cannot be used, if it cannot (checked as it is typed;
-    /// the save checks the rest).
-    fn save_name_problem(&self, d: &SaveDialog) -> Option<String> {
-        if let Err(e) = firstlook_core::save::valid_name(&d.name) {
-            return Some(e);
-        }
-        let meta = &self.dataset(d.dataset)?.meta;
-        let path = firstlook_core::model::join_path(&d.group, &d.name);
-        match meta.variable(&path) {
-            Some(_) if path == d.var => None,
-            Some(v) if v.attr_str(firstlook_core::analysis::DERIVED_ATTR).is_some() => {
-                Some(format!(
-                    "{} is another derived variable: choose another name",
-                    d.name
-                ))
-            }
-            // Left by a save that stopped: saving again completes it.
-            Some(v) if v.attr_str(firstlook_core::save::INCOMPLETE_ATTR).is_some() => None,
-            Some(_) => Some(format!("The file already has a variable {}", d.name)),
-            None => None,
-        }
     }
 
     /// Start saving what the dialog describes.
@@ -117,19 +108,19 @@ impl FirstLookApp {
         let cancel = firstlook_core::CancelToken::new();
         let progress = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0f32.to_bits()));
         let (tx, rx) = std::sync::mpsc::channel();
-        let (var, name) = (d.var.clone(), d.name.clone());
+        let (var, name, dest, replace) = (d.var.clone(), d.name.clone(), d.dest.clone(), d.replace);
         let (c, p) = (cancel.clone(), progress.clone());
         // Its own thread: it may take minutes, and the I/O pool stays free.
         let spawned = std::thread::Builder::new()
             .name("firstlook-save".into())
             .spawn(move || {
                 let r = src
-                    .save_derived(&var, &name, &c, &|f| {
+                    .save_derived(&var, &name, &dest, replace, &c, &|f| {
                         p.store(f.to_bits(), std::sync::atomic::Ordering::Relaxed)
                     })
                     .map_err(|e| match e {
                         firstlook_core::Error::Cancelled => {
-                            "Saving was cancelled; the file was not changed".to_string()
+                            "Saving was cancelled: no file was written".to_string()
                         }
                         e => e.to_string(),
                     });
@@ -140,16 +131,17 @@ impl FirstLookApp {
             return;
         }
         self.save_job = Some(SaveJob {
-            dataset: d.dataset,
             name: d.name.clone(),
-            file: d.target.file.clone(),
+            file: d.dest.clone(),
+            remote: d.remote.clone(),
+            open_after: d.open_after,
             cancel,
             progress,
             rx,
         });
     }
 
-    /// A save finished: show the stored variable and follow renames.
+    /// A save finished: say so, and open the file if asked.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn poll_save(&mut self) {
         let Some(job) = &self.save_job else { return };
@@ -163,20 +155,6 @@ impl FirstLookApp {
         let Some(job) = self.save_job.take() else {
             return;
         };
-        self.on_saved(job.dataset, &job.name, &job.file, result);
-    }
-
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn on_saved(
-        &mut self,
-        dataset: DatasetId,
-        name: &str,
-        file: &str,
-        result: Result<SavedVar, String>,
-    ) {
-        // Metadata changes even after a failed write (an incomplete
-        // variable may now be in the file).
-        self.refresh_meta(dataset);
         let saved = match result {
             Ok(s) => s,
             Err(e) => {
@@ -184,59 +162,75 @@ impl FirstLookApp {
                 return;
             }
         };
-        let Some(ds) = self.dataset(dataset) else {
-            return;
-        };
-        let uid = ds.source.uid();
-        let loc = crate::view::location_key(ds.source.location());
-        // A derived variable renamed so the stored one could take its name:
-        // panes, history and the selection follow it, and tiles cached
-        // under the old path go (it is the file's now).
-        let old: Vec<String> = saved.renamed.iter().map(|(o, _)| o.clone()).collect();
-        if !old.is_empty() {
-            self.store.drop_vars(uid, &old);
-            for (o, n) in &saved.renamed {
-                self.rename_in_history(&loc, o, n);
+        let mut msg = format!(
+            "Saved {} to {}{}",
+            job.name,
+            saved.file,
+            if saved.replaced {
+                " (replacing the file there)"
+            } else {
+                ""
             }
-            let renamed = saved.renamed.clone();
-            self.rebuild_panes_of(dataset, &old, &|p: &str| {
-                renamed
-                    .iter()
-                    .find(|(o, _)| o == p)
-                    .map(|(_, n)| n.clone())
-                    .unwrap_or_else(|| p.to_string())
-            });
-            if let Some((d, p)) = &mut self.selected
-                && *d == dataset
-                && let Some((_, n)) = saved.renamed.iter().find(|(o, _)| o == p)
-            {
-                *p = n.clone();
-            }
-        }
-        let file_name = file.rsplit(['/', '\\']).next().unwrap_or(file);
-        let mut msg = format!("Saved {name} into {file_name}");
-        let added: Vec<&str> = saved.dims.iter().map(|(d, _)| d.as_str()).collect();
-        if !added.is_empty() {
-            msg.push_str(&format!(
-                ", with the new dimension{} {}",
-                if added.len() == 1 { "" } else { "s" },
-                added.join(", ")
-            ));
-        }
-        if !saved.dropped.is_empty() {
-            msg.push_str(&format!(
-                " (without its length-1 {})",
-                saved.dropped.join(", ")
-            ));
-        }
-        if let Some((_, n)) = saved.renamed.first() {
-            msg.push_str(&format!(
-                ". The derived variable is now {}",
-                n.rsplit('/').next().unwrap_or(n)
-            ));
+        );
+        if !saved.with.is_empty() {
+            msg.push_str(&format!(", with {}", saved.with.join(", ")));
         }
         self.notify(crate::NoticeKind::Info, msg);
+        if job.open_after {
+            let path = match &job.remote {
+                Some(host) => format!("{host}{}", saved.file),
+                None => saved.file.clone(),
+            };
+            self.open_path(std::path::PathBuf::from(path));
+        }
     }
+}
+
+/// Why the dialog cannot save yet, if it cannot (the save checks the rest).
+fn problem(d: &SaveDialog) -> Option<String> {
+    if let Err(e) = firstlook_core::save::valid_name(&d.name) {
+        return Some(e);
+    }
+    let dest = d.dest.trim();
+    if dest.is_empty() {
+        return Some("Give the new file's path".into());
+    }
+    let absolute =
+        dest.starts_with('/') || (d.remote.is_none() && std::path::Path::new(dest).is_absolute());
+    if !absolute {
+        return Some("Give the full path of the new file".into());
+    }
+    if d.remote.is_none() {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let p = std::path::Path::new(dest);
+            if !p.parent().is_some_and(|f| f.is_dir()) {
+                return Some("That folder does not exist".into());
+            }
+            if p.is_dir() {
+                return Some("That is a folder: give a file name".into());
+            }
+            if firstlook_core::backends::netcdf::is_open(p) {
+                return Some(
+                    "That file is open in FirstLook: it is never replaced. Choose another".into(),
+                );
+            }
+            if p.exists() && !d.replace {
+                return Some("A file of that name exists: choose another, or replace it".into());
+            }
+        }
+    }
+    None
+}
+
+/// Whether a local file exists at the dialog's path (remote: unknown).
+fn exists(d: &SaveDialog) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if d.remote.is_none() {
+        return std::path::Path::new(d.dest.trim()).is_file();
+    }
+    let _ = d;
+    false
 }
 
 /// Draw the dialog and the progress window.
@@ -249,12 +243,6 @@ pub(crate) fn show(app: &mut FirstLookApp, ctx: &egui::Context) {
     let Some(mut d) = app.save_dialog.take() else {
         return;
     };
-    let problem = d.unwritable.clone().or_else(|| app.save_name_problem(&d));
-    let completing = app.dataset(d.dataset).is_some_and(|ds| {
-        ds.meta
-            .variable(&firstlook_core::model::join_path(&d.group, &d.name))
-            .is_some_and(|v| v.attr_str(firstlook_core::save::INCOMPLETE_ATTR).is_some())
-    });
     #[cfg(not(target_arch = "wasm32"))]
     let busy = app.save_job.is_some();
     #[cfg(target_arch = "wasm32")]
@@ -262,15 +250,15 @@ pub(crate) fn show(app: &mut FirstLookApp, ctx: &egui::Context) {
     let mut open = true;
     let mut go = false;
     let mut cancel = false;
-    egui::Window::new("Save into file")
+    egui::Window::new("Save to new file")
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .default_width(460.0)
+        .default_width(500.0)
         .anchor(egui::Align2::CENTER_TOP, [0.0, 60.0])
         .show(ctx, |ui| {
             ui.label(format!(
-                "Compute all of {} and add it to its file as a stored variable.",
+                "Compute all of {} and write it, with its coordinates, to a new NetCDF file. The data file is not changed.",
                 d.var_name
             ));
             ui.add_space(4.0);
@@ -279,12 +267,27 @@ pub(crate) fn show(app: &mut FirstLookApp, ctx: &egui::Context) {
                 .spacing([10.0, 6.0])
                 .show(ui, |ui| {
                     ui.label("Name");
-                    ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(260.0))
-                        .on_hover_text("The variable's name in the file");
+                    let r = ui
+                        .add(egui::TextEdit::singleline(&mut d.name).desired_width(320.0))
+                        .on_hover_text("The variable's name in the new file");
+                    if r.changed() && !d.dest_edited {
+                        d.dest = d.target.default_dest(d.name.trim());
+                    }
                     ui.end_row();
                     ui.label("File");
-                    ui.add(egui::Label::new(RichText::new(&d.target.file).monospace()).wrap())
-                        .on_hover_text("Where it is added (this file is changed)");
+                    let r = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut d.dest)
+                                .desired_width(320.0)
+                                .font(egui::TextStyle::Monospace),
+                        )
+                        .on_hover_text(match &d.remote {
+                            Some(h) => format!("The new file's full path on {h}"),
+                            None => "The new file's full path".to_string(),
+                        });
+                    if r.changed() {
+                        d.dest_edited = true;
+                    }
                     ui.end_row();
                     ui.label("Size");
                     ui.label(format!(
@@ -293,46 +296,32 @@ pub(crate) fn show(app: &mut FirstLookApp, ctx: &egui::Context) {
                     ));
                     ui.end_row();
                 });
-            ui.add_space(6.0);
+            ui.add_space(4.0);
+            let there = exists(&d);
+            if d.remote.is_some() || there {
+                ui.checkbox(&mut d.replace, "Replace the file if one has that name")
+                    .on_hover_text(
+                        "The old file is replaced only once the new one is complete. A file open in FirstLook is never replaced",
+                    );
+                if there && d.replace {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} exists and will be replaced.",
+                            file_name(d.dest.trim())
+                        ))
+                        .color(WARN),
+                    );
+                }
+            }
+            ui.checkbox(&mut d.open_after, "Open the new file when saved");
             ui.label(
                 RichText::new(
-                    "This changes the original file. Make a backup first if it matters. Other programs that have the file open (another FirstLook, Python, ncview) may fail or read wrong values while it is written: close them first.",
-                )
-                .color(WARN),
-            );
-            if d.target.classic {
-                ui.label(
-                    RichText::new(
-                        "This is a NetCDF-3 file: adding a variable can rewrite the whole file, which takes long for a big one.",
-                    )
-                    .color(WARN),
-                );
-            }
-            if d.name == d.var_name {
-                ui.label(
-                    RichText::new(format!(
-                        "The derived variable keeps its definition, renamed {}_derived.",
-                        d.var_name
-                    ))
-                    .weak(),
-                );
-            }
-            if completing {
-                ui.label(
-                    RichText::new(format!(
-                        "The file has a {} left incomplete by a save that stopped: saving writes all its values.",
-                        d.name
-                    ))
-                    .color(WARN),
-                );
-            }
-            ui.label(
-                RichText::new(
-                    "If saving stops part-way, the file keeps the variable, marked firstlook_incomplete; saving again under its name completes it (NetCDF cannot delete variables).",
+                    "It is written under a temporary name and named only once complete: if saving stops, nothing is left under that name.",
                 )
                 .weak()
                 .small(),
             );
+            let problem = problem(&d);
             if let Some(p) = &problem {
                 ui.colored_label(BAD, p);
             }
@@ -350,6 +339,8 @@ pub(crate) fn show(app: &mut FirstLookApp, ctx: &egui::Context) {
             });
         });
     if go {
+        d.name = d.name.trim().to_string();
+        d.dest = d.dest.trim().to_string();
         #[cfg(not(target_arch = "wasm32"))]
         app.start_save(&d);
         return;
@@ -367,21 +358,12 @@ fn progress(app: &mut FirstLookApp, ctx: &egui::Context) {
         return;
     }
     let f = f32::from_bits(job.progress.load(std::sync::atomic::Ordering::Relaxed));
-    egui::Window::new("Saving into file")
+    egui::Window::new("Saving to new file")
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::LEFT_BOTTOM, [16.0, -48.0])
         .show(ctx, |ui| {
-            let file = job.file.rsplit(['/', '\\']).next().unwrap_or(&job.file);
-            ui.label(format!(
-                "{} {} into {file}",
-                if f < firstlook_core::save::COMPUTE_SHARE {
-                    "Computing"
-                } else {
-                    "Writing"
-                },
-                job.name
-            ));
+            ui.label(format!("Saving {} to {}", job.name, file_name(&job.file)));
             ui.add(
                 egui::ProgressBar::new(f)
                     .desired_width(240.0)
@@ -391,7 +373,7 @@ fn progress(app: &mut FirstLookApp, ctx: &egui::Context) {
                 ui.label(RichText::new("Stopping…").weak());
             } else if ui
                 .button("Cancel")
-                .on_hover_text("Stop. Before writing starts, the file is left as it was")
+                .on_hover_text("Stop: no file is written")
                 .clicked()
             {
                 job.cancel.cancel();

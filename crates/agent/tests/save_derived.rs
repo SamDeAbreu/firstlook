@@ -1,6 +1,6 @@
-//! Saving a derived variable into a remote file: the agent computes and
-//! writes it next to the data, reports progress, and the client's metadata
-//! follows. Runs the agent in this process over pipes, on a copy of a
+//! Saving a derived variable from a remote dataset: the agent computes it
+//! and writes a new file on its machine, reporting progress; the data file
+//! and the client's dataset stay as they were. Runs the agent in this process over pipes, on a copy of a
 //! fixture.
 
 use firstlook_agent::{Config, serve};
@@ -58,13 +58,19 @@ fn values(src: &dyn DataSource, v: &Variable) -> Vec<u32> {
 }
 
 #[test]
-fn the_agent_saves_derived_variables_into_its_file() {
+fn the_agent_saves_derived_variables_to_new_files() {
     let path = copy();
+    let before = std::fs::read(&path).unwrap();
     let s = connect();
     let host = RemoteHost::new("test");
     host.set_session(s.clone());
     let remote = host.open(&path.to_string_lossy()).unwrap();
-    assert!(!remote.save_target().unwrap().classic);
+    let target = remote.save_target().unwrap();
+    let dest = target.default_dest("half");
+    assert_eq!(
+        PathBuf::from(&dest),
+        path.parent().unwrap().join("cf_basic_half.nc")
+    );
     let var = remote
         .define(&DerivedSpec {
             name: "half".into(),
@@ -78,52 +84,60 @@ fn the_agent_saves_derived_variables_into_its_file() {
         })
         .unwrap();
     let want = values(remote.as_ref(), &var);
+    let meta = remote.metadata();
 
-    // Under its own name: the derived variable is renamed.
     let steps = std::sync::Mutex::new(vec![]);
     let saved = remote
-        .save_derived(&var.path, "half", &CancelToken::new(), &|f| {
+        .save_derived(&var.path, "half", &dest, false, &CancelToken::new(), &|f| {
             steps.lock().unwrap().push(f)
         })
         .unwrap();
     assert!(!steps.lock().unwrap().is_empty(), "no progress reported");
-    assert_eq!(saved.path, "/half");
-    assert_eq!(
-        saved.renamed,
-        vec![("/half".to_string(), "/half_derived".to_string())]
-    );
-    // The client's metadata and specs follow.
-    let meta = remote.metadata();
-    let stored = meta.variable("/half").unwrap().clone();
-    assert!(stored.attr("firstlook_derived").is_none());
-    assert!(stored.attr_str("firstlook_derivation").is_some());
-    assert!(meta.variable("/half_derived").is_some());
-    assert_eq!(meta.title, "cf_basic.nc");
-    assert!(
-        remote
-            .derived_specs()
-            .iter()
-            .any(|s| s.name == "half_derived")
-    );
-    assert_eq!(values(remote.as_ref(), &stored), want);
-    let renamed = meta.variable("/half_derived").unwrap().clone();
-    assert_eq!(values(remote.as_ref(), &renamed), want);
+    assert_eq!(saved.file, dest);
+    assert!(saved.with.contains(&"lat".to_string()), "{:?}", saved.with);
+    // The dataset is as it was.
+    let paths = |m: &firstlook_core::DatasetMeta| {
+        m.all_variables()
+            .map(|v| v.path.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(paths(&remote.metadata()), paths(&meta));
+    assert!(remote.derived_specs().iter().any(|s| s.name == "half"));
 
-    // A name the file uses is refused, with the reason.
+    // An existing file is kept, and the data file is never replaced.
     let e = remote
-        .save_derived("/half_derived", "sst", &CancelToken::new(), &|_| {})
+        .save_derived(
+            &var.path,
+            "half",
+            &dest,
+            false,
+            &CancelToken::new(),
+            &|_| {},
+        )
         .unwrap_err()
         .to_string();
-    assert!(e.contains("already has a variable"), "{e}");
+    assert!(e.contains("exists"), "{e}");
+    let e = remote
+        .save_derived(
+            &var.path,
+            "half",
+            &path.to_string_lossy(),
+            true,
+            &CancelToken::new(),
+            &|_| {},
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("open in FirstLook"), "{e}");
 
-    // Close the files before reading the file here (it would be open twice
-    // in this process) and before the test returns (the agent runs in this
+    // Close the files before the test returns (the agent runs in this
     // process: see large_replies.rs).
     std::mem::forget(remote);
     for h in 0..=4 {
         let _ = s.call(Request::Close { handle: h }, &CancelToken::new());
     }
-    let local = open_path(&path).unwrap();
+    assert!(std::fs::read(&path).unwrap() == before);
+    let local = open_path(std::path::Path::new(&dest)).unwrap();
     let v = local.metadata().variable("/half").unwrap().clone();
     assert_eq!(values(local.as_ref(), &v), want);
     drop(local);
@@ -168,7 +182,14 @@ fn a_served_folder_is_read_only() {
         })
         .unwrap();
     let e = remote
-        .save_derived(&var.path, "twice_saved", &CancelToken::new(), &|_| {})
+        .save_derived(
+            &var.path,
+            "twice_saved",
+            &path.with_file_name("t.nc").to_string_lossy(),
+            false,
+            &CancelToken::new(),
+            &|_| {},
+        )
         .unwrap_err()
         .to_string();
     assert!(e.contains("reading only"), "{e}");
