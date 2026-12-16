@@ -48,7 +48,8 @@ fn wait(
     while !done(h) {
         assert!(
             start.elapsed() < Duration::from_secs(30),
-            "timed out waiting for {what}"
+            "timed out waiting for {what}; notices: {:?}",
+            h.state().notice_texts()
         );
         h.step();
         std::thread::sleep(Duration::from_millis(10));
@@ -715,8 +716,13 @@ fn a_derived_variable_is_saved_to_a_new_file_from_the_data_panel() {
     std::fs::copy(data("cf_basic.nc"), &path).unwrap();
     let before = std::fs::read(&path).unwrap();
     let mut h = app(vec![path.clone()]);
-    wait(&mut h, "the map", |h| h.state().focused_id().is_some());
-    let p = h.state_mut().define_formula("doubled = sst * 2").unwrap();
+    wait(&mut h, "the file and its map", |h| {
+        h.state().first_dataset().is_some() && h.state().focused_id().is_some()
+    });
+    let p = h
+        .state_mut()
+        .define_formula("doubled = sst * 2")
+        .unwrap_or_else(|e| panic!("{e}; notices: {:?}", h.state().notice_texts()));
     assert_eq!(p, "/doubled");
     wait(&mut h, "the derived variable in the tree", |h| {
         row_starting(h, "∂ doubled")
