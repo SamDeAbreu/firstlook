@@ -60,6 +60,12 @@ fn save_and_compare(src: &DerivedSource, path: &Path, var: &str, name: &str) -> 
     let meta = src.metadata();
     let derived = meta.variable(var).unwrap().clone();
     let want = values(src, &derived);
+    // Everything already in the file, to check the save leaves it as it was.
+    let before: Vec<(Variable, Vec<f32>)> = meta
+        .all_variables()
+        .filter(|v| !src.is_derived(&v.path) && v.dtype.is_numeric())
+        .map(|v| (v.clone(), values(src, v)))
+        .collect();
     let steps = std::sync::Mutex::new(vec![]);
     let saved = src
         .save_derived(var, name, &CancelToken::new(), &|f| {
@@ -90,6 +96,27 @@ fn save_and_compare(src: &DerivedSource, path: &Path, var: &str, name: &str) -> 
     assert!(v.attr("firstlook_derived").is_none());
     assert!(v.attr("_FillValue").is_some());
     assert!(v.attr(firstlook_core::save::INCOMPLETE_ATTR).is_none());
+    // The variables that were there: same dimensions, type, attributes and
+    // values, bit for bit (where the data sit in the file may change).
+    let now = fresh.metadata();
+    // (A variable left incomplete by a stopped save is completed: skipped.)
+    for (old, vals) in before.iter().filter(|(v, _)| v.path != saved.path) {
+        let new = now
+            .variable(&old.path)
+            .unwrap_or_else(|| panic!("{} gone", old.path));
+        // Debug strings, as NaN fill values are not equal to themselves.
+        assert_eq!(
+            format!("{:?}", (&new.dims, new.dtype, &new.attrs)),
+            format!("{:?}", (&old.dims, old.dtype, &old.attrs)),
+            "{} changed",
+            old.path
+        );
+        assert!(
+            same_bits(&values(fresh.as_ref(), new), vals),
+            "{} values changed",
+            old.path
+        );
+    }
     drop(fresh);
     other_library_reads(path, &saved.path);
     v
@@ -99,6 +126,28 @@ fn save_and_compare(src: &DerivedSource, path: &Path, var: &str, name: &str) -> 
 /// newer than FirstLook's), it opens the file and reads the variable.
 /// Renaming a variable after writing it once left files that newer HDF5
 /// versions refuse ("NetCDF: HDF error").
+/// Python reads the saved variable, and every variable of the original
+/// fixture (argv 3) is unchanged: dimensions, attributes and raw values.
+const PY_CHECK: &str = r#"
+import sys, netCDF4, numpy as np
+new, old = netCDF4.Dataset(sys.argv[1]), netCDF4.Dataset(sys.argv[3])
+new[sys.argv[2]][:]
+def walk(g):
+    yield g
+    for s in g.groups.values():
+        yield from walk(s)
+for go in walk(old):
+    gn = new[go.path] if go.path != "/" else new
+    for name, vo in go.variables.items():
+        vn = gn.variables[name]
+        vo.set_auto_maskandscale(False); vn.set_auto_maskandscale(False)
+        assert vn.dimensions == vo.dimensions, name
+        assert vn.dtype == vo.dtype, name
+        assert {k: str(vn.getncattr(k)) for k in vn.ncattrs()} == {k: str(vo.getncattr(k)) for k in vo.ncattrs()}, name
+        a, b = np.asarray(vo[:]), np.asarray(vn[:])
+        assert a.shape == b.shape and a.tobytes() == b.tobytes(), name + " values"
+"#;
+
 fn other_library_reads(path: &Path, var: &str) {
     // Started like the app starts programs: see `fdlimit::spawning`.
     let run = |args: &[&std::ffi::OsStr]| {
@@ -114,14 +163,15 @@ fn other_library_reads(path: &Path, var: &str) {
     }
     let out = run(&[
         "-c".as_ref(),
-        "import sys, netCDF4\nd = netCDF4.Dataset(sys.argv[1])\nd[sys.argv[2]][:]".as_ref(),
+        PY_CHECK.as_ref(),
         path.as_os_str(),
         var.as_ref(),
+        data(path.file_name().unwrap().to_str().unwrap()).as_os_str(),
     ])
     .unwrap();
     assert!(
         out.status.success(),
-        "Python's netCDF4 cannot read {var}: {}",
+        "Python's netCDF4: {var} unreadable or the file's other variables changed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 }
