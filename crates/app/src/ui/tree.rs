@@ -15,6 +15,7 @@ enum Action {
     Close(DatasetId),
     Derive(DatasetId, String),
     RemoveDerived(DatasetId, String),
+    SaveDerived(DatasetId, String),
     EditDerived(DatasetId, String),
     Overlay(DatasetId, String),
     Points(DatasetId, String),
@@ -111,9 +112,12 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
                             firstlook_core::Location::Remote { host, .. } => Some(host.clone()),
                             _ => None,
                         };
+                        // Whether derived variables can be saved into the file.
+                        let save = crate::save_derived::can_save(ds.source.as_ref()).map(|_| ());
                         dataset_node(
                             ui,
                             ds.id,
+                            &save,
                             &ds.display_name(),
                             remote.as_deref(),
                             &ds.meta,
@@ -133,6 +137,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
         Some(Action::Overlay(d, v)) => app.overlay_on_focused(d, &v),
         Some(Action::Points(d, v)) => app.open_points(d, &v),
         Some(Action::RemoveDerived(d, v)) => app.remove_derived(d, &v),
+        Some(Action::SaveDerived(d, v)) => app.open_save_derived(d, &v),
         Some(Action::EditDerived(d, v)) => app.open_edit_derived(d, &v),
         Some(Action::Close(d)) => app.close_dataset(d),
         None => {}
@@ -143,6 +148,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut Ui) {
 fn dataset_node(
     ui: &mut Ui,
     id: DatasetId,
+    save: &Result<(), String>,
     name: &str,
     remote: Option<&str>,
     meta: &DatasetMeta,
@@ -190,11 +196,11 @@ fn dataset_node(
         })
         .body(|ui| {
             if query.is_empty() {
-                group_node(ui, id, meta, &meta.root, plotted, selected, action);
+                group_node(ui, id, save, meta, &meta.root, plotted, selected, action);
             } else {
                 let mut n = 0;
                 for v in meta.all_variables().filter(|v| matches(v, query)) {
-                    variable_row(ui, id, meta, v, true, plotted, selected, action);
+                    variable_row(ui, id, save, meta, v, true, plotted, selected, action);
                     n += 1;
                 }
                 if n == 0 {
@@ -213,9 +219,11 @@ fn is_coordinate(meta: &DatasetMeta, v: &Variable) -> bool {
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn group_node(
     ui: &mut Ui,
     id: DatasetId,
+    save: &Result<(), String>,
     meta: &DatasetMeta,
     g: &Group,
     plotted: Option<&(DatasetId, String)>,
@@ -225,7 +233,7 @@ fn group_node(
     let (coords, data): (Vec<&Variable>, Vec<&Variable>) =
         g.variables.iter().partition(|v| is_coordinate(meta, v));
     for v in &data {
-        variable_row(ui, id, meta, v, false, plotted, selected, action);
+        variable_row(ui, id, save, meta, v, false, plotted, selected, action);
     }
     if !coords.is_empty() {
         let cid = ui.make_persistent_id(("coords", id, &g.path));
@@ -239,7 +247,7 @@ fn group_node(
         })
         .body(|ui| {
             for v in &coords {
-                variable_row(ui, id, meta, v, false, plotted, selected, action);
+                variable_row(ui, id, save, meta, v, false, plotted, selected, action);
             }
         });
     }
@@ -251,7 +259,7 @@ fn group_node(
                 let r = ui.label(RichText::new(&sub.name).strong());
                 r.on_hover_text(format!("Group {}", sub.path));
             })
-            .body(|ui| group_node(ui, id, meta, sub, plotted, selected, action));
+            .body(|ui| group_node(ui, id, save, meta, sub, plotted, selected, action));
     }
 }
 
@@ -305,6 +313,7 @@ fn derive_button(app: &mut FirstLookApp, ui: &mut Ui) {
 fn variable_row(
     ui: &mut Ui,
     id: DatasetId,
+    save: &Result<(), String>,
     meta: &DatasetMeta,
     v: &Variable,
     show_path: bool,
@@ -436,6 +445,19 @@ fn variable_row(
         {
             *action = Some(Action::EditDerived(id, path.clone()));
         }
+        if derived && !firstlook_core::save::is_companion(v) {
+            let r = ui
+                .add_enabled(save.is_ok(), egui::Button::new("Save into file…"))
+                .on_hover_text(
+                    "Compute all of it and add it to the file as a stored variable (this changes the file)",
+                );
+            if let Err(why) = save {
+                r.clone().on_disabled_hover_text(why);
+            }
+            if r.clicked() {
+                *action = Some(Action::SaveDerived(id, path.clone()));
+            }
+        }
         if derived && ui.button("Remove this derived variable").clicked() {
             *action = Some(Action::RemoveDerived(id, path));
         }
@@ -469,6 +491,7 @@ fn details(app: &mut FirstLookApp, ui: &mut Ui) {
     let meta = ds.meta.clone();
     let open_ms = ds.open_ms;
     let location = ds.source.location().display();
+    let can_save = crate::save_derived::can_save(ds.source.as_ref());
     ui.separator();
     egui::ScrollArea::vertical()
         .id_salt("details_scroll")
@@ -519,6 +542,7 @@ fn details(app: &mut FirstLookApp, ui: &mut Ui) {
                 return;
             };
             let mut edit = false;
+            let mut save = false;
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(&v.name).strong().size(14.0));
                 badge(ui, v.dtype.name(), "Storage type");
@@ -528,9 +552,23 @@ fn details(app: &mut FirstLookApp, ui: &mut Ui) {
                         .on_hover_text("Change this derived variable's definition")
                         .clicked();
                 }
+                if v.attr_str(firstlook_core::analysis::DERIVED_ATTR).is_some()
+                    && !firstlook_core::save::is_companion(v)
+                {
+                    let r = ui
+                        .add_enabled(can_save.is_ok(), egui::Button::new("Save into file…").small())
+                        .on_hover_text("Compute all of it and add it to the file as a stored variable (this changes the file)");
+                    if let Err(why) = &can_save {
+                        r.clone().on_disabled_hover_text(why);
+                    }
+                    save = r.clicked();
+                }
             });
             if edit {
                 app.open_edit_derived(id, &path);
+            }
+            if save {
+                app.open_save_derived(id, &path);
             }
             if let Some(ln) = v.attr_str("long_name") {
                 ui.label(RichText::new(ln).weak());

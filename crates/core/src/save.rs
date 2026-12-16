@@ -31,6 +31,9 @@ use serde::{Deserialize, Serialize};
 /// Largest piece computed and written at once (bytes of `f32`).
 pub const PIECE_BYTES: usize = 64 << 20;
 
+/// Share of the progress of a save spent computing (the rest is writing).
+pub const COMPUTE_SHARE: f32 = 0.8;
+
 /// Attribute describing how a saved variable was computed.
 pub const DERIVATION_ATTR: &str = "firstlook_derivation";
 
@@ -196,6 +199,12 @@ pub fn saved_attrs(var: &Variable) -> Vec<Attribute> {
     out
 }
 
+/// Whether `var` is the coordinate of its own dimension (a section's
+/// distance), which is saved with the variable using it, not alone.
+pub fn is_companion(var: &Variable) -> bool {
+    var.dims.len() == 1 && var.dims[0].name == var.name
+}
+
 /// Fails unless the file at `path` can be opened for writing.
 pub fn check_writable(path: &std::path::Path) -> Result<()> {
     std::fs::OpenOptions::new()
@@ -239,9 +248,6 @@ mod native {
     use crate::source::{CancelToken, DataSource, Location};
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::path::{Path, PathBuf};
-
-    /// Share of the progress bar for computing (the rest is writing).
-    const COMPUTE_SHARE: f32 = 0.8;
 
     /// Save derived variable `var` of `src` into the file `src` reads, as
     /// `name` in the same group, computing all of it. See the module
@@ -361,6 +367,12 @@ mod native {
         };
         if derived.name.starts_with("__firstlook") {
             return fail(format!("{} is an internal helper", derived.name));
+        }
+        if is_companion(&derived) {
+            return fail(format!(
+                "{} is a section's distance coordinate: it is saved with its section",
+                derived.name
+            ));
         }
         valid_name(name).map_err(Error::Other)?;
         let group = parent_path(var);

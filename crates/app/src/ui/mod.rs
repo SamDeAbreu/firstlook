@@ -133,6 +133,7 @@ pub fn show(app: &mut FirstLookApp, ui: &mut egui::Ui) {
     }
     about::show(app, &ctx);
     crate::derive::dialog(app, &ctx);
+    crate::save_derived::show(app, &ctx);
     #[cfg(not(target_arch = "wasm32"))]
     export_ui::dialog(app, &ctx);
     #[cfg(not(target_arch = "wasm32"))]
