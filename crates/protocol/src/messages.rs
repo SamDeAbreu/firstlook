@@ -126,6 +126,15 @@ pub enum Request {
         handle: Handle,
         radius: f64,
     },
+    /// Compute all of derived variable `var` and add it to the dataset's
+    /// file as `name` (see `firstlook_core::save`). While it runs the agent
+    /// sends `Progress` replies with this request's id; the last reply is
+    /// `Saved`. Cancel stops it.
+    SaveDerived {
+        handle: Handle,
+        var: String,
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -232,6 +241,15 @@ pub enum Response {
     },
     /// Answer to `Python`.
     Python(firstlook_core::analysis::PythonCode),
+    /// How far a long request has come (0 to 1); more replies follow.
+    Progress(f32),
+    /// Answer to `SaveDerived`: what was saved, the dataset's metadata now
+    /// and the specs of its derived variables (renamed ones included).
+    Saved {
+        saved: firstlook_core::save::SavedVar,
+        meta: DatasetMeta,
+        specs: Vec<DerivedSpec>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

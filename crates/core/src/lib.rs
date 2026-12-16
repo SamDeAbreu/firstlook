@@ -19,6 +19,7 @@ pub mod model;
 pub mod multi;
 pub mod open;
 pub mod resume;
+pub mod save;
 pub mod selection;
 pub mod series;
 pub mod source;

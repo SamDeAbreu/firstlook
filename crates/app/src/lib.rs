@@ -16,6 +16,7 @@ mod python_code;
 pub mod remote;
 #[cfg(not(target_arch = "wasm32"))]
 mod remote_app;
+mod save_derived;
 pub mod scene;
 pub mod state;
 pub mod theme;
@@ -512,6 +513,11 @@ pub struct FirstLookApp {
     pub(crate) show_about: bool,
     /// The Derive dialog, when open.
     pub(crate) derive: Option<derive::DeriveForm>,
+    /// The "Save into file" dialog, when open.
+    pub(crate) save_dialog: Option<save_derived::SaveDialog>,
+    /// A derived variable being saved into its file.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) save_job: Option<save_derived::SaveJob>,
     pub(crate) picker: Option<PaneId>,
     /// Animation in progress.
     pub(crate) playback: Option<Playback>,
@@ -691,6 +697,9 @@ impl FirstLookApp {
             path_input: String::new(),
             show_about: false,
             derive: None,
+            save_dialog: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            save_job: None,
             picker: None,
             playback: None,
             mesh_cache: HashMap::new(),

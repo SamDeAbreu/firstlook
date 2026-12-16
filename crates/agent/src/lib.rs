@@ -232,13 +232,26 @@ impl State {
             .ok_or_else(|| fail(ErrorKind::NotFound, format!("no variable {path}")))
     }
 
+    #[cfg(test)]
     fn handle(&self, req: Request, cancel: &CancelToken) -> Response {
+        self.handle_progress(req, cancel, &|_| {})
+    }
+
+    /// Answer `req`; long requests report how far they are through
+    /// `progress`.
+    fn handle_progress(
+        &self,
+        req: Request,
+        cancel: &CancelToken,
+        progress: &dyn Fn(f32),
+    ) -> Response {
         // Requests that change values: cached tiles of that dataset go,
         // before (so none is merged from) and after (none built meanwhile).
         let changes = match &req {
             Request::Define { handle, .. }
             | Request::Undefine { handle, .. }
             | Request::SetRadius { handle, .. }
+            | Request::SaveDerived { handle, .. }
             | Request::Redefine { handle, .. } => self.source(*handle).ok().map(|s| s.uid()),
             _ => None,
         };
@@ -248,7 +261,7 @@ impl State {
             }
         };
         forget();
-        let r = match self.handle_inner(req, cancel) {
+        let r = match self.handle_inner(req, cancel, progress) {
             Ok(r) => r,
             Err(f) => f.into(),
         };
@@ -261,7 +274,12 @@ impl State {
         check_path(self.roots.as_deref(), path)
     }
 
-    fn handle_inner(&self, req: Request, cancel: &CancelToken) -> Result<Response, Fail> {
+    fn handle_inner(
+        &self,
+        req: Request,
+        cancel: &CancelToken,
+        progress: &dyn Fn(f32),
+    ) -> Result<Response, Fail> {
         Ok(match req {
             Request::ListDir { path } => list_dir(&self.check(&path)?)?,
             Request::Roots => Response::Roots(match &self.roots {
@@ -481,6 +499,24 @@ impl State {
                     specs: src.derived_specs(),
                 }
             }
+            Request::SaveDerived { handle, var, name } => {
+                // `firstlook serve` shares files for viewing only.
+                if self.roots.is_some() {
+                    return Err(fail(
+                        ErrorKind::BadRequest,
+                        "this server shares its files for reading only: saving into them is turned off",
+                    ));
+                }
+                let src = self.source(handle)?;
+                let saved = src
+                    .save_derived(&var, &name, cancel, progress)
+                    .map_err(from_core)?;
+                Response::Saved {
+                    saved,
+                    meta: (*src.metadata()).clone(),
+                    specs: src.derived_specs(),
+                }
+            }
             Request::SetCache { bytes } => {
                 self.cache.set_budget(bytes as usize);
                 Response::Ok
@@ -645,8 +681,18 @@ pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(
                     let resp = if cancel.is_cancelled() {
                         err(ErrorKind::Cancelled, "cancelled")
                     } else {
+                        // At most ten progress replies a second.
+                        let last = Mutex::new(None::<std::time::Instant>);
+                        let progress = |f: f32| {
+                            let mut last = last.lock();
+                            if last.is_some_and(|t| t.elapsed().as_millis() < 100) {
+                                return;
+                            }
+                            *last = Some(std::time::Instant::now());
+                            let _ = out_tx.send(frame(id, Response::Progress(f)));
+                        };
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            state.handle(req, &cancel)
+                            state.handle_progress(req, &cancel, &progress)
                         }))
                         .unwrap_or_else(|_| err(ErrorKind::Other, "internal error"))
                     };

@@ -701,3 +701,57 @@ fn mesh_boxes_average_cells_and_lines_take_sections() {
         h.state().pane_ids().len() > panes
     });
 }
+
+/// A tree row's button whose label starts with `start`.
+fn row_starting(h: &Harness<'_, FirstLookApp>, start: &str) -> bool {
+    h.query_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with(start)))
+        .is_some()
+}
+
+#[test]
+fn a_derived_variable_is_saved_into_its_file_from_the_data_panel() {
+    let dir = scratch("save-derived");
+    let path = dir.join("cf_basic.nc");
+    std::fs::copy(data("cf_basic.nc"), &path).unwrap();
+    let mut h = app(vec![path.clone()]);
+    wait(&mut h, "the map", |h| h.state().focused_id().is_some());
+    let p = h.state_mut().define_formula("doubled = sst * 2").unwrap();
+    assert_eq!(p, "/doubled");
+    wait(&mut h, "the derived variable in the tree", |h| {
+        row_starting(h, "∂ doubled")
+    });
+    // Right-click it: the menu offers to save it into the file.
+    h.get_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("∂ doubled")))
+        .click_secondary();
+    // (The details below the tree have the same button: the menu's is last.)
+    wait(&mut h, "the context menu", |h| {
+        h.query_all_by_label("Save into file…").count() == 2
+    });
+    h.query_all_by_label("Save into file…")
+        .last()
+        .unwrap()
+        .click();
+    wait(&mut h, "the dialog", |h| {
+        has(h, "Save into file") && has(h, "Save")
+    });
+    // It names the file and warns that it changes it.
+    assert!(has(&h, &path.display().to_string()));
+    assert!(
+        h.query_all_by(|n| n
+            .value()
+            .is_some_and(|l| l.starts_with("This changes the original file")))
+            .next()
+            .is_some()
+    );
+    h.get_by_label("Save").click();
+    // The stored variable takes the name; the derived one is renamed.
+    wait(&mut h, "the stored variable", |h| {
+        row_starting(h, "doubled  (") && row_starting(h, "∂ doubled_derived")
+    });
+    drop(h);
+    let src = firstlook_core::open::open_path(&path).unwrap();
+    let v = src.metadata().variable("/doubled").unwrap().clone();
+    assert!(v.attr_str("firstlook_derivation").is_some());
+    drop(src);
+    let _ = std::fs::remove_dir_all(dir);
+}
