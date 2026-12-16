@@ -653,7 +653,7 @@ mod native {
                 // A hard link fails if the name is taken, unlike a rename.
                 match std::fs::hard_link(&self.path, dest) {
                     Ok(()) => {
-                        let _ = std::fs::remove_file(&self.path);
+                        remove(&self.path);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                         return Err(Error::Other(format!(
@@ -683,7 +683,25 @@ mod native {
     impl Drop for Part {
         fn drop(&mut self) {
             if !self.published {
-                let _ = std::fs::remove_file(&self.path);
+                remove(&self.path);
+            }
+        }
+    }
+
+    /// Delete `path`, retrying for a moment: on Windows a file just closed
+    /// may still be held briefly (by a virus scanner or the indexer).
+    fn remove(path: &Path) {
+        for i in 0..40 {
+            match std::fs::remove_file(path) {
+                Ok(()) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Err(e) => {
+                    if i == 39 {
+                        log::warn!("could not delete {}: {e}", path.display());
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
             }
         }
     }
