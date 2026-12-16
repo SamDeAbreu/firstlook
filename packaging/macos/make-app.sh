@@ -4,7 +4,7 @@
 # Usage: packaging/macos/make-app.sh BINARY VERSION OUT_DIR [LINUX_AGENT]
 #
 #   BINARY       target/release/firstlook (built on this Mac)
-#   VERSION      e.g. 0.1.0
+#   VERSION      e.g. 0.2.0
 #   OUT_DIR      where FirstLook.app and the zip are written
 #   LINUX_AGENT  optional firstlook-linux-x86_64; remote mode uploads it to
 #                the cluster, so it goes next to the app's executable

@@ -6,7 +6,7 @@
 ; for NetCDF/HDF5 files (without taking over their default program).
 ;
 ; Build (CI does this):
-;   iscc /DAppVersion=0.1.0 /DSourceDir=dist\firstlook packaging\windows\firstlook.iss
+;   iscc /DAppVersion=0.2.0 /DSourceDir=dist\firstlook packaging\windows\firstlook.iss
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
